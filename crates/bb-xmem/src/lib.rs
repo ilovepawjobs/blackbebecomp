@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn the_gdk_examples_allocate() {
+    fn the_platform_examples_allocate() {
         unsafe {
             let cpu = XMemVirtualAlloc(std::ptr::null_mut(), 1 << 20, MEM_RESERVE | MEM_COMMIT, XMEM_CPU, PAGE_READWRITE);
             assert!(!cpu.is_null());

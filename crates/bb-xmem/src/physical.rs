@@ -408,7 +408,7 @@ mod tests {
     use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY};
 
     #[test]
-    fn the_gdk_example_maps_one_page_twice() {
+    fn the_platform_example_maps_one_page_twice() {
         unsafe {
             let mut pages = [0usize; 64];
             let mut count = 64usize;

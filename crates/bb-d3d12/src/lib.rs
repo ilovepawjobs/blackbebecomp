@@ -116,7 +116,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_default_range_is_the_gdks() {
+    fn the_default_range_is_the_platform() {
         assert_eq!(graphics_range(0), (2 << 30, (159_375u64 << 30) / 1000));
         assert_eq!(graphics_range(5), graphics_range(0));
         assert_eq!(graphics_range(99), graphics_range(33));

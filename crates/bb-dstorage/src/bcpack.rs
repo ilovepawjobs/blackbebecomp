@@ -3,7 +3,6 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 const CANDIDATES: &[&str] = &[
-    r"C:\Program Files (x86)\Microsoft GDK\261000\GXDK\bin\Scarlett\BCPack.dll",
 ];
 
 type Decompress = unsafe extern "C" fn(usize, *mut c_void, usize, *const c_void, usize) -> i32;
@@ -31,10 +30,10 @@ fn codec() -> &'static Codec {
                     windows_sys::Win32::System::LibraryLoader::GetProcAddress(m, c"BCPackCompress".as_ptr().cast()),
                 )
             };
-            crate::trace(format_args!("BCPack: the GDK's BCPack.dll from {p}"));
+            crate::trace(format_args!("BCPack: BCPack.dll from {p}"));
             return unsafe { Codec { decompress: d.map(|f| std::mem::transmute::<_, Decompress>(f)), compress: c.map(|f| std::mem::transmute::<_, Compress>(f)) } };
         }
-        eprintln!("Blackbebe: the GDK's BCPack.dll was not found (set BLACKBEBE_BCPACK_DLL): BCPack requests fail");
+        eprintln!("Blackbebe: BCPack.dll was not found (set BLACKBEBE_BCPACK_DLL): BCPack requests fail");
         Codec { decompress: None, compress: None }
     })
 }

@@ -3936,7 +3936,7 @@ mod depth_tests {
     use windows::Win32::Graphics::Direct3D12::*;
 
     #[test]
-    fn packets_from_the_gdk_serializer_decode_to_their_depth_state() {
+    fn packets_from_the_platform_serializer_decode_to_their_depth_state() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/pso_probe/out");
         let read = |n: &str| std::fs::read(dir.join(format!("{n}.packet"))).ok();
         let Some(d0) = read("d0_off") else { return };

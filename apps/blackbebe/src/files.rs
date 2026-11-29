@@ -205,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn console_drives_map_as_the_gdk_says() {
+    fn console_drives_map_as_the_platform_says() {
         set_game_folder(PathBuf::from(r"C:\Game"));
         assert_eq!(map(r"G:\appdata0.rpf"), Some((r"C:\Game\appdata0.rpf".to_owned(), true)));
         assert_eq!(map("g:/a/b.txt"), Some((r"C:\Game\a\b.txt".to_owned(), true)));
