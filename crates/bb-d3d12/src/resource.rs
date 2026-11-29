@@ -1,0 +1,404 @@
+
+use crate::object::{self, Header, Kind};
+use crate::{Guid, HRESULT, S_OK, slots};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+pub const SIZE: usize = 24;
+const STATE_AT: usize = 16;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDesc {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ResourceDesc1 {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+    pub mip_region: [u32; 3],
+}
+
+impl ResourceDesc1 {
+    pub fn from_desc(d: ResourceDesc) -> ResourceDesc1 {
+        ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            sample_quality: d.sample_quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [0; 3],
+        }
+    }
+
+    pub fn desc(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<ResourceDesc>() == 56 && std::mem::size_of::<ResourceDesc1>() == 64);
+
+pub const DIMENSION_BUFFER: u32 = 1;
+
+pub struct State {
+    pub va: u64,
+    pub desc: ResourceDesc1,
+    pub initial: u32,
+    pub pc: Mutex<Option<ID3D12Resource>>,
+    pub committed: Option<(u64, u32)>,
+}
+
+pub unsafe fn state(resource: *const Header) -> &'static State {
+    unsafe { &*((resource as *const u8).add(STATE_AT) as *const *const State).read() }
+}
+
+static BY_ADDRESS: Mutex<BTreeMap<(u64, usize), ()>> = Mutex::new(BTreeMap::new());
+
+pub fn at_address(va: u64) -> Vec<*mut Header> {
+    BY_ADDRESS.lock().unwrap().range((va, 0)..=(va, usize::MAX)).map(|((_, p), _)| *p as *mut Header).collect()
+}
+
+pub fn buffer_containing(va: u64) -> Option<(u64, u64)> {
+    let m = BY_ADDRESS.lock().unwrap();
+    for ((start, p), _) in m.range(..=(va, usize::MAX)).rev().take(64) {
+        let d = unsafe { state(*p as *const Header) }.desc;
+        if d.dimension == 1 && va < start + d.width {
+            return Some((*start, d.width));
+        }
+    }
+    None
+}
+
+pub fn buffer_object_containing(va: u64) -> Option<(*mut Header, u64, u64)> {
+    let m = BY_ADDRESS.lock().unwrap();
+    for ((start, p), _) in m.range(..=(va, usize::MAX)).rev().take(64) {
+        let d = unsafe { state(*p as *const Header) }.desc;
+        if d.dimension == 1 && va < start + d.width {
+            return Some((*p as *mut Header, *start, d.width));
+        }
+    }
+    None
+}
+
+pub fn count() -> usize {
+    BY_ADDRESS.lock().unwrap().len()
+}
+
+unsafe fn destroy(this: *mut Header) {
+    unsafe {
+        let s = Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read());
+        BY_ADDRESS.lock().unwrap().remove(&(s.va, this as usize));
+        if let Some((attributes, _)) = s.committed {
+            bb_xmem::XMemFree(s.va as *mut c_void, attributes);
+        }
+        drop(s);
+        object::free_object(this, SIZE);
+    }
+}
+
+fn kind() -> &'static Kind {
+    static K: OnceLock<Kind> = OnceLock::new();
+    K.get_or_init(|| Kind {
+        name: "ID3D12Resource",
+        slots: slots::D3D12_RESOURCE2,
+        iids: vec![slots::IID_D3D12_OBJECT, slots::IID_D3D12_DEVICE_CHILD, slots::IID_D3D12_PAGEABLE, slots::IID_D3D12_RESOURCE, slots::IID_D3D12_RESOURCE1, slots::IID_D3D12_RESOURCE2],
+        destroy,
+        other: None,
+        skip_void: None,
+    })
+}
+
+unsafe extern "system" fn map(this: *mut Header, _subresource: u32, _read: *const c_void, out: *mut *mut c_void) -> HRESULT {
+    if !out.is_null() {
+        unsafe { *out = state(this).va as *mut c_void };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn unmap(_this: *mut Header, _subresource: u32, _written: *const c_void) {}
+
+unsafe extern "system" fn get_desc(this: *mut Header, out: *mut ResourceDesc) {
+    unsafe { out.write(state(this).desc.desc()) };
+}
+
+unsafe extern "system" fn get_gpu_virtual_address(this: *mut Header) -> u64 {
+    unsafe { state(this).va }
+}
+
+unsafe extern "system" fn get_placement_desc_x(out: *mut ResourceDesc, this: *mut Header) -> *mut ResourceDesc {
+    unsafe { out.write(state(this).desc.desc()) };
+    out
+}
+
+unsafe extern "system" fn get_desc1(out: *mut ResourceDesc1, this: *mut Header) -> *mut ResourceDesc1 {
+    unsafe { out.write(state(this).desc) };
+    out
+}
+
+fn slot(name: &str) -> usize {
+    slots::D3D12_RESOURCE2.iter().position(|s| *s == name).unwrap_or_else(|| panic!("no resource slot {name}"))
+}
+
+fn table() -> *const usize {
+    static T: OnceLock<usize> = OnceLock::new();
+    *T.get_or_init(|| {
+        let mut w = crate::common::object_slots();
+        w.extend([
+            (7, crate::common::get_device as *const () as usize),
+            (slot("Map"), map as *const () as usize),
+            (slot("Unmap"), unmap as *const () as usize),
+            (slot("GetDesc"), get_desc as *const () as usize),
+            (slot("GetGPUVirtualAddress"), get_gpu_virtual_address as *const () as usize),
+            (slot("GetPlacementDescX"), get_placement_desc_x as *const () as usize),
+            (slot("GetDesc1"), get_desc1 as *const () as usize),
+        ]);
+        object::table(kind(), &w) as usize
+    }) as *const usize
+}
+
+fn make(va: u64, desc: ResourceDesc1, initial: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    make_with(va, desc, initial, None, riid, out)
+}
+
+fn make_with(va: u64, desc: ResourceDesc1, initial: u32, committed: Option<(u64, u32)>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    let object = object::new_object(table(), SIZE);
+    let s = State { va, desc, initial, pc: Mutex::new(None), committed };
+    unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
+    BY_ADDRESS.lock().unwrap().insert((va, object as usize), ());
+    static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+        let d = desc;
+        crate::trace(format_args!(
+            "placed resource at {va:#x}: dimension {}, {}x{}x{}, {} mips, format {}, layout {:#x}, flags {:#x}",
+            d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.layout, d.flags
+        ));
+    }
+    unsafe { crate::common::hand_out(object, riid, out) }
+}
+
+pub unsafe extern "system" fn create_placed_resource_x(_device: *mut Header, va: u64, desc: *const ResourceDesc, initial_state: u32, _clear: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    let Some(d) = (unsafe { desc.as_ref() }).copied() else { return crate::E_INVALIDARG };
+    make(va, ResourceDesc1::from_desc(d), initial_state, riid, out)
+}
+
+pub unsafe extern "system" fn create_placed_resource_x1(_device: *mut Header, va: u64, desc: *const ResourceDesc1, initial_layout: u32, _clear: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    let Some(d) = (unsafe { desc.as_ref() }).copied() else { return crate::E_INVALIDARG };
+    make(va, d, initial_layout, riid, out)
+}
+
+pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    if resource.is_null() || object::kind_of(resource).map(|k| k.name) != Some("ID3D12Resource") {
+        return None;
+    }
+    let s = unsafe { state(resource) };
+    let mut pc = s.pc.lock().unwrap();
+    if let Some(r) = pc.as_ref() {
+        return Some(r.clone());
+    }
+    let d = s.desc;
+    let buffer = d.dimension == DIMENSION_BUFFER;
+    let mut flags = d.flags & 0x3F;
+    if d.flags & 0x80 != 0 {
+        flags |= 0x100 | 0x4;
+    }
+    if flags & 0x2 != 0 {
+        if is_depth_format(crate::formats::resource_format(d.format)) {
+            flags &= !(0x1 | 0x4 | 0x20);
+        } else {
+            flags &= !(0x2 | 0x8);
+        }
+    }
+    let format = if buffer {
+        0
+    } else if flags & 0x2 != 0 {
+        crate::formats::depth_resource_format(d.format)
+    } else {
+        crate::formats::resource_format(d.format)
+    };
+    if !buffer && !crate::formats::is_typeless(format) {
+        let support = crate::formats::support(format);
+        if support & crate::formats::SUPPORT_RENDER_TARGET == 0 {
+            flags &= !0x1;
+        }
+        if support & crate::formats::SUPPORT_TYPED_UAV == 0 {
+            flags &= !0x4;
+        }
+        if support & crate::formats::SUPPORT_DEPTH_STENCIL == 0 {
+            flags &= !(0x2 | 0x8);
+        }
+    }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
+        Alignment: 0,
+        Width: d.width,
+        Height: d.height,
+        DepthOrArraySize: d.depth_or_array_size,
+        MipLevels: d.mip_levels,
+        Format: DXGI_FORMAT(format as i32),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: d.sample_count.max(1), Quality: d.sample_quality },
+        Layout: if buffer { D3D12_TEXTURE_LAYOUT_ROW_MAJOR } else { D3D12_TEXTURE_LAYOUT_UNKNOWN },
+        Flags: D3D12_RESOURCE_FLAGS(flags as i32),
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let device = crate::device::device()?;
+    let mut made: Option<ID3D12Resource> = None;
+    let r = unsafe { crate::device::state(device).pc.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+    match (r, made) {
+        (Ok(()), Some(m)) => {
+            let info = unsafe { crate::device::state(device).pc.GetResourceAllocationInfo(0, &[desc]) };
+            PC_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PC_BYTES.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("BLACKBEBE_PC_RESOURCES").is_some() {
+                let shared = at_address(s.va).len();
+                crate::warn(format_args!("pc resource: va {:#x} {}x{}x{} mips {} format {} flags {:#x} -> {} bytes; console resources at this address {shared}", s.va, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.flags, info.SizeInBytes));
+            }
+            *pc = Some(m.clone());
+            Some(m)
+        }
+        (r, _) => {
+            crate::trace(format_args!("PC resource for {:#x} ({}x{}, format {}, flags {:#x}) not made: {r:?}", s.va, d.width, d.height, d.format, d.flags));
+            None
+        }
+    }
+}
+
+static INTERNAL: Mutex<BTreeMap<(u64, [u8; 56]), usize>> = Mutex::new(BTreeMap::new());
+
+pub fn internal(va: u64, desc: ResourceDesc) -> *mut Header {
+    let key = (va, unsafe { std::mem::transmute::<ResourceDesc, [u8; 56]>(desc) });
+    let mut m = INTERNAL.lock().unwrap();
+    if let Some(&p) = m.get(&key) {
+        return p as *mut Header;
+    }
+    let object = object::new_object(table(), SIZE);
+    let s = State { va, desc: ResourceDesc1::from_desc(desc), initial: 0, pc: Mutex::new(None), committed: None };
+    unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
+    BY_ADDRESS.lock().unwrap().insert((va, object as usize), ());
+    m.insert(key, object as usize);
+    object
+}
+
+pub fn internal_count() -> usize {
+    INTERNAL.lock().unwrap().len()
+}
+
+pub fn committed_attributes(heap: &crate::device::HeapProperties, heap_flags: u32, size: u64, alignment: u64) -> u64 {
+    let readback = heap.heap_type == 3 || (heap.heap_type == 4 && heap.cpu_page_property == 3);
+    let memory_type: u64 = if readback { 0x3 } else { 0x1 };
+    let large = heap_flags & 0x8 != 0 || size >= 2 * 1024 * 1024 || alignment > 512 * 1024;
+    let (page, align_code) = if large { (2u64, 0u64) } else { (1u64, (alignment.max(16).trailing_zeros() as u64).min(0x13)) };
+    4 | (page << 14) | (128 << 16) | (align_code << 24) | (memory_type << 29)
+}
+
+unsafe fn committed(heap: *const crate::device::HeapProperties, heap_flags: u32, desc: ResourceDesc1, initial: u32, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    let Some(h) = (unsafe { heap.as_ref() }).copied() else { return crate::E_INVALIDARG };
+    let Some(l) = crate::xg::layout(&desc.desc()) else { return crate::E_INVALIDARG };
+    let attributes = committed_attributes(&h, heap_flags, l.size, l.alignment);
+    let va = unsafe { bb_xmem::XMemAlloc(l.size as usize, attributes) } as u64;
+    if va == 0 {
+        return 0x8007_000E_u32 as i32;
+    }
+    static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
+        crate::trace(format_args!("committed resource: heap type {}, flags {heap_flags:#x}, {} bytes at {va:#x}", h.heap_type, l.size));
+    }
+    make_with(va, desc, initial, Some((attributes, heap_flags)), riid, out)
+}
+
+pub unsafe extern "system" fn create_committed_resource(_d: *mut Header, heap: *const crate::device::HeapProperties, flags: u32, desc: *const ResourceDesc, initial: u32, _clear: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let Some(d) = desc.as_ref().copied() else { return crate::E_INVALIDARG };
+        committed(heap, flags, ResourceDesc1::from_desc(d), initial, riid, out)
+    }
+}
+
+pub unsafe extern "system" fn create_committed_resource1(_d: *mut Header, heap: *const crate::device::HeapProperties, flags: u32, desc: *const ResourceDesc, initial: u32, _clear: *const c_void, _session: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let Some(d) = desc.as_ref().copied() else { return crate::E_INVALIDARG };
+        committed(heap, flags, ResourceDesc1::from_desc(d), initial, riid, out)
+    }
+}
+
+pub unsafe extern "system" fn create_committed_resource2(_d: *mut Header, heap: *const crate::device::HeapProperties, flags: u32, desc: *const ResourceDesc1, initial: u32, _clear: *const c_void, _session: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let Some(d) = desc.as_ref().copied() else { return crate::E_INVALIDARG };
+        committed(heap, flags, d, initial, riid, out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn create_committed_resource3(
+    _d: *mut Header,
+    heap: *const crate::device::HeapProperties,
+    flags: u32,
+    desc: *const ResourceDesc1,
+    initial_layout: u32,
+    _clear: *const c_void,
+    _session: *mut c_void,
+    _castable_count: u32,
+    _castable: *const u32,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    unsafe {
+        let Some(d) = desc.as_ref().copied() else { return crate::E_INVALIDARG };
+        committed(heap, flags, d, initial_layout, riid, out)
+    }
+}
+
+pub unsafe extern "system" fn create_committed_resource_x(_d: *mut Header, heap: *const crate::device::HeapProperties, flags: u32, desc: *const ResourceDesc, initial: u32, _clear: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    unsafe {
+        let Some(d) = desc.as_ref().copied() else { return crate::E_INVALIDARG };
+        committed(heap, flags, ResourceDesc1::from_desc(d), initial, riid, out)
+    }
+}
+
+pub fn is_depth_format(format: u32) -> bool {
+    crate::formats::depth_view(format).is_some()
+}
+
+pub static PC_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

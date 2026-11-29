@@ -1,0 +1,9 @@
+[package]
+name = "bb-acp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The console's audio control processor interface on the PC"
+
+[dependencies]
+audiopus_sys = { version = "0.2", features = ["static"] }

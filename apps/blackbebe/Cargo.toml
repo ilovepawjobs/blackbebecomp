@@ -1,0 +1,25 @@
+[package]
+name = "blackbebe"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[lib]
+name = "blackbebe_core"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+bb-pe = { path = "../../crates/bb-pe" }
+bb-loader = { path = "../../crates/bb-loader" }
+windows-sys.workspace = true
+bb-xmem = { path = "../../crates/bb-xmem" }
+bb-acp = { path = "../../crates/bb-acp" }
+bb-d3d12 = { path = "../../crates/bb-d3d12" }
+
+
+bb-dstorage = { path = "../../crates/bb-dstorage" }
+
+[build-dependencies]
+cc = "1"

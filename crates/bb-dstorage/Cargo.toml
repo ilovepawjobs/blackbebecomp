@@ -1,0 +1,11 @@
+[package]
+name = "bb-dstorage"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The console's storage interface on the PC"
+
+[dependencies]
+bb-xmem = { path = "../bb-xmem" }
+windows-sys.workspace = true
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = ["crates/bb-pe", "crates/bb-loader", "crates/bb-xmem", "crates/bb-d3d12", "crates/bb-dstorage", "crates/bb-acp", "crates/bb-shader", "apps/blackbebe"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Memory", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_Debug", "Win32_System_Threading", "Win32_System_SystemServices", "Win32_System_Kernel", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_Storage_FileSystem", "Win32_System_Performance"] }
+
+[profile.release]
+debug = true

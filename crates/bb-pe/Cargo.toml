@@ -1,0 +1,6 @@
+[package]
+name = "bb-pe"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Reads PE32+ images"

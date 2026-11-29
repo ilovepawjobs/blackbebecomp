@@ -1,0 +1,9 @@
+[package]
+name = "bb-shader"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Console RDNA 2 shader machine code decoded and translated to HLSL for the PC"
+
+[dependencies]
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }

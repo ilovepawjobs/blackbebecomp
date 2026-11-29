@@ -1,0 +1,784 @@
+
+use super::*;
+
+const NULL_KINDS: u32 = 7;
+pub(super) const PAGE_SLOTS: u32 = 2048;
+const SAMPLER_RING_MIN: u32 = 256;
+const FILLS_PER_SYNC: usize = 64;
+pub(super) const VIEWS_MAX: u32 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layout {
+    pub view_base: u64,
+    pub view_slots: u32,
+    pub pool_first: u32,
+    pub pool_pages: u32,
+    pub sampler_base: u64,
+    pub sampler_slots: u32,
+    pub sampler_first: u32,
+    pub nulls: u32,
+    pub page_table: u32,
+    pub null_sampler: u32,
+}
+
+impl Layout {
+    pub fn views_total(&self) -> u32 {
+        self.page_table + 1
+    }
+
+    pub fn pages(&self) -> u32 {
+        self.view_slots.div_ceil(PAGE_SLOTS)
+    }
+
+    pub fn with_pool(&self, pages: u32) -> Layout {
+        let nulls = self.pool_first + pages * PAGE_SLOTS;
+        Layout { pool_pages: pages, nulls, page_table: nulls + NULL_KINDS, ..*self }
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn slot_index(m: &Layout, page_table: &[u32], address: u64) -> Option<u32> {
+    if address < m.view_base || (address - m.view_base) / 32 >= m.view_slots as u64 {
+        return None;
+    }
+    let o = address - m.view_base;
+    let base = *page_table.get((o >> 16) as usize)?;
+    (base != u32::MAX).then_some(base + ((o & 0xFFFF) >> 5) as u32)
+}
+
+pub(super) fn plan(heaps: &[(u64, usize, u32)], visible: &[u64], ring_views: u32, samplers_total: u32, views_max: u32) -> Option<Layout> {
+    let largest = |t: u32| heaps.iter().filter(|h| h.2 == t && visible.contains(&h.0)).max_by_key(|h| h.1).copied();
+    let (vb, vbytes, _) = largest(0)?;
+    let view_slots = (vbytes / 32) as u32;
+    let (sampler_base, sampler_slots) = match largest(1) {
+        Some((b, bytes, _)) if (bytes / 16) as u32 + 1 + SAMPLER_RING_MIN <= samplers_total => (b, (bytes / 16) as u32),
+        _ => (0, 0),
+    };
+    let room = views_max.checked_sub(ring_views + NULL_KINDS + 1)? / PAGE_SLOTS;
+    let pool_pages = view_slots.div_ceil(PAGE_SLOTS).min(room);
+    if pool_pages == 0 {
+        return None;
+    }
+    let base = Layout {
+        view_base: vb,
+        view_slots,
+        pool_first: ring_views,
+        pool_pages: 0,
+        sampler_base,
+        sampler_slots,
+        sampler_first: samplers_total - sampler_slots - 1,
+        nulls: 0,
+        page_table: 0,
+        null_sampler: samplers_total - 1,
+    };
+    Some(base.with_pool(pool_pages))
+}
+pub(super) fn device_can(dev: &ID3D12Device) -> bool {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+    let (a, b) = unsafe {
+        (
+            dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut o as *mut _ as *mut _, std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS>() as u32).is_ok(),
+            dev.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &mut sm as *mut _ as *mut _, std::mem::size_of::<D3D12_FEATURE_DATA_SHADER_MODEL>() as u32).is_ok(),
+        )
+    };
+    let ok = a && b && o.ResourceBindingTier.0 >= D3D12_RESOURCE_BINDING_TIER_3.0 && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+    crate::warn(format_args!("mirrored heap: resource binding tier {} (query {a}), highest shader model {:#x} (query {b}): {}", o.ResourceBindingTier.0, sm.HighestShaderModel.0, if ok { "can be made" } else { "not made (draws that index descriptors at run time are refused)" }));
+    ok
+}
+
+pub(super) fn make_nulls(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_size: u32, samplers: &ID3D12DescriptorHeap, sampler_size: u32, m: &Layout) {
+    unsafe {
+        let start = views.GetCPUDescriptorHandleForHeapStart().ptr;
+        for k in 0..NULL_KINDS {
+            write_null(dev, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((m.nulls + k) * view_size) as usize }, k);
+        }
+        write_null_sampler(dev, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: samplers.GetCPUDescriptorHandleForHeapStart().ptr + (m.null_sampler * sampler_size) as usize });
+    }
+}
+
+fn write_null(dev: &ID3D12Device, h: D3D12_CPU_DESCRIPTOR_HANDLE, k: u32) {
+    let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+    unsafe {
+        match k {
+            0 => {
+                d.Format = DXGI_FORMAT_R32_TYPELESS;
+                d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                d.Anonymous.Buffer = D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW };
+            }
+            1 => d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D,
+            2 => d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1DARRAY,
+            3 => d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D,
+            4 => d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            5 => d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D,
+            _ => d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE,
+        }
+        if k >= 1 {
+            d.Anonymous.Texture2D.MipLevels = u32::MAX;
+        }
+        dev.CreateShaderResourceView(None, Some(&d), h);
+    }
+}
+
+fn write_null_sampler(dev: &ID3D12Device, h: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let s = D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    };
+    unsafe { dev.CreateSampler(&s, h) };
+}
+
+pub(super) fn null_index(m: &Layout, r: &Resource) -> Result<u32, String> {
+    let tex = |dim: u32| match dim {
+        0 => 1,
+        4 => 2,
+        2 => 5,
+        3 => 6,
+        5 => 4,
+        _ => 3,
+    };
+    Ok(match r {
+        Resource::TableBuffer { .. } => m.nulls,
+        Resource::TableTexture { dim, .. } => m.nulls + if *dim == 3 { 3 } else { tex(*dim) },
+        Resource::TableImage { dim, uav: false, .. } => m.nulls + tex(*dim),
+        Resource::TableSampler { .. } | Resource::TableSamplerCmp { .. } => m.null_sampler,
+        other => return Err(format!("{other:?} at a run-time address has no null view")),
+    })
+}
+
+#[derive(Default)]
+pub(super) struct SyncState {
+    views: Vec<[u64; 3]>,
+    samplers: Vec<[u64; 2]>,
+    frame: Option<u64>,
+    unfilled: Vec<usize>,
+    pub cpu_buffers: u64,
+    pub uav_textures: u64,
+    pub other: u64,
+    pub syncs: u64,
+    pub changed: u64,
+    page_of: Vec<u32>,
+    pages_used: u32,
+    pub pages_refused: u64,
+    page_table: Option<(ID3D12Resource, usize)>,
+}
+
+pub(super) fn make_page_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_size: u32, m: &Layout) -> Option<SyncState> {
+    let pages = m.pages();
+    let bytes = (pages as u64 * 4).next_multiple_of(256);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut res: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res).ok()?;
+        let res = res?;
+        let mut p = std::ptr::null_mut();
+        res.Map(0, None, Some(&mut p)).ok()?;
+        std::ptr::write_bytes(p as *mut u8, 0xFF, bytes as usize);
+        let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (bytes / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + (m.page_table * view_size) as usize };
+        dev.CreateShaderResourceView(&res, Some(&v), h);
+        Some(SyncState { page_of: vec![u32::MAX; pages as usize], page_table: Some((res, p as usize)), ..Default::default() })
+    }
+}
+
+pub(super) fn changed_slots<const N: usize>(mem: &[u8], stride: usize, cache: &mut Vec<[u64; N]>) -> Vec<u32> {
+    let slots = mem.len() / stride;
+    if cache.len() < slots {
+        cache.resize(slots, [u64::MAX; N]);
+    }
+    assert!(8 * N <= stride);
+    let mut out = Vec::new();
+    let p = mem.as_ptr();
+    for (k, c) in cache.iter_mut().enumerate().take(slots) {
+        let now: [u64; N] = unsafe { (p.add(k * stride) as *const [u64; N]).read_unaligned() };
+        if now != *c {
+            *c = now;
+            out.push(k as u32);
+        }
+    }
+    out
+}
+
+pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
+    let frame = crate::present::PRESENTS.load(Relaxed);
+    let mut st = pc.mirror_state.lock().unwrap();
+    if st.frame == Some(frame) {
+        return;
+    }
+    st.frame = Some(frame);
+    st.syncs += 1;
+    let Some(device) = crate::device::device() else { return };
+    let dev = unsafe { &crate::device::state(device).pc };
+    let heaps = crate::heap::HEAPS.lock().unwrap();
+    let alive = |base: u64, bytes: usize| heaps.iter().any(|h| h.0 == base && h.1 >= bytes);
+    let view_bytes = m.view_slots as usize * 32;
+    if alive(m.view_base, view_bytes) {
+        let mem = unsafe { std::slice::from_raw_parts(m.view_base as *const u8, view_bytes) };
+        let mut cache = std::mem::take(&mut st.views);
+        let changed = changed_slots::<3>(mem, 32, &mut cache);
+        st.views = cache;
+        st.changed += changed.len() as u64;
+        let start = unsafe { pc.views.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        let write = |st: &mut SyncState, k: u32, base: u32| {
+            let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((base + k % PAGE_SLOTS) * pc.view_size) as usize };
+            mirror_view(dev, m.view_base + k as u64 * 32, dst, st);
+        };
+        for k in changed {
+            let page = (k / PAGE_SLOTS) as usize;
+            match st.page_of.get(page).copied() {
+                Some(u32::MAX) => {
+                    if unsafe { ((m.view_base + k as u64 * 32) as *const u32).read_unaligned() } != crate::descriptors::MAGIC {
+                        continue;
+                    }
+                    if st.pages_used >= m.pool_pages {
+                        st.pages_refused += 1;
+                        continue;
+                    }
+                    let base = m.pool_first + st.pages_used * PAGE_SLOTS;
+                    st.pages_used += 1;
+                    let first = page as u32 * PAGE_SLOTS;
+                    for j in first..(first + PAGE_SLOTS).min(m.view_slots) {
+                        write(&mut st, j, base);
+                    }
+                    st.page_of[page] = base;
+                    if let Some((_, p)) = &st.page_table {
+                        unsafe { (*p as *mut u32).add(page).write_volatile(base) };
+                    }
+                }
+                Some(base) => write(&mut st, k, base),
+                None => {}
+            }
+        }
+    }
+    let sampler_bytes = m.sampler_slots as usize * 16;
+    if m.sampler_slots > 0 && alive(m.sampler_base, sampler_bytes) {
+        let mem = unsafe { std::slice::from_raw_parts(m.sampler_base as *const u8, sampler_bytes) };
+        let mut cache = std::mem::take(&mut st.samplers);
+        let changed = changed_slots::<2>(mem, 16, &mut cache);
+        st.samplers = cache;
+        let start = unsafe { pc.samplers.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        for k in changed {
+            let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((m.sampler_first + k) * pc.sampler_size) as usize };
+            let src = match unsafe { crate::descriptors::read_record(m.sampler_base + k as u64 * 16) } {
+                Some((crate::descriptors::KIND_SAMPLER, n)) => crate::descriptors::handle(crate::descriptors::KIND_SAMPLER, n),
+                _ => None,
+            };
+            match src {
+                Some(src) => unsafe { dev.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) },
+                None => write_null_sampler(dev, dst),
+            }
+        }
+    }
+    drop(heaps);
+    let n = st.unfilled.len().min(FILLS_PER_SYNC);
+    let fill: Vec<usize> = st.unfilled.drain(..n).collect();
+    let said = st.syncs;
+    let (cpu, uav, other, changed, used, refused) = (st.cpu_buffers, st.uav_textures, st.other, st.changed, st.pages_used, st.pages_refused);
+    drop(st);
+    for r in fill {
+        pc.fill_texture(r, list);
+    }
+    if said <= 3 || said.is_power_of_two() {
+        crate::warn(format_args!(
+            "mirrored heap sync {said}: {changed} slot changes so far; pages mirrored {used} of a pool of {} ({refused} times a page with descriptors found no room); slots held as null views: {cpu} CPU-written buffers, {uav} unordered access textures, {other} other",
+            m.pool_pages
+        ));
+    }
+}
+
+fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, st: &mut SyncState) {
+    use crate::descriptors::*;
+    let null = |k: u32| write_null(dev, dst, k);
+    let rec = unsafe { read_record(slot) };
+    let raw = |va: u64, bytes: u64| -> bool {
+        let Some((r, start, width)) = crate::resource::buffer_object_containing(va) else { return false };
+        if !is_gpu_written(r) || (va - start) % 4 != 0 {
+            return false;
+        }
+        let Some(res) = (unsafe { crate::resource::pc_resource(r) }) else { return false };
+        let n = (bytes.min(start + width - va).next_multiple_of(4) / 4).max(1) as u32;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: (va - start) / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        unsafe { dev.CreateShaderResourceView(&res, Some(&desc), dst) };
+        true
+    };
+    let copy = |src: D3D12_CPU_DESCRIPTOR_HANDLE| unsafe { dev.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    match rec {
+        Some((KIND_SRV, n)) => match buffer_view(n) {
+            Some((va, bytes)) => {
+                if !raw(va, bytes) {
+                    st.cpu_buffers += 1;
+                    null(0);
+                }
+            }
+            None => match handle(KIND_SRV, n) {
+                Some(h) => {
+                    copy(h);
+                    if let Some(r) = srv_resource(n) {
+                        st.unfilled.push(r);
+                    }
+                }
+                None => {
+                    st.other += 1;
+                    null(3);
+                }
+            },
+        },
+        Some((KIND_UAV, n)) => match (uav_buffer_view(n), uav_resource(n)) {
+            (Some((off, bytes)), Some(r)) => {
+                let va = unsafe { crate::resource::state(r as *mut Header) }.va + off;
+                if !raw(va, bytes) {
+                    st.cpu_buffers += 1;
+                    null(0);
+                }
+            }
+            _ => {
+                st.uav_textures += 1;
+                null(3);
+            }
+        },
+        Some((KIND_CBV, n)) => {
+            let ok = cbv(n).is_some_and(|(va, size)| raw(va, size as u64));
+            if !ok {
+                st.cpu_buffers += 1;
+                null(0);
+            }
+        }
+        Some(_) => {
+            st.other += 1;
+            null(3);
+        }
+        None => null(3),
+    }
+}
+
+pub(super) fn heap_rows(pc: &Pc, d: &DrawState, t: &Translation, list: &crate::list::State) -> Result<[u32; 8], String> {
+    let m = pc.mirror.as_ref().ok_or("a shader indexes descriptors at run time and no mirrored heap could be made")?;
+    let views = t.resources.iter().any(|r| r.is_dynamic() && !r.is_sampler());
+    let samplers = t.resources.iter().any(|r| r.is_dynamic() && r.is_sampler());
+    if views && d.view_heap != m.view_base {
+        return Err(format!("a shader indexes views at run time with heap {:#x} set, not the mirrored {:#x}", d.view_heap, m.view_base));
+    }
+    if samplers && (m.sampler_slots == 0 || d.sampler_heap != m.sampler_base) {
+        return Err(format!("a shader indexes samplers at run time with sampler heap {:#x} set, not a mirrored one ({:#x}, {} slots)", d.sampler_heap, m.sampler_base, m.sampler_slots));
+    }
+    sync(pc, m, list);
+    Ok([m.view_base as u32, m.view_slots, 0, m.page_table, m.sampler_base as u32, m.sampler_slots, m.sampler_first, 0])
+}
+
+pub(super) fn resolve_dynamic(pc: &Pc, r: &Resource) -> Result<(u32, u32), String> {
+    let m = pc.mirror.as_ref().ok_or("no mirrored heap")?;
+    Ok((null_index(m, r)?, 0))
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Words {
+    pub w: [u32; 8],
+    pub known: [u32; 8],
+    pub nonzero: [u32; 8],
+}
+
+impl Words {
+    fn set(&mut self, word: usize, lo: u32, bits: u32, v: u32) {
+        let mask = if bits >= 32 { u32::MAX } else { ((1u32 << bits) - 1) << lo };
+        self.w[word] = (self.w[word] & !mask) | ((v << lo) & mask);
+        self.known[word] |= mask;
+    }
+
+    pub fn null() -> Words {
+        Words { w: [0; 8], known: [u32::MAX; 8], nonzero: [0; 8] }
+    }
+
+    pub fn check(&self, reads: &translate::WordReads) -> Result<(), String> {
+        for w in 0..8 {
+            let unknown = reads.bits[w] & !self.known[w];
+            if unknown != 0 {
+                return Err(format!("dword {w} bits {unknown:#010x} of a descriptor are read as values and are not known (known {:#010x})", self.known[w]));
+            }
+        }
+        for &(w, m) in &reads.zero {
+            let w = w as usize & 7;
+            let exact = m & !self.known[w] == 0;
+            let nonzero = self.nonzero[w] != 0 && self.nonzero[w] & !m == 0;
+            let one = self.w[w] & self.known[w] & m != 0;
+            if !exact && !nonzero && !one {
+                return Err(format!("a null test of dword {w} bits {m:#010x} of a descriptor needs bits that are not known (known {:#010x})", self.known[w]));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn cbv_words(va: u64, size: u32) -> Words {
+    let q0 = va.wrapping_add(0x0010_0000_0000_0000);
+    let q1 = ((size as u64 + 15) >> 4).wrapping_add(0x0002_403C_0000_0000);
+    let mut w = Words::default();
+    w.set(0, 0, 32, q0 as u32);
+    w.set(1, 0, 32, (q0 >> 32) as u32);
+    w.set(2, 0, 32, q1 as u32);
+    w.set(3, 0, 32, (q1 >> 32) as u32);
+    w
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn texture_words(width: u64, height: u32, depth_or_array: u32, mips: u32, samples: u32, ty: u32, base: u32, levels: u32, first: u32, size: u32) -> Words {
+    let mut w = Words::default();
+    let wm1 = (width.max(1) - 1) as u32;
+    let hm1 = height.max(1) - 1;
+    w.set(1, 30, 2, wm1 & 3);
+    w.set(2, 0, 14, wm1 >> 2);
+    w.set(2, 14, 16, hm1);
+    w.set(2, 30, 1, 0);
+    w.set(2, 31, 1, 1);
+    w.nonzero[1] = 0x1FF << 20;
+    let msaa = matches!(ty, 14 | 15);
+    if msaa {
+        w.set(3, 12, 4, 0);
+        w.set(3, 16, 4, samples.max(1).trailing_zeros());
+        w.set(5, 4, 4, samples.max(1));
+    } else {
+        let last = if levels == u32::MAX { mips.max(1) - 1 } else { base + levels.max(1) - 1 };
+        w.set(3, 12, 4, base);
+        w.set(3, 16, 4, last);
+        w.set(5, 4, 4, mips.max(1) - 1);
+    }
+    w.set(3, 28, 4, ty);
+    match ty {
+        10 => w.set(4, 0, 13, depth_or_array.max(1) - 1),
+        12 | 13 | 15 => {
+            let n = if size == u32::MAX { depth_or_array.saturating_sub(first) } else { size };
+            w.set(4, 0, 13, first + n.max(1) - 1);
+            w.set(4, 16, 13, first);
+        }
+        _ => {}
+    }
+    w
+}
+
+pub fn buffer_words(va: u64, view: (u64, u32, u32, u32, u32)) -> Words {
+    let (first, n, structure_stride, flags, format) = view;
+    let mut w = Words::default();
+    let mut base = |w: &mut Words, a: u64| {
+        w.set(0, 0, 32, a as u32);
+        w.set(1, 0, 16, ((a >> 32) & 0xFFFF) as u32);
+    };
+    let fields = if flags & 1 != 0 {
+        base(&mut w, va + first * 4);
+        (n as u64).checked_mul(4).filter(|b| *b <= u32::MAX as u64).map(|b| (0, b as u32))
+    } else if flags & 2 != 0 && structure_stride != 0 {
+        base(&mut w, va + first);
+        Some((structure_stride, n))
+    } else if flags & 2 != 0 {
+        match translate::vertex_format_bytes(format).filter(|_| first == 0) {
+            Some(e) => {
+                base(&mut w, va);
+                Some((e, n))
+            }
+            None => None,
+        }
+    } else if structure_stride != 0 {
+        base(&mut w, va + first * structure_stride as u64);
+        Some((structure_stride, n))
+    } else {
+        match translate::vertex_format_bytes(format) {
+            Some(e) => {
+                base(&mut w, va + first * e as u64);
+                Some((e, n))
+            }
+            None => {
+                if first == 0 {
+                    base(&mut w, va);
+                }
+                None
+            }
+        }
+    };
+    if let Some((stride, records)) = fields.filter(|f| f.0 < 16384) {
+        w.set(1, 16, 14, stride);
+        w.set(2, 0, 32, records);
+    }
+    w.set(1, 31, 1, 0);
+    if !cache_swizzle_unknown() {
+        w.set(1, 30, 1, 0);
+    }
+    w
+}
+
+fn cache_swizzle_unknown() -> bool {
+    static U: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *U.get_or_init(|| std::env::var_os("BLACKBEBE_CACHE_SWIZZLE").is_some_and(|v| v == "unknown"))
+}
+
+pub fn console_words(slot: u64) -> Result<Words, String> {
+    use crate::descriptors::*;
+    let (kind, n) = unsafe { read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x} (its dwords are read as values)"))?;
+    match kind {
+        KIND_CBV => cbv(n).map(|(va, size)| cbv_words(va, size)).ok_or_else(|| "an unknown constant buffer view".into()),
+        KIND_SRV | KIND_UAV => {
+            let (res, desc) = view_desc(kind, n).ok_or("a view with no recorded description")?;
+            if res == 0 {
+                return Ok(Words::null());
+            }
+            let desc = desc.ok_or("a view made without a description (its fields are not derived)")?;
+            let rs = unsafe { crate::resource::state(res as *mut Header) };
+            let r = rs.desc;
+            let (w, h, da, mips, samples) = (r.width, r.height, r.depth_or_array_size as u32, r.mip_levels as u32, r.sample_count);
+            unsafe {
+                match desc {
+                    ViewDesc::Srv(v) => match v.ViewDimension.0 {
+                        1 => {
+                            let b = v.Anonymous.Buffer;
+                            Ok(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)))
+                        }
+                        2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                        3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
+                        4 => { let t = v.Anonymous.Texture2D; Ok(texture_words(w, h, da, mips, samples, 9, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                        5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(w, h, da, mips, samples, 13, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
+                        6 => Ok(texture_words(w, h, da, mips, samples, 14, 0, 1, 0, 1)),
+                        7 => { let t = v.Anonymous.Texture2DMSArray; Ok(texture_words(w, h, da, mips, samples, 15, 0, 1, t.FirstArraySlice, t.ArraySize)) }
+                        8 => { let t = v.Anonymous.Texture3D; Ok(texture_words(w, h, da, mips, samples, 10, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                        9 => { let t = v.Anonymous.TextureCube; Ok(texture_words(w, h, da, mips, samples, 11, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                        d => Err(format!("the console words of a shader resource view of dimension {d} are not written yet")),
+                    },
+                    ViewDesc::Uav(v) => match v.ViewDimension.0 {
+                        1 => {
+                            let b = v.Anonymous.Buffer;
+                            Ok(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)))
+                        }
+                        2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MipSlice, 1, 0, 1)) }
+                        3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
+                        4 => { let t = v.Anonymous.Texture2D; Ok(texture_words(w, h, da, mips, samples, 9, t.MipSlice, 1, 0, 1)) }
+                        5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(w, h, da, mips, samples, 13, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
+                        8 => {
+                            let t = v.Anonymous.Texture3D;
+                            let mut x = texture_words(w, h, da, mips, samples, 10, t.MipSlice, 1, 0, 1);
+                            x.known[4] = 0;
+                            Ok(x)
+                        }
+                        d => Err(format!("the console words of an unordered access view of dimension {d} are not written yet")),
+                    },
+                }
+            }
+        }
+        KIND_SAMPLER => Err("a sampler's dwords read as values are not written yet (its S# is not recorded)".into()),
+        k => Err(format!("the dwords of a descriptor of kind {k} read as values")),
+    }
+}
+
+pub(super) fn resolve_words(pc: &Pc, k: usize, slot: u64, t: &Translation) -> Result<(u32, u32), String> {
+    let reads = t.word_reads.get(&k).cloned().unwrap_or_default();
+    let used = reads.bits.iter().any(|b| *b != 0) || !reads.zero.is_empty();
+    let words = if used {
+        let w = console_words(slot)?;
+        w.check(&reads)?;
+        w.w
+    } else {
+        [0; 8]
+    };
+    let at = pc.alloc(256, 256);
+    unsafe { std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, (pc.ring_cpu as u64 + at) as *mut u8, 32) };
+    Ok((pc.raw_view(at, 32), 0))
+}
+
+pub(super) fn draw_desc_word(slot: u64, word: u8) -> Result<u32, String> {
+    let w = console_words(slot)?;
+    let k = word as usize & 7;
+    if w.known[k] != u32::MAX {
+        return Err(format!("dword {k} of a descriptor is needed when the draw is made and is not fully known"));
+    }
+    Ok(w.w[k])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_addresses_map_to_mirror_indices_by_arithmetic() {
+        let heaps = [(0x8000_0000u64, 1_245_184usize * 32, 0u32), (0x8b9d_0000, 3128 * 32, 0), (0x8b91_0000, 128 * 16, 1), (0x8b90_0000, 128 * 16, 1), (0x8b92_0000, 4096 * 112, 2)];
+        let m = plan(&heaps, &[0x8000_0000, 0x8b90_0000], 1 << 19, 2048, VIEWS_MAX).unwrap();
+        assert_eq!((m.view_base, m.view_slots, m.pages()), (0x8000_0000, 1_245_184, 608));
+        assert_eq!((m.pool_first, m.pool_pages), (1 << 19, 232));
+        assert_eq!(m.nulls, (1 << 19) + 232 * 2048);
+        assert_eq!(m.page_table, m.nulls + 7);
+        assert!(m.views_total() <= VIEWS_MAX);
+        assert_eq!((m.sampler_base, m.sampler_slots, m.sampler_first, m.null_sampler), (0x8b90_0000, 128, 2048 - 129, 2047));
+        let mut pt = vec![u32::MAX; 608];
+        pt[0] = m.pool_first + 2048;
+        pt[5] = m.pool_first;
+        assert_eq!(slot_index(&m, &pt, 0x8000_0000), Some(m.pool_first + 2048));
+        assert_eq!(slot_index(&m, &pt, 0x8000_0000 + 32 * 1000 + 16), Some(m.pool_first + 2048 + 1000));
+        assert_eq!(slot_index(&m, &pt, 0x8000_0000 + 5 * 65536 + 32 * 7), Some(m.pool_first + 7));
+        assert_eq!(slot_index(&m, &pt, 0x8000_0000 + 2 * 65536), None, "a page not mirrored");
+        assert_eq!(slot_index(&m, &pt, 0x8000_0000 + 32 * 1_245_184), None);
+        assert_eq!(slot_index(&m, &pt, 0x7FFF_FFE0), None);
+        let small = [(0x1000_0000u64, 100_000usize * 32, 0u32)];
+        assert_eq!(plan(&small, &[0x1000_0000], 1 << 19, 2048, VIEWS_MAX).unwrap().pool_pages, 49);
+        let big = [(0x1000u64, 64usize, 0u32), (0x9000_0000, 2000 * 16, 1)];
+        assert_eq!(plan(&big, &[0x1000, 0x9000_0000], 1 << 19, 2048, VIEWS_MAX).unwrap().sampler_slots, 0);
+        assert_eq!(plan(&[], &[], 1 << 19, 2048, VIEWS_MAX), None);
+        assert_eq!(plan(&heaps, &[], 1 << 19, 2048, VIEWS_MAX), None);
+        assert_eq!(plan(&heaps, &[0x8000_0000], 1 << 19, 2048, (1 << 19) + 100), None);
+        assert_eq!(m.with_pool(10).views_total(), (1 << 19) + 10 * 2048 + 8);
+    }
+
+    #[test]
+    fn changed_slots_finds_rewritten_records_only() {
+        let mut mem = vec![0u8; 32 * 8];
+        let mut cache: Vec<[u64; 3]> = Vec::new();
+        assert_eq!(changed_slots::<3>(&mem, 32, &mut cache).len(), 8, "first sync: every slot");
+        assert!(changed_slots::<3>(&mem, 32, &mut cache).is_empty());
+        mem[3 * 32 + 9] = 1;
+        mem[5 * 32 + 20] = 7;
+        mem[6 * 32 + 28] = 7;
+        assert_eq!(changed_slots::<3>(&mem, 32, &mut cache), vec![3, 5]);
+    }
+
+    #[test]
+    fn sync_scan_of_the_title_heap_size() {
+        let mem = vec![0u8; 1_245_184 * 32];
+        let mut cache: Vec<[u64; 3]> = Vec::new();
+        changed_slots::<3>(&mem, 32, &mut cache);
+        let t = std::time::Instant::now();
+        let n = changed_slots::<3>(&mem, 32, &mut cache).len();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        println!("scan of 1,245,184 unchanged slots: {ms:.2} ms");
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    #[ignore]
+    fn heap_probe() {
+        let mut dev: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.expect("a D3D12 device");
+        let dev = dev.unwrap();
+        println!("device_can: {}", device_can(&dev));
+        for n in [(1u32 << 19) + 1_245_184 + NULL_KINDS, 1 << 21, 4_000_000] {
+            let r: windows::core::Result<ID3D12DescriptorHeap> = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) };
+            println!("shader-visible CBV/SRV/UAV heap of {n}: {}", match r { Ok(_) => "made".to_string(), Err(e) => format!("refused ({e})") });
+        }
+        let (mut lo, mut hi) = (1u32, 4_000_000u32);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            let ok = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: mid, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.is_ok();
+            if ok { lo = mid } else { hi = mid }
+        }
+        println!("largest shader-visible CBV/SRV/UAV heap made: {lo}");
+        let m = plan(&[(0x8000_0000u64, 1_245_184usize * 32, 0u32), (0x8b90_0000, 128 * 16, 1)], &[0x8000_0000, 0x8b90_0000], 1 << 19, 2048, VIEWS_MAX).unwrap();
+        let ok = unsafe { dev.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: m.views_total(), Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) };
+        match ok {
+            Ok(views) => {
+                let samplers: ID3D12DescriptorHeap = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 2048, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.unwrap();
+                let (vs, ss) = unsafe { (dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) };
+                make_nulls(&dev, &views, vs, &samplers, ss, &m);
+                let st = make_page_table(&dev, &views, vs, &m);
+                println!("planned heap of {} views ({} pool pages): made, nulls and page table written: {}", m.views_total(), m.pool_pages, st.is_some());
+            }
+            Err(e) => println!("planned heap of {} views: refused ({e})", m.views_total()),
+        }
+        let s: windows::core::Result<ID3D12DescriptorHeap> = unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 2048, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) };
+        println!("shader-visible sampler heap of 2048: {}", if s.is_ok() { "made" } else { "refused" });
+    }
+
+    #[test]
+    fn cbv_words_follow_the_kit_header() {
+        let w = cbv_words(0x0000_0012_3456_7890, 100);
+        assert_eq!(w.w[0], 0x3456_7890);
+        assert_eq!(w.w[1], 0x0010_0012);
+        assert_eq!(w.w[2], 7);
+        assert_eq!(w.w[3], 0x0002_403C);
+        assert_eq!(&w.known[..4], &[u32::MAX; 4]);
+        assert_eq!(&w.known[4..], &[0; 4]);
+    }
+
+    #[test]
+    fn texture_words_hold_the_size_and_levels_the_title_reads() {
+        let w = texture_words(1920, 1080, 1, 11, 1, 9, 2, u32::MAX, 0, 1);
+        let width = (((w.w[2] & 0x3FFF) << 2) | (w.w[1] >> 30)) + 1;
+        assert_eq!(width, 1920);
+        assert_eq!(((w.w[2] >> 14) & 0xFFFF) + 1, 1080);
+        assert_eq!((w.w[3] >> 12) & 0xF, 2);
+        assert_eq!((w.w[3] >> 16) & 0xF, 10);
+        assert_eq!(w.w[3] >> 28, 9);
+        assert_eq!(w.w[2] >> 31, 1);
+        assert_eq!((w.w[5] >> 4) & 0xF, 10);
+        let reads = translate::WordReads { bits: [0, 0xC000_0000, 0x3FFF, 0xF000, 0, 0, 0, 0], zero: vec![(1, u32::MAX)] };
+        assert_eq!(w.check(&reads), Ok(()));
+        let tiling = translate::WordReads { bits: [0, 0, 0, 0x01F0_0000, 0, 0, 0, 0], zero: vec![] };
+        assert!(w.check(&tiling).is_err());
+        assert!(w.check(&translate::WordReads { zero: vec![(1, 0x1FF0_0000)], ..Default::default() }).is_ok());
+        assert!(w.check(&translate::WordReads { zero: vec![(1, 0xFF)], ..Default::default() }).is_err());
+        assert!(Words::null().check(&tiling).is_ok());
+    }
+
+    #[test]
+    fn array_and_buffer_words() {
+        let w = texture_words(256, 256, 8, 1, 1, 13, 0, 1, 2, 3);
+        assert_eq!(w.w[4] & 0x1FFF, 4);
+        assert_eq!((w.w[4] >> 16) & 0x1FFF, 2);
+        let b = buffer_words(0x0000_0001_0000_0010, (1, 1000, 48, 0, 0));
+        assert_eq!((b.w[0], b.w[1] & 0xFFFF, (b.w[1] >> 16) & 0x3FFF, b.w[2]), (0x40, 1, 48, 1000));
+    }
+
+    #[test]
+    fn buffer_words_match_the_offline_device() {
+        let measured: [((u64, u32, u32, u32, u32), [u32; 3]); 20] = [
+            ((0, 256, 0, 1, 1), [0x23456000, 0x00000001, 0x00000400]),
+            ((4, 100, 0, 1, 1), [0x23456010, 0x00000001, 0x00000190]),
+            ((0, 1, 0, 1, 1), [0x23456000, 0x00000001, 0x00000004]),
+            ((64, 65536, 0, 1, 1), [0x23456100, 0x00000001, 0x00040000]),
+            ((0, 256, 20, 0, 0), [0x23456000, 0x00140001, 0x00000100]),
+            ((2, 10, 48, 0, 0), [0x23456060, 0x00300001, 0x0000000a]),
+            ((5, 7, 4, 0, 0), [0x23456014, 0x00040001, 0x00000007]),
+            ((0, 3, 2048, 0, 0), [0x23456000, 0x08000001, 0x00000003]),
+            ((0, 256, 0, 0, 42), [0x23456000, 0x00040001, 0x00000100]),
+            ((9, 77, 0, 0, 42), [0x23456024, 0x00040001, 0x0000004d]),
+            ((5, 100, 0, 0, 12), [0x23456028, 0x00080001, 0x00000064]),
+            ((7, 33, 0, 0, 57), [0x2345600e, 0x00020001, 0x00000021]),
+            ((3, 1000, 0, 0, 62), [0x23456003, 0x00010001, 0x000003e8]),
+            ((1, 16, 0, 0, 2), [0x23456010, 0x00100001, 0x00000010]),
+            ((2, 50, 0, 0, 28), [0x23456008, 0x00040001, 0x00000032]),
+            ((2, 50, 0, 0, 24), [0x23456008, 0x00040001, 0x00000032]),
+            ((0, 4096, 32, 2, 12), [0x23456000, 0x00200001, 0x00001000]),
+            ((2, 1000, 12, 2, 41), [0x23456002, 0x000c0001, 0x000003e8]),
+            ((64, 10, 32, 2, 12), [0x23456040, 0x00200001, 0x0000000a]),
+            ((0, 10, 0, 2, 57), [0x23456000, 0x00020001, 0x0000000a]),
+        ];
+        for (view, words) in measured {
+            let w = buffer_words(0x1_2345_6000, view);
+            assert_eq!(&w.known[..3], &[u32::MAX, u32::MAX, u32::MAX], "{view:?}: dwords 0-2 known (cache swizzle [62] as the offline device wrote it: 0)");
+            assert_eq!(&w.w[..3], &words, "{view:?}");
+            assert_eq!(&w.known[3..], &[0; 5], "{view:?}: dword 3 and words 4-7 stay unknown");
+        }
+        let w = buffer_words(0x1_2345_6000, (2, 50, 0, 0, 26));
+        assert_eq!((w.known[0], w.known[1], w.known[2]), (0, 0xC000_0000, 0));
+        let w = buffer_words(0x1_2345_6000, (0, 50, 0, 0, 26));
+        assert_eq!((w.known[0], w.known[1], w.known[2]), (u32::MAX, 0xC000_FFFF, 0));
+        assert_eq!(buffer_words(0x1_2345_6000, (3, 10, 0, 2, 57)).known[2], 0);
+        assert_eq!(buffer_words(0, (0, 0x4000_0000, 0, 1, 1)).known[2], 0);
+        let reads = translate::WordReads { bits: [0, 0x3FFF_0000, 0, 0, 0, 0, 0, 0], zero: vec![(1, 0xC000_FFFF)] };
+        assert_eq!(buffer_words(0x1_2345_6000, (0, 256, 0, 1, 1)).check(&reads), Ok(()));
+        assert_eq!(buffer_words(0x1_2345_6000, (5, 100, 0, 0, 12)).check(&reads), Ok(()));
+        let mut part = buffer_words(0x1_2345_6000, (0, 256, 20, 0, 0));
+        part.known[1] = 0x3FFF_FFFF;
+        assert!(part.check(&translate::WordReads { zero: vec![(1, 0xC000_FFFF)], ..Default::default() }).is_ok(), "address bit 32 is a known 1");
+        part.w[1] &= !0xFFFF;
+        assert!(part.check(&translate::WordReads { zero: vec![(1, 0xC000_FFFF)], ..Default::default() }).is_err(), "all known bits 0, two unknown");
+    }
+}

@@ -1,0 +1,3311 @@
+
+use crate::object::Header;
+use bb_shader::translate::{self, Resource, Stage, Translation};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::Interface;
+
+#[path = "mirror.rs"]
+mod mirror;
+
+#[derive(Debug, Clone, Default)]
+pub enum RootArg {
+    #[default]
+    None,
+    Table(u64),
+    Constants(Vec<u32>),
+    Address(u64),
+}
+
+#[derive(Clone, Default)]
+pub struct DrawState {
+    pub root_signature: usize,
+    pub root: Vec<RootArg>,
+    pub vertex_buffers: [(u64, u32, u32); 16],
+    pub index_buffer: Option<(u64, u32, u32)>,
+    pub topology: u32,
+    pub viewports: Vec<D3D12_VIEWPORT>,
+    pub scissors: Vec<RECT>,
+    pub rtvs: Vec<u64>,
+    pub dsv: Option<u64>,
+    pub stencil_ref: u32,
+    pub blend_factor: Option<[f32; 4]>,
+    pub compute_root_signature: usize,
+    pub compute_root: Vec<RootArg>,
+    pub view_heap: u64,
+    pub sampler_heap: u64,
+}
+
+fn with_state(list: *mut Header, f: impl FnOnce(&mut DrawState)) {
+    let s = unsafe { crate::list::state(list) };
+    f(&mut s.rec.lock().unwrap().draw);
+}
+
+pub unsafe extern "system" fn set_graphics_root_signature(list: *mut Header, rs: *mut Header) {
+    with_state(list, |d| {
+        if d.root_signature != rs as usize {
+            d.root_signature = rs as usize;
+            d.root.clear();
+        }
+    });
+}
+
+fn root_slot(d: &mut DrawState, index: u32) -> &mut RootArg {
+    if d.root.len() <= index as usize {
+        d.root.resize(index as usize + 1, RootArg::None);
+    }
+    &mut d.root[index as usize]
+}
+
+pub unsafe extern "system" fn set_graphics_root_descriptor_table(list: *mut Header, index: u32, handle: u64) {
+    with_state(list, |d| *root_slot(d, index) = RootArg::Table(handle));
+}
+
+pub unsafe extern "system" fn set_graphics_root_32bit_constant(list: *mut Header, index: u32, value: u32, offset: u32) {
+    with_state(list, |d| {
+        let r = root_slot(d, index);
+        if !matches!(r, RootArg::Constants(_)) {
+            *r = RootArg::Constants(Vec::new());
+        }
+        if let RootArg::Constants(v) = r {
+            if v.len() <= offset as usize {
+                v.resize(offset as usize + 1, 0);
+            }
+            v[offset as usize] = value;
+        }
+    });
+}
+
+pub unsafe extern "system" fn set_graphics_root_32bit_constants(list: *mut Header, index: u32, count: u32, data: *const u32, offset: u32) {
+    if data.is_null() {
+        return;
+    }
+    let values = unsafe { std::slice::from_raw_parts(data, count as usize) }.to_vec();
+    with_state(list, |d| {
+        let r = root_slot(d, index);
+        if !matches!(r, RootArg::Constants(_)) {
+            *r = RootArg::Constants(Vec::new());
+        }
+        if let RootArg::Constants(v) = r {
+            let end = (offset + count) as usize;
+            if v.len() < end {
+                v.resize(end, 0);
+            }
+            v[offset as usize..end].copy_from_slice(&values);
+        }
+    });
+}
+
+pub unsafe extern "system" fn set_graphics_root_address(list: *mut Header, index: u32, va: u64) {
+    with_state(list, |d| *root_slot(d, index) = RootArg::Address(va));
+}
+
+pub unsafe extern "system" fn set_descriptor_heaps(list: *mut Header, count: u32, heaps: *const *mut Header) {
+    if heaps.is_null() {
+        return;
+    }
+    let found: Vec<(u32, u64)> = (0..count as usize).filter_map(|k| unsafe { heaps.add(k).read().as_ref().map(|h| { let st = crate::heap::state(h); (st.desc.heap_type, st.base) }) }).collect();
+    with_state(list, |d| {
+        for (t, base) in &found {
+            match t {
+                0 => d.view_heap = *base,
+                1 => d.sampler_heap = *base,
+                _ => {}
+            }
+        }
+    });
+}
+
+pub unsafe extern "system" fn set_compute_root_signature(list: *mut Header, rs: *mut Header) {
+    with_state(list, |d| {
+        if d.compute_root_signature != rs as usize {
+            d.compute_root_signature = rs as usize;
+            d.compute_root.clear();
+        }
+    });
+}
+
+fn compute_slot(d: &mut DrawState, index: u32) -> &mut RootArg {
+    if d.compute_root.len() <= index as usize {
+        d.compute_root.resize(index as usize + 1, RootArg::None);
+    }
+    &mut d.compute_root[index as usize]
+}
+
+pub unsafe extern "system" fn set_compute_root_descriptor_table(list: *mut Header, index: u32, handle: u64) {
+    with_state(list, |d| *compute_slot(d, index) = RootArg::Table(handle));
+}
+
+pub unsafe extern "system" fn set_compute_root_32bit_constant(list: *mut Header, index: u32, value: u32, offset: u32) {
+    with_state(list, |d| {
+        let r = compute_slot(d, index);
+        if !matches!(r, RootArg::Constants(_)) {
+            *r = RootArg::Constants(Vec::new());
+        }
+        if let RootArg::Constants(v) = r {
+            if v.len() <= offset as usize {
+                v.resize(offset as usize + 1, 0);
+            }
+            v[offset as usize] = value;
+        }
+    });
+}
+
+pub unsafe extern "system" fn set_compute_root_32bit_constants(list: *mut Header, index: u32, count: u32, data: *const u32, offset: u32) {
+    if data.is_null() {
+        return;
+    }
+    let values = unsafe { std::slice::from_raw_parts(data, count as usize) }.to_vec();
+    with_state(list, |d| {
+        let r = compute_slot(d, index);
+        if !matches!(r, RootArg::Constants(_)) {
+            *r = RootArg::Constants(Vec::new());
+        }
+        if let RootArg::Constants(v) = r {
+            let end = (offset + count) as usize;
+            if v.len() < end {
+                v.resize(end, 0);
+            }
+            v[offset as usize..end].copy_from_slice(&values);
+        }
+    });
+}
+
+pub unsafe extern "system" fn set_compute_root_address(list: *mut Header, index: u32, va: u64) {
+    with_state(list, |d| *compute_slot(d, index) = RootArg::Address(va));
+}
+
+pub unsafe extern "system" fn ia_set_primitive_topology(list: *mut Header, topology: u32) {
+    with_state(list, |d| d.topology = topology);
+}
+
+pub unsafe extern "system" fn ia_set_vertex_buffers(list: *mut Header, start: u32, count: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
+    with_state(list, |d| {
+        for k in 0..count as usize {
+            let slot = start as usize + k;
+            if slot < 16 {
+                d.vertex_buffers[slot] = if views.is_null() { (0, 0, 0) } else { unsafe { let v = &*views.add(k); (v.BufferLocation, v.SizeInBytes, v.StrideInBytes) } };
+            }
+        }
+    });
+}
+
+pub unsafe extern "system" fn ia_set_index_buffer(list: *mut Header, view: *const D3D12_INDEX_BUFFER_VIEW) {
+    let v = unsafe { view.as_ref() }.map(|v| (v.BufferLocation, v.SizeInBytes, v.Format.0 as u32));
+    with_state(list, |d| d.index_buffer = v);
+}
+
+pub unsafe extern "system" fn rs_set_viewports(list: *mut Header, count: u32, v: *const D3D12_VIEWPORT) {
+    let vs = if v.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(v, count as usize) }.to_vec() };
+    with_state(list, |d| d.viewports = vs);
+}
+
+pub unsafe extern "system" fn rs_set_scissor_rects(list: *mut Header, count: u32, r: *const RECT) {
+    let rs = if r.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(r, count as usize) }.to_vec() };
+    with_state(list, |d| d.scissors = rs);
+}
+
+pub unsafe extern "system" fn om_set_render_targets(list: *mut Header, count: u32, rtvs: *const u64, single: i32, dsv: *const u64) {
+    let mut numbers = Vec::new();
+    for k in 0..count as u64 {
+        let slot = unsafe { if single != 0 { *rtvs + k * crate::device::descriptor_size(2) as u64 } else { *rtvs.add(k as usize) } };
+        if let Some((kind, n)) = unsafe { crate::descriptors::read_record(slot) } {
+            if kind == crate::descriptors::KIND_RTV {
+                numbers.push(n);
+            }
+        }
+    }
+    let depth = unsafe { dsv.as_ref() }.and_then(|slot| unsafe { crate::descriptors::read_record(*slot) }).filter(|(k, _)| *k == crate::descriptors::KIND_DSV).map(|(_, n)| n);
+    with_state(list, |d| {
+        d.rtvs = numbers;
+        d.dsv = depth;
+    });
+}
+
+pub unsafe extern "system" fn om_set_stencil_ref(list: *mut Header, value: u32) {
+    with_state(list, |d| d.stencil_ref = value);
+}
+
+pub unsafe extern "system" fn om_set_blend_factor(list: *mut Header, factor: *const f32) {
+    let f = if factor.is_null() { [1.0; 4] } else { unsafe { [*factor, *factor.add(1), *factor.add(2), *factor.add(3)] } };
+    with_state(list, |d| d.blend_factor = Some(f));
+}
+
+fn user_layout(blob: &[u8]) -> Vec<(u32, u32, u32)> {
+    let rd = |o: usize| u32::from_le_bytes(blob.get(o..o + 4).map(|b| b.try_into().unwrap()).unwrap_or([0; 4]));
+    let mut b0 = 0usize;
+    if blob.starts_with(b"DXBC") {
+        let n = rd(28) as usize;
+        for k in 0..n {
+            let o = rd(32 + 4 * k) as usize;
+            if blob.get(o..o + 4) == Some(b"RTS0") {
+                b0 = o + 8;
+            }
+        }
+    }
+    let rd0 = |o: usize| rd(b0 + o);
+    let (count, params) = (rd0(4) as usize, rd0(8) as usize);
+    let mut out = Vec::new();
+    let mut next = 0;
+    for k in 0..count {
+        let t = rd0(params + 12 * k);
+        let payload = rd0(params + 12 * k + 8) as usize;
+        let n = match t {
+            0 => 1,
+            1 => rd0(payload + 8),
+            _ => 2,
+        };
+        out.push((t, n, next));
+        next += n;
+    }
+    out
+}
+
+fn root_flags(blob: &[u8]) -> u32 {
+    let rd = |o: usize| u32::from_le_bytes(blob.get(o..o + 4).map(|b| b.try_into().unwrap()).unwrap_or([0; 4]));
+    let mut b0 = 0usize;
+    if blob.starts_with(b"DXBC") {
+        for k in 0..rd(28) as usize {
+            let o = rd(32 + 4 * k) as usize;
+            if blob.get(o..o + 4) == Some(b"RTS0") {
+                b0 = o + 8;
+            }
+        }
+    }
+    rd(b0 + 20)
+}
+
+fn heap_slots(blob: &[u8]) -> (Option<u32>, Option<u32>) {
+    let flags = root_flags(blob);
+    let mut next = user_layout(blob).iter().map(|(_, n, first)| first + n).max().unwrap_or(0);
+    let views = (flags & 0x400 != 0).then(|| {
+        next += 1;
+        next - 1
+    });
+    let samplers = (flags & 0x800 != 0).then_some(next);
+    (views, samplers)
+}
+
+const VIEWS: u32 = 1 << 19;
+const SAMPLERS: u32 = 2048;
+const RING: u64 = 1 << 30;
+
+struct Pc {
+    views: ID3D12DescriptorHeap,
+    samplers: ID3D12DescriptorHeap,
+    view_size: u32,
+    sampler_size: u32,
+    next_view: AtomicU32,
+    next_sampler: AtomicU32,
+    ring: ID3D12Resource,
+    ring_cpu: usize,
+    ring_va: u64,
+    ring_at: AtomicU64,
+    root: ID3D12RootSignature,
+    static_samplers: Mutex<HashMap<([u32; 4], bool), u32>>,
+    table_samplers: Mutex<HashMap<u64, u32>>,
+    diag: ID3D12Resource,
+    diag_cpu: usize,
+    mirror: Option<mirror::Layout>,
+    sampler_ring: u32,
+    mirror_state: Mutex<mirror::SyncState>,
+}
+
+unsafe impl Send for Pc {}
+unsafe impl Sync for Pc {}
+
+fn pc() -> Option<&'static Pc> {
+    static PC: OnceLock<Option<Pc>> = OnceLock::new();
+    PC.get_or_init(|| {
+        let device = crate::device::device()?;
+        unsafe {
+            let dev = &crate::device::state(device).pc;
+            let (views, samplers, mirror, mirror_state) = make_heaps(dev)?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: RING, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut ring: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut ring).ok()?;
+            let ring = ring?;
+            let mut p = std::ptr::null_mut();
+            ring.Map(0, None, Some(&mut p)).ok()?;
+            let root = bindless_root(dev)?;
+            let dheap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() };
+            let ddesc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 4096, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+            let mut diag: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&dheap, D3D12_HEAP_FLAG_NONE, &ddesc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut diag).ok()?;
+            let diag = diag?;
+            let mut dp = std::ptr::null_mut();
+            diag.Map(0, None, Some(&mut dp)).ok()?;
+            std::ptr::write_bytes(dp as *mut u8, 0, 4096);
+            let raw = |first: u64, n: u32| D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: first, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+            };
+            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let slot = |k: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + k * inc };
+            dev.CreateUnorderedAccessView(&diag, None, Some(&raw(0, 64)), slot(15));
+            dev.CreateUnorderedAccessView(&diag, None, Some(&raw(256, 256)), slot(0));
+            dev.CreateUnorderedAccessView(&diag, None, Some(&raw(512, 256)), slot(1));
+            let null = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+            for k in 2..15 {
+                dev.CreateShaderResourceView(None, Some(&null), slot(k));
+            }
+            Some(Pc {
+                diag,
+                diag_cpu: dp as usize,
+                view_size: dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+                sampler_size: dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER),
+                views,
+                samplers,
+                next_view: AtomicU32::new(0),
+                next_sampler: AtomicU32::new(0),
+                ring_va: ring.GetGPUVirtualAddress(),
+                ring_cpu: p as usize,
+                ring,
+                ring_at: AtomicU64::new(0),
+                root,
+                static_samplers: Mutex::new(HashMap::new()),
+                table_samplers: Mutex::new(HashMap::new()),
+                sampler_ring: mirror.map_or(SAMPLERS, |m| if m.sampler_slots > 0 { m.sampler_first } else { m.null_sampler }),
+                mirror,
+                mirror_state: Mutex::new(mirror_state),
+            })
+        }
+    })
+    .as_ref()
+}
+
+fn make_heaps(dev: &ID3D12Device) -> Option<(ID3D12DescriptorHeap, ID3D12DescriptorHeap, Option<mirror::Layout>, mirror::SyncState)> {
+    let heap = |t: D3D12_DESCRIPTOR_HEAP_TYPE, n: u32| -> Option<ID3D12DescriptorHeap> {
+        unsafe { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: t, NumDescriptors: n, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }) }.ok()
+    };
+    let plan = if !std::env::var_os("BLACKBEBE_MIRROR").is_some_and(|v| v == "1") || std::env::var_os("BLACKBEBE_NO_MIRROR").is_some() || !mirror::device_can(dev) {
+        None
+    } else {
+        mirror::plan(&crate::heap::HEAPS.lock().unwrap(), &crate::heap::SHADER_VISIBLE.lock().unwrap(), VIEWS, SAMPLERS, mirror::VIEWS_MAX)
+    };
+    if let Some(mut m) = plan {
+        while m.pool_pages > 0 {
+            if let Some(views) = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, m.views_total()) {
+                let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLERS)?;
+                let (vs, ss) = unsafe { (dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV), dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)) };
+                mirror::make_nulls(dev, &views, vs, &samplers, ss, &m);
+                let Some(state) = mirror::make_page_table(dev, &views, vs, &m) else { break };
+                crate::warn(format_args!(
+                    "mirrored heap made: {} PC view slots; the title's heap at {:#x} ({} slots, {} pages of 64 KB) gets a pool of {} pages; sampler mirror {} slots at {:#x}",
+                    m.views_total(), m.view_base, m.view_slots, m.pages(), m.pool_pages, m.sampler_slots, m.sampler_base
+                ));
+                return Some((views, samplers, Some(m), state));
+            }
+            crate::warn(format_args!("the PC refused a shader-visible heap of {} views", m.views_total()));
+            m = m.with_pool(m.pool_pages / 2);
+        }
+        crate::warn(format_args!("no mirrored heap: draws that index descriptors at run time are refused"));
+    }
+    Some((heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS)?, heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLERS)?, None, Default::default()))
+}
+
+unsafe fn bindless_root(dev: &ID3D12Device) -> Option<ID3D12RootSignature> {
+    let params = [
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 99, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX },
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 1, RegisterSpace: 99, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL },
+        D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 99, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH },
+    ];
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            },
+        },
+    };
+    let mut blob = None;
+    let mut errors = None;
+    unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errors)) }.ok()?;
+    let blob = blob?;
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()) };
+    unsafe { dev.CreateRootSignature(0, bytes) }.ok()
+}
+
+impl Pc {
+    fn view(&self) -> (u32, D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let i = 16 + self.next_view.fetch_add(1, Relaxed) % (VIEWS - 16);
+        let start = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
+        (i, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (i * self.view_size) as usize })
+    }
+
+    fn upload_for(&self, list: &crate::list::State, va: u64, bytes: u64) -> Option<u64> {
+        let at = self.upload(va, bytes)?;
+        list.rec.lock().unwrap().refresh.push((va, bytes, self.ring_cpu + at as usize));
+        Some(at)
+    }
+
+    fn alloc(&self, len: u64, align: u64) -> u64 {
+        loop {
+            let cur = self.ring_at.load(Relaxed);
+            let mut at = cur.next_multiple_of(align);
+            if at % RING + len > RING {
+                at = (at / RING + 1) * RING;
+            }
+            if self.ring_at.compare_exchange(cur, at + len, Relaxed, Relaxed).is_ok() {
+                return at % RING;
+            }
+        }
+    }
+
+    fn upload(&self, va: u64, bytes: u64) -> Option<u64> {
+        self.upload_aligned(va, bytes, 256)
+    }
+
+    fn upload_aligned(&self, va: u64, bytes: u64, align: u64) -> Option<u64> {
+        let _t = crate::timing::timed(crate::timing::UPLOAD);
+        crate::timing::UPLOAD_BYTES.fetch_add(bytes, Relaxed);
+        let len = bytes.next_multiple_of(256).max(256);
+        if len > RING / 4 {
+            return None;
+        }
+        let at = self.alloc(len, align);
+        let mut done = 0;
+        let mut ok = (0u64, 0u64);
+        while done < bytes {
+            let src = va + done;
+            let n = (crate::gpupages::PAGE - src % crate::gpupages::PAGE).min(bytes - done);
+            let to = (self.ring_cpu as u64 + at + done) as *mut u8;
+            let cpu = crate::gpupages::translate(src).filter(|&c| {
+                if c < ok.0 || c + n > ok.1 {
+                    ok = (c, crate::gpupages::readable_until(c, bytes - done));
+                }
+                c + n <= ok.1
+            });
+            if cpu.is_none() && crate::gpupages::translate(src).is_some() {
+                UNCOMMITTED_READS.fetch_add(1, Relaxed);
+            }
+            match cpu {
+                _ if src < crate::gpupages::PAGE => unsafe { std::ptr::write_bytes(to, 0, n as usize) },
+                Some(cpu) => unsafe { std::ptr::copy_nonoverlapping(cpu as *const u8, to, n as usize) },
+                None => unsafe { std::ptr::write_bytes(to, 0, n as usize) },
+            }
+            done += n;
+        }
+        Some(at)
+    }
+
+    fn fill_texture(&self, resource: usize, list: &crate::list::State) {
+        let _t = crate::timing::timed(crate::timing::FILL);
+        if is_gpu_texture(resource) {
+            return;
+        }
+        let frame = crate::present::PRESENTS.load(Relaxed);
+        if let Some(w) = WATCH.lock().unwrap().get_or_insert_with(HashMap::new).get(&resource) {
+            if w.skip || frame < w.next {
+                return;
+            }
+        }
+        let st = unsafe { crate::resource::state(resource as *mut Header) };
+        let d1 = st.desc;
+        let skip = |why: &str| {
+            WATCH.lock().unwrap().get_or_insert_with(HashMap::new).insert(resource, Watch { hash: 0, next: 0, interval: 0, skip: true });
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                crate::warn(format_args!("texture not filled ({}x{} format {} flags {:#x} dim {}): {why}", d1.width, d1.height, d1.format, d1.flags, d1.dimension));
+            }
+        };
+        if d1.dimension != 3 {
+            return skip("not 2D");
+        }
+        if d1.flags & 0x3 != 0 {
+            return skip("the GPU writes it (render target or depth)");
+        }
+        if crate::formats::resource_format(d1.format) != d1.format {
+            return skip("its PC format differs");
+        }
+        let Some(pc_res) = (unsafe { crate::resource::pc_resource(resource as *mut Header) }) else { return skip("no PC resource") };
+        let desc = crate::resource::ResourceDesc { dimension: d1.dimension, alignment: d1.alignment, width: d1.width, height: d1.height, depth_or_array_size: d1.depth_or_array_size, mip_levels: d1.mip_levels, format: d1.format, sample_count: d1.sample_count, sample_quality: d1.sample_quality, layout: d1.layout, flags: d1.flags };
+        let Some(computer) = crate::xg::Computer::new(&desc) else { return skip("XG made no address computer") };
+        let Some(tiled) = crate::gpupages::translate(st.va) else { return skip("its memory is a null page") };
+        let Some(size) = crate::xg::layout(&desc).map(|a| a.size) else { return skip("XG gave no size") };
+        {
+            let mut overlap: Vec<(usize, u64, u64)> = Vec::new();
+            for k in 0..=16u64 {
+                let at = st.va + (size.saturating_sub(1)) * k / 16;
+                if let Some((b, start, width)) = crate::resource::buffer_object_containing(at) {
+                    if is_gpu_written(b) && !overlap.iter().any(|o| o.0 == b as usize) {
+                        overlap.push((b as usize, start, width));
+                    }
+                }
+            }
+            if !overlap.is_empty() {
+                static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap();
+                if said.len() < 40 && !said.contains(&st.va) {
+                    said.push(st.va);
+                    crate::warn(format_args!("a {}x{} format {} texture at {:#x} ({} bytes) shares memory with {} GPU-written buffer(s): first at {:#x}, {} bytes", d1.width, d1.height, d1.format, st.va, size, overlap.len(), overlap[0].1, overlap[0].2));
+                }
+            }
+        }
+        if crate::gpupages::readable_until(tiled, size) < tiled + size {
+            return;
+        }
+        let h = unsafe { fingerprint(tiled as *const u8, size as usize) };
+        let mut refill = false;
+        {
+            let mut g = WATCH.lock().unwrap();
+            let m = g.get_or_insert_with(HashMap::new);
+            match m.get_mut(&resource) {
+                Some(w) if w.hash == h => {
+                    w.interval = (w.interval * 2).clamp(1, 16);
+                    w.next = frame + w.interval;
+                    return;
+                }
+                Some(w) => {
+                    w.hash = h;
+                    w.interval = 1;
+                    w.next = frame + 1;
+                    refill = true;
+                }
+                None => {
+                    m.insert(resource, Watch { hash: h, next: frame + 1, interval: 1, skip: false });
+                }
+            }
+        }
+        let Some(device) = crate::device::device() else { return };
+        let pc_desc = unsafe { pc_res.GetDesc() };
+        let subs = d1.mip_levels.max(1) as u32 * d1.depth_or_array_size.max(1) as u32;
+        let mut copies = Vec::new();
+        for sub in 0..subs {
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut rows = 0u32;
+            let mut row_bytes = 0u64;
+            let mut total = 0u64;
+            unsafe { crate::device::state(device).pc.GetCopyableFootprints(&pc_desc, sub, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total)) };
+            let len = total.next_multiple_of(512);
+            if len > RING / 4 {
+                return;
+            }
+            let at = self.alloc(len, 512);
+            let pitch = fp.Footprint.RowPitch;
+            let dst = (self.ring_cpu as u64 + at) as *mut u8;
+            let mips = d1.mip_levels.max(1) as u32;
+            let _ = refill;
+            if sub == 0 {
+                *FILLED_TIMES.lock().unwrap().get_or_insert_with(HashMap::new).entry(resource).or_insert(0) += 1;
+            }
+            let detiler = detiler_for(&computer, &desc, sub, sub % mips, sub / mips, rows, row_bytes, pitch, size);
+            let hr = match detiler {
+                Some(d) => {
+                    DETILED.fetch_add(1, Relaxed);
+                    unsafe { d.copy(tiled as *const u8, dst, pitch as u64) };
+                    0
+                }
+                None => {
+                    XG_FILLS.fetch_add(1, Relaxed);
+                    unsafe { computer.copy_from(dst, sub, tiled as *const u8, pitch, pitch * rows.max(1)) }
+                }
+            };
+            if hr == 0 && sub == 0 {
+                dump_texture(&desc, dst, pitch as u64, rows as u64, row_bytes, tiled as *const u8);
+            }
+            if hr != 0 {
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                if SAID.fetch_add(1, Relaxed) < 3 {
+                    crate::warn(format_args!("XG CopyFromSubresource failed ({hr:#x}) for a {}x{} format {} texture", d1.width, d1.height, d1.format));
+                }
+                return;
+            }
+            fp.Offset = at;
+            copies.push((sub, fp));
+        }
+        crate::list::with_current(list, |l| {
+            unsafe {
+                l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                for (sub, fp) in &copies {
+                    let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&pc_res), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *sub } };
+                    let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&self.ring), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
+                    l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                }
+                l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        });
+        static FILLED: AtomicU32 = AtomicU32::new(0);
+        if FILLED.fetch_add(1, Relaxed) < 5 {
+            crate::warn(format_args!("texture filled from the title's memory: {}x{} format {}, {} subresources", d1.width, d1.height, d1.format, copies.len()));
+        }
+    }
+
+    fn note_gpu_write(&self, resource: usize) {
+        if WATCH.lock().unwrap().get_or_insert_with(HashMap::new).contains_key(&resource) {
+            return;
+        }
+        let st = unsafe { crate::resource::state(resource as *mut Header) };
+        let d1 = st.desc;
+        let desc = crate::resource::ResourceDesc { dimension: d1.dimension, alignment: d1.alignment, width: d1.width, height: d1.height, depth_or_array_size: d1.depth_or_array_size, mip_levels: d1.mip_levels, format: d1.format, sample_count: d1.sample_count, sample_quality: d1.sample_quality, layout: d1.layout, flags: d1.flags };
+        let (Some(tiled), Some(size)) = (crate::gpupages::translate(st.va), crate::xg::layout(&desc).map(|a| a.size)) else { return };
+        if crate::gpupages::readable_until(tiled, size) < tiled + size {
+            return;
+        }
+        let h = unsafe { fingerprint(tiled as *const u8, size as usize) };
+        let frame = crate::present::PRESENTS.load(Relaxed);
+        WATCH.lock().unwrap().get_or_insert_with(HashMap::new).insert(resource, Watch { hash: h, next: frame + 1, interval: 1, skip: false });
+    }
+
+    fn null_raw_view(&self, uav: bool) -> Result<u32, String> {
+        let (i, h) = self.view();
+        let device = crate::device::device().ok_or("no device")?;
+        unsafe {
+            if uav {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+                };
+                crate::device::state(device).pc.CreateUnorderedAccessView(None, None, Some(&desc), h);
+            } else {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+                };
+                crate::device::state(device).pc.CreateShaderResourceView(None, Some(&desc), h);
+            }
+        }
+        Ok(i)
+    }
+
+    fn raw_view(&self, at: u64, bytes: u64) -> u32 {
+        let (i, h) = self.view();
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: at / 4, NumElements: (bytes.next_multiple_of(4) / 4).max(1) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        if let Some(d) = crate::device::device() {
+            unsafe { crate::device::state(d).pc.CreateShaderResourceView(&self.ring, Some(&desc), h) };
+        }
+        i
+    }
+
+    fn raw_view_of(&self, res: &ID3D12Resource, at: u64, bytes: u64, uav: bool) -> Result<u32, String> {
+        if at % 4 != 0 {
+            return Err(format!("a raw view at byte {at} (not a multiple of 4)"));
+        }
+        let d = unsafe { res.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            return Err("a raw buffer view of a PC resource that is not a buffer".into());
+        }
+        let n = view_range(at, bytes, d.Width)?;
+        if uav && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            return Err("a writable raw view of a PC buffer made without unordered access".into());
+        }
+        let (i, h) = self.view();
+        let device = crate::device::device().ok_or("no device")?;
+        unsafe {
+            if uav {
+                let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: at / 4, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+                };
+                crate::device::state(device).pc.CreateUnorderedAccessView(res, None, Some(&desc), h);
+            } else {
+                let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: at / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+                };
+                crate::device::state(device).pc.CreateShaderResourceView(res, Some(&desc), h);
+            }
+        }
+        Ok(i)
+    }
+
+    fn gpu_own(&self, r: *mut Header, list: &crate::list::State) -> Result<ID3D12Resource, String> {
+        let pc_res = unsafe { crate::resource::pc_resource(r) }.ok_or("a buffer written by the GPU has no PC resource")?;
+        let first = GPU_WRITTEN.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).insert(r as usize);
+        if first {
+            let st = unsafe { crate::resource::state(r) };
+            let (va, width) = (st.va, st.desc.width);
+            let mut done = 0;
+            while done < width {
+                let n = (width - done).min(RING / 8);
+                let at = self.upload(va + done, n).ok_or("a GPU-written buffer too big for the ring")?;
+                crate::list::with_current(list, |l| {
+                    unsafe {
+                        l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        l.CopyBufferRegion(&pc_res, done, &self.ring, at, n);
+                        l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                })
+                .ok_or("the list has no PC piece recording")?;
+                done += n;
+            }
+        }
+        Ok(pc_res)
+    }
+
+    fn buffer_read(&self, list: &crate::list::State, va: u64, bytes: u64) -> Result<u32, String> {
+        if let Some((r, start, width)) = crate::resource::buffer_object_containing(va) {
+            if is_gpu_written(r) {
+                let pc_res = unsafe { crate::resource::pc_resource(r) }.ok_or("a GPU-written buffer with no PC resource")?;
+                return self.raw_view_of(&pc_res, va - start, bytes.min(start + width - va), false);
+            }
+        }
+        if bytes >= RESIDENT_MIN {
+            match self.resident_view(va, bytes) {
+                Ok(i) => return Ok(i),
+                Err(why) => {
+                    static SAID: AtomicU32 = AtomicU32::new(0);
+                    if SAID.fetch_add(1, Relaxed) < 4 {
+                        crate::warn(format_args!("a large buffer view stays on the ring: {why}"));
+                    }
+                }
+            }
+        }
+        let at = self.upload_for(list, va, bytes).ok_or("a buffer too big for the ring")?;
+        Ok(self.raw_view(at, bytes))
+    }
+
+    fn resident_view(&self, va: u64, bytes: u64) -> Result<u32, String> {
+        let frame = crate::frames::current_token();
+        let copy = (frame % RESIDENT_COPIES as u64) as usize;
+        let mut g = RESIDENT.lock().unwrap();
+        let map = g.get_or_insert_with(HashMap::new);
+        if !map.contains_key(&(va, bytes)) {
+            let total: u64 = map.keys().map(|k| k.1).sum::<u64>() * RESIDENT_COPIES as u64;
+            if total + bytes * RESIDENT_COPIES as u64 > RESIDENT_BUDGET {
+                return Err(format!("resident copies would pass {} MB", RESIDENT_BUDGET >> 20));
+            }
+            let device = crate::device::device().ok_or("no device")?;
+            let copies = unsafe {
+                let dev = &crate::device::state(device).pc;
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes.next_multiple_of(65536), Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                let mut v = Vec::new();
+                for _ in 0..RESIDENT_COPIES {
+                    let mut r: Option<ID3D12Resource> = None;
+                    dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).map_err(|e| format!("a resident copy of {bytes} bytes: {e}"))?;
+                    let r = r.ok_or("no resource")?;
+                    let mut p = std::ptr::null_mut();
+                    r.Map(0, None, Some(&mut p)).map_err(|e| format!("mapping a resident copy: {e}"))?;
+                    v.push((r, p as usize, Vec::new()));
+                }
+                v
+            };
+            map.insert((va, bytes), Arc::new(Mutex::new(Resident { copies, page_hash: Vec::new(), page_ver: Vec::new(), hashed: u64::MAX })));
+            RESIDENT_BYTES.fetch_add(bytes * RESIDENT_COPIES as u64, Relaxed);
+        }
+        let view = map.get(&(va, bytes)).unwrap().clone();
+        drop(g);
+        let mut rg = view.lock().unwrap();
+        let r = &mut *rg;
+        let page = crate::gpupages::PAGE;
+        let first = va - va % page;
+        let chunks = ((va + bytes - first).div_ceil(page)) as usize;
+        let chunk = |k: usize| {
+            let a = (first + k as u64 * page).max(va);
+            let b = (first + (k as u64 + 1) * page).min(va + bytes);
+            (a, b - a)
+        };
+        let source = |a: u64, n: u64| -> Option<u64> { crate::gpupages::translate(a).filter(|&c| c + n <= crate::gpupages::readable_until(c, n)) };
+        if r.hashed != frame {
+            let t = std::time::Instant::now();
+            r.page_hash.resize(chunks, u64::MAX);
+            r.page_ver.resize(chunks, 0);
+            for k in 0..chunks {
+                let (a, n) = chunk(k);
+                let h = match source(a, n) {
+                    Some(c) => unsafe { fingerprint(c as *const u8, n as usize) },
+                    None => 0x5A5A_5A5A_5A5A_5A5A,
+                };
+                if h != r.page_hash[k] {
+                    r.page_hash[k] = h;
+                    r.page_ver[k] += 1;
+                }
+            }
+            r.hashed = frame;
+            RESIDENT_HASH_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+        }
+        let (res, cpu, held) = &mut r.copies[copy];
+        held.resize(chunks, 0);
+        for k in 0..chunks {
+            if held[k] != r.page_ver[k] {
+                let (a, n) = chunk(k);
+                let dst = (*cpu as u64 + (a - va)) as *mut u8;
+                unsafe {
+                    match source(a, n) {
+                        Some(c) => std::ptr::copy_nonoverlapping(c as *const u8, dst, n as usize),
+                        None => std::ptr::write_bytes(dst, 0, n as usize),
+                    }
+                }
+                RESIDENT_COPIED.fetch_add(n, Relaxed);
+                held[k] = r.page_ver[k];
+            }
+        }
+        let res = res.clone();
+        drop(rg);
+        self.raw_view_of(&res, 0, bytes, false)
+    }
+
+    fn table_sampler(&self, number: u64) -> Result<(u32, u32), String> {
+        let mut m = self.table_samplers.lock().unwrap();
+        if let Some(i) = m.get(&number) {
+            return Ok((*i, 0));
+        }
+        let src = crate::descriptors::handle(crate::descriptors::KIND_SAMPLER, number).ok_or("a sampler record with no PC sampler")?;
+        let i = self.next_sampler.fetch_add(1, Relaxed) % self.sampler_ring;
+        unsafe {
+            let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.samplers.GetCPUDescriptorHandleForHeapStart().ptr + (i * self.sampler_size) as usize };
+            let device = crate::device::device().ok_or("no device")?;
+            crate::device::state(device).pc.CopyDescriptorsSimple(1, h, src, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        }
+        m.insert(number, i);
+        Ok((i, 0))
+    }
+
+    fn static_sampler(&self, s: [u32; 4], cmp: bool) -> u32 {
+        let mut m = self.static_samplers.lock().unwrap();
+        if let Some(i) = m.get(&(s, cmp)) {
+            return *i;
+        }
+        let i = self.next_sampler.fetch_add(1, Relaxed) % self.sampler_ring;
+        let bits = |v: u64, hi: u32, lo: u32| ((v >> lo) & ((1u64 << (hi - lo + 1)) - 1)) as u32;
+        let lo = s[0] as u64 | (s[1] as u64) << 32;
+        let hi = s[2] as u64 | (s[3] as u64) << 32;
+        let addr = |m: u32| match m {
+            0 => D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+            1 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+            2 => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            3 | 5 | 7 => D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE,
+            _ => D3D12_TEXTURE_ADDRESS_MODE_BORDER,
+        };
+        let (mag, min, mip) = (bits(hi, 21, 20), bits(hi, 23, 22), bits(hi, 27, 26));
+        let aniso = mag >= 2 || min >= 2;
+        let linear = |f: u32| f == 1 || f == 3;
+        let filter = if aniso {
+            D3D12_FILTER_ANISOTROPIC
+        } else {
+            D3D12_FILTER((if mip == 2 { 0x1 } else { 0 }) | (if linear(mag) { 0x4 } else { 0 }) | (if linear(min) { 0x10 } else { 0 }))
+        };
+        let desc = D3D12_SAMPLER_DESC {
+            Filter: if cmp { D3D12_FILTER(filter.0 | 0x80) } else { filter },
+            AddressU: addr(bits(lo, 2, 0)),
+            AddressV: addr(bits(lo, 5, 3)),
+            AddressW: addr(bits(lo, 8, 6)),
+            MipLODBias: ((bits(hi, 11, 0) | bits(hi, 13, 12) << 12) as i32).wrapping_shl(18).wrapping_shr(18) as f32 / 256.0,
+            MaxAnisotropy: if aniso { 1 << bits(lo, 11, 9).min(4) } else { 1 },
+            ComparisonFunc: if cmp { D3D12_COMPARISON_FUNC(bits(lo, 14, 12) as i32 + 1) } else { D3D12_COMPARISON_FUNC_NEVER },
+            BorderColor: [0.0; 4],
+            MinLOD: bits(lo, 43, 32) as f32 / 256.0,
+            MaxLOD: if mip == 0 { 0.0 } else { bits(lo, 55, 44) as f32 / 256.0 },
+        };
+        unsafe {
+            let start = self.samplers.GetCPUDescriptorHandleForHeapStart();
+            if let Some(d) = crate::device::device() {
+                crate::device::state(d).pc.CreateSampler(&desc, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (i * self.sampler_size) as usize });
+            }
+        }
+        m.insert((s, cmp), i);
+        i
+    }
+}
+
+struct Pipeline {
+    vs: Translation,
+    ps: Translation,
+    vs_dxil: Vec<u8>,
+    ps_dxil: Vec<u8>,
+    count: u32,
+    blend: D3D12_BLEND_DESC,
+    rasterizer: Option<D3D12_RASTERIZER_DESC>,
+    depth: Option<D3D12_DEPTH_STENCIL_DESC>,
+    rect_gs: OnceLock<Result<Vec<u8>, String>>,
+    by_targets: Mutex<HashMap<(Vec<u32>, u32), ID3D12PipelineState>>,
+    mesh: bool,
+}
+
+unsafe impl Send for Pipeline {}
+unsafe impl Sync for Pipeline {}
+
+fn pending_mark(e: String) -> String {
+    if e.contains(crate::dxc::PENDING) {
+        format!("{e} retry at frame {}", crate::present::PRESENTS.load(Relaxed) + 30)
+    } else {
+        e
+    }
+}
+
+fn retry_now<T>(r: &Result<T, String>) -> bool {
+    match r {
+        Err(e) if e.contains(crate::dxc::PENDING) => e.rsplit("retry at frame ").next().and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| crate::present::PRESENTS.load(Relaxed) >= n),
+        _ => false,
+    }
+}
+
+fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
+    static CACHE: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
+    if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
+        if !retry_now(r) {
+            return r.clone();
+        }
+    }
+    let r = {
+        let _t = crate::timing::timed(crate::timing::BUILD);
+        build(pso).map(Arc::new).map_err(pending_mark)
+    };
+    match &r {
+        Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above)")),
+        Err(e) => crate::warn(format_args!("a pipeline {pso:#x} is not drawn: {e}")),
+    }
+    CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    r
+}
+
+fn vertex_inputs(container: &[u8], layout: &[crate::pso::InputElement]) -> Result<Vec<translate::VertexInput>, String> {
+    let mut offsets = Vec::with_capacity(layout.len());
+    let mut next: HashMap<u32, u32> = HashMap::new();
+    for e in layout {
+        let at = if e.offset == u32::MAX { *next.get(&e.slot).unwrap_or(&0) } else { e.offset };
+        let size = translate::vertex_format_bytes(e.format).ok_or_else(|| format!("vertex input format {} is not written yet", e.format))?;
+        next.insert(e.slot, at + size);
+        offsets.push(at);
+    }
+    let mut out = Vec::new();
+    for sig in bb_shader::xbox::input_signature(container) {
+        if sig.system_value != 0 {
+            continue;
+        }
+        let k = layout
+            .iter()
+            .position(|e| e.name.eq_ignore_ascii_case(&sig.name) && e.index == sig.index)
+            .ok_or_else(|| format!("vertex input {}{} is not in the pipeline's input layout ({} elements)", sig.name, sig.index, layout.len()))?;
+        let e = &layout[k];
+        if e.per_instance {
+            return Err(format!("per-instance vertex input {}{} is not written yet", sig.name, sig.index));
+        }
+        out.push(translate::VertexInput { vgpr: 4 + 4 * sig.register, mask: sig.mask, format: e.format, slot: e.slot, offset: offsets[k] });
+    }
+    Ok(out)
+}
+
+fn build(pso: usize) -> Result<Pipeline, String> {
+    let s = unsafe { crate::pso::state(pso as *const Header) };
+    if s.compute {
+        return Err("a compute pipeline used for a draw".into());
+    }
+    let code = |stage: &str| s.shaders.iter().find(|(n, _)| *n == stage).map(|(_, b)| b.clone());
+    let meta = |stage: &str| s.meta.iter().find(|(n, _)| n == &format!("{stage}_meta")).map(|(_, b)| b.clone()).unwrap_or_default();
+    if code("vs").is_none() && code("gs").is_some() {
+        return build_mesh(s);
+    }
+    let other = s.shaders.iter().any(|(n, _)| !matches!(*n, "vs" | "ps"));
+    let (Some(vs), false) = (code("vs"), other) else { return Err("not a VS + PS pipeline (other stages are not written yet)".into()) };
+    let ps = code("ps");
+    let unpack = |b: Vec<u8>, slot: usize| -> Result<Vec<u8>, String> {
+        if !b.starts_with(b"DXBC") {
+            return Ok(b);
+        }
+        let (code, s) = bb_shader::xbox::isa(&b).map_err(|e| format!("a DXIL pipeline's container: {e}"))?;
+        if s != slot {
+            return Err(format!("a DXIL pipeline's shader is in FSSM slot {s}, not {slot}"));
+        }
+        Ok(code)
+    };
+    let fetch_inputs = if vs.starts_with(b"DXBC") { Some(vertex_inputs(&vs, &s.inputs)?) } else { None };
+    let vs = unpack(vs, 4)?;
+    let ps = match ps {
+        Some(ps) => Some(unpack(ps, 5)?),
+        None => None,
+    };
+    let exports = s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| {
+        let w: Vec<u32> = p.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        translate::packet_exports(&w)
+    });
+    let ps_wave32 = s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| {
+        let w: Vec<u32> = p.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        translate::packet_ps_wave32(&w)
+    });
+    let tr = |stage: Stage, code: &[u8], meta: &[u8]| -> Result<Translation, String> {
+        let ins = bb_shader::decode::decode(code).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
+        translate::with_code(code, || translate::translate_exports_wave(stage, &ins, &translate::user_layout(meta), exports, if stage == Stage::Pixel { ps_wave32 } else { None })).map_err(|e| e.0)
+    };
+    let vs_t = match &fetch_inputs {
+        Some(inputs) => {
+            let ins = bb_shader::decode::decode(&vs).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
+            translate::with_code(&vs, || translate::translate_with_inputs(&ins, inputs)).map_err(|e| e.0)?
+        }
+        None => tr(Stage::Vertex, &vs, &meta("vs"))?,
+    };
+    let ps_t = match &ps {
+        Some(ps) => tr(Stage::Pixel, ps, &meta("ps"))?,
+        None => Translation::no_pixel_shader(),
+    };
+    let count = vs_t.attributes.iter().chain(&ps_t.attributes).map(|a| a + 1).max().unwrap_or(0);
+    let vs_dxil = crate::dxc::compile(&vs_t.hlsl_with(count, &ps_t.halves()), "vs_6_6")?;
+    let ps_dxil = match &ps {
+        Some(_) => crate::dxc::compile(&ps_t.hlsl(count), "ps_6_6")?,
+        None => Vec::new(),
+    };
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 8 {
+        let types: Vec<u32> = s.derived.iter().map(|d| u32::from_le_bytes([d[0], d[1], d[2], d[3]])).collect();
+        for d in &s.derived {
+            let w: Vec<u32> = d.chunks_exact(4).take(16).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            crate::warn(format_args!("derived state words: {w:x?}"));
+        }
+        if let Some((_, packet)) = s.meta.iter().find(|(n, _)| n == "packet") {
+            let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            crate::warn(format_args!("packet words 48..64: {:x?}", &w[48.min(w.len())..64.min(w.len())]));
+        }
+        crate::warn(format_args!("translated a pipeline: VS {} resources, PS {} resources, {} attributes, derived states {types:?}", vs_t.resources.len(), ps_t.resources.len(), count));
+    }
+    let mut blend = None;
+    let mut rasterizer = None;
+    let mut depth = None;
+    for d in &s.derived {
+        let ty = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        unsafe {
+            match ty {
+                0 => depth = Some((d.as_ptr().add(4) as *const D3D12_DEPTH_STENCIL_DESC).read_unaligned()),
+                1 => rasterizer = Some((d.as_ptr().add(4) as *const D3D12_RASTERIZER_DESC).read_unaligned()),
+                2 => blend = Some((d.as_ptr().add(4) as *const D3D12_BLEND_DESC).read_unaligned()),
+                _ => {}
+            }
+        }
+    }
+    let blend = match blend {
+        Some(b) => b,
+        None => {
+            let packet = s.meta.iter().find(|(n, _)| n == "packet").map(|(_, b)| b.as_slice()).unwrap_or(&[]);
+            decode_blend(packet)?
+        }
+    };
+    if ps.is_none() && depth.is_none() && s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| decode_depth(p)).is_none() {
+        return Err("a depth-only pipeline whose depth state is not known (packet layout not measured)".into());
+    }
+    if depth.is_none() {
+        if let Some((_, packet)) = s.meta.iter().find(|(n, _)| n == "packet") {
+            depth = decode_depth(packet);
+        }
+    }
+    if depth.is_none() {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 8 {
+            crate::warn(format_args!("a pipeline's depth-stencil state is not known (packet layout not measured): drawn without a depth test"));
+        }
+    }
+    Ok(Pipeline { vs: vs_t, ps: ps_t, vs_dxil, ps_dxil, count, blend, rasterizer, depth, rect_gs: OnceLock::new(), by_targets: Mutex::new(HashMap::new()), mesh: false })
+}
+
+fn build_mesh(s: &crate::pso::State) -> Result<Pipeline, String> {
+    let code = |stage: &str| s.shaders.iter().find(|(n, _)| *n == stage).map(|(_, b)| b.clone());
+    let meta = |stage: &str| s.meta.iter().find(|(n, _)| n == &format!("{stage}_meta")).map(|(_, b)| b.clone()).unwrap_or_default();
+    let Some(gs) = code("gs") else { return Err("a mesh pipeline without its mesh shader".into()) };
+    let ps = code("ps");
+    if gs.starts_with(b"DXBC") || ps.as_ref().is_some_and(|p| p.starts_with(b"DXBC")) {
+        return Err("a DXIL mesh pipeline is not written yet".into());
+    }
+    let packet = s.meta.iter().find(|(n, _)| n == "packet").map(|(_, b)| b.as_slice()).unwrap_or(&[]);
+    let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let info = translate::MeshInfo::from_packet(&w)?;
+    let dec = |c: &[u8]| bb_shader::decode::decode(c).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what));
+    let ms_t = translate::with_code(&gs, || dec(&gs).and_then(|c| translate::translate_mesh(&c, &translate::user_layout(&meta("gs")), &info).map_err(|e| e.0)))?;
+    let (ps_t, ms_dxil, ps_dxil) = match &ps {
+        Some(ps) => {
+            let ps_t = translate::with_code(ps, || dec(ps).and_then(|c| translate::translate_exports_wave(Stage::Pixel, &c, &translate::user_layout(&meta("ps")), translate::packet_exports(&w), translate::packet_ps_wave32(&w)).map_err(|e| e.0)))?;
+            let (ms_hlsl, ps_hlsl) = ms_t.hlsl_mesh(&ps_t)?;
+            (ps_t, crate::dxc::compile(&ms_hlsl, "ms_6_6")?, crate::dxc::compile(&ps_hlsl, "ps_6_6")?)
+        }
+        None => (Translation::no_pixel_shader(), crate::dxc::compile(&ms_t.hlsl_mesh_depth()?, "ms_6_6")?, Vec::new()),
+    };
+    let count = ms_t.attributes.iter().chain(&ps_t.attributes).map(|a| a + 1).max().unwrap_or(0);
+    let (mut blend, mut rasterizer, mut depth) = (None, None, None);
+    for d in &s.derived {
+        let ty = u32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+        unsafe {
+            match ty {
+                0 => depth = Some((d.as_ptr().add(4) as *const D3D12_DEPTH_STENCIL_DESC).read_unaligned()),
+                1 => rasterizer = Some((d.as_ptr().add(4) as *const D3D12_RASTERIZER_DESC).read_unaligned()),
+                2 => blend = Some((d.as_ptr().add(4) as *const D3D12_BLEND_DESC).read_unaligned()),
+                _ => {}
+            }
+        }
+    }
+    let blend = match blend {
+        Some(b) => b,
+        None => decode_blend(packet)?,
+    };
+    let depth = depth.or_else(|| decode_depth(packet));
+    let rasterizer = rasterizer.or_else(|| decode_raster_mesh(&w));
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Relaxed) < 8 {
+        crate::warn(format_args!("translated a mesh pipeline: MS {} resources, PS {} resources, {count} attributes, group {}, LDS {} bytes", ms_t.resources.len(), ps_t.resources.len(), info.group, info.lds));
+    }
+    Ok(Pipeline { vs: ms_t, ps: ps_t, vs_dxil: ms_dxil, ps_dxil, count, blend, rasterizer, depth, rect_gs: OnceLock::new(), by_targets: Mutex::new(HashMap::new()), mesh: true })
+}
+
+fn packet_layout(w: &[u32]) -> Option<usize> {
+    if (95..=127).contains(&w.len()) && w.len() % 2 == 1 && w[60] == u32::MAX && w[86] == u32::MAX {
+        Some(0)
+    } else if (108..=130).contains(&w.len()) && w[81] == u32::MAX && w[107] == u32::MAX {
+        Some(21)
+    } else {
+        None
+    }
+}
+
+fn decode_raster_mesh(w: &[u32]) -> Option<D3D12_RASTERIZER_DESC> {
+    if packet_layout(w) != Some(21) {
+        return None;
+    }
+    let mode = w[61];
+    if mode & !7 != 0x201a40 {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            crate::warn(format_args!("a mesh pipeline's PA_SU_SC_MODE_CNTL {mode:#x} is not the measured solid fill: drawn with D3D12's default rasterizer"));
+        }
+        return None;
+    }
+    let cull = match mode & 3 {
+        0 => D3D12_CULL_MODE_NONE,
+        1 => D3D12_CULL_MODE_FRONT,
+        2 => D3D12_CULL_MODE_BACK,
+        _ => return None,
+    };
+    Some(D3D12_RASTERIZER_DESC {
+        FillMode: D3D12_FILL_MODE_SOLID,
+        CullMode: cull,
+        FrontCounterClockwise: (mode & 4 == 0).into(),
+        DepthBias: f32::from_bits(w[66]) as i32,
+        DepthBiasClamp: 0.0,
+        SlopeScaledDepthBias: f32::from_bits(w[65]) / 16.0,
+        DepthClipEnable: (w[60] & 0x0C00_0000 == 0).into(),
+        ..Default::default()
+    })
+}
+
+const RECT_LIST: u32 = 17;
+
+fn rect_gs_source(count: u32) -> String {
+    let mut io = String::from("struct V {\n    float4 pos : SV_Position;\n");
+    let mut sum = String::from("    d.pos = a.pos + b.pos - c.pos;\n");
+    for k in 0..count {
+        io.push_str(&format!("    float4 a{k} : A{k};\n    nointerpolation float4 f{k} : F{k};\n"));
+        sum.push_str(&format!("    d.a{k} = a.a{k} + b.a{k} - c.a{k};\n    d.f{k} = c.f{k};\n"));
+    }
+    io.push_str("};\n");
+    format!(
+        "{io}bool corner(float2 c, float2 a, float2 b) {{ return (a.x == c.x && b.y == c.y) || (a.y == c.y && b.x == c.x); }}\n\
+         [maxvertexcount(4)]\nvoid main(triangle V v[3], inout TriangleStream<V> s) {{\n\
+         float2 p0 = v[0].pos.xy / v[0].pos.w, p1 = v[1].pos.xy / v[1].pos.w, p2 = v[2].pos.xy / v[2].pos.w;\n\
+         uint k = corner(p1, p0, p2) ? 1u : (corner(p0, p1, p2) ? 0u : 2u);\n\
+         V c = v[k], a = v[(k + 1u) % 3u], b = v[(k + 2u) % 3u];\n    V d = c;\n{sum}\
+         s.Append(a); s.Append(c); s.Append(d); s.Append(b);\n}}\n"
+    )
+}
+
+fn decode_blend(packet: &[u8]) -> Result<D3D12_BLEND_DESC, String> {
+    let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let Some(o) = packet_layout(&w) else {
+        return Err(format!("the packet's blend words are not where they were measured ({} dwords)", w.len()));
+    };
+    let factor = |c: u32| -> Result<D3D12_BLEND, String> { if c <= 10 { Ok(D3D12_BLEND(c as i32 + 1)) } else { Err(format!("blend factor code {c} is not written yet")) } };
+    let func = |c: u32| -> Result<D3D12_BLEND_OP, String> {
+        Ok(match c { 0 => D3D12_BLEND_OP_ADD, 1 => D3D12_BLEND_OP_SUBTRACT, 2 => D3D12_BLEND_OP_MIN, 3 => D3D12_BLEND_OP_MAX, 4 => D3D12_BLEND_OP_REV_SUBTRACT, c => return Err(format!("blend function code {c} is not written yet")) })
+    };
+    let mut desc = D3D12_BLEND_DESC { AlphaToCoverageEnable: false.into(), IndependentBlendEnable: true.into(), ..Default::default() };
+    for (k, rt) in desc.RenderTarget.iter_mut().enumerate() {
+        let c = w[52 + o + k];
+        let b = |hi: u32, lo: u32| (c >> lo) & ((1 << (hi - lo + 1)) - 1);
+        let separate = b(29, 29) == 1;
+        rt.BlendEnable = (b(30, 30) == 1).into();
+        rt.SrcBlend = factor(b(4, 0))?;
+        rt.BlendOp = func(b(7, 5))?;
+        rt.DestBlend = factor(b(12, 8))?;
+        rt.SrcBlendAlpha = if separate { factor(b(20, 16))? } else { rt.SrcBlend };
+        rt.BlendOpAlpha = if separate { func(b(23, 21))? } else { rt.BlendOp };
+        rt.DestBlendAlpha = if separate { factor(b(28, 24))? } else { rt.DestBlend };
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt.RenderTargetWriteMask = 0xF;
+    }
+    Ok(desc)
+}
+
+fn decode_depth(packet: &[u8]) -> Option<D3D12_DEPTH_STENCIL_DESC> {
+    let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let o = packet_layout(&w)?;
+    let (dc, sc, front, back) = (w[46 + o], w[47 + o], w[48 + o], w[49 + o]);
+    let b = |v: u32, hi: u32, lo: u32| (v >> lo) & ((1 << (hi - lo + 1)) - 1);
+    let func = |f: u32| D3D12_COMPARISON_FUNC(f as i32 + 1);
+    let op = |o: u32| -> Option<D3D12_STENCIL_OP> {
+        Some(D3D12_STENCIL_OP(match o { 0 => 1, 1 => 2, 3 => 3, 5 => 4, 6 => 5, 7 => 6, 8 => 7, 9 => 8, _ => return None }))
+    };
+    let back_enabled = b(dc, 7, 7) == 1;
+    let front_ops = D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: op(b(sc, 3, 0))?, StencilPassOp: op(b(sc, 7, 4))?, StencilDepthFailOp: op(b(sc, 11, 8))?, StencilFunc: func(b(dc, 10, 8)) };
+    let back_ops = if back_enabled {
+        D3D12_DEPTH_STENCILOP_DESC { StencilFailOp: op(b(sc, 15, 12))?, StencilPassOp: op(b(sc, 19, 16))?, StencilDepthFailOp: op(b(sc, 23, 20))?, StencilFunc: func(b(dc, 22, 20)) }
+    } else {
+        front_ops
+    };
+    let _ = back;
+    Some(D3D12_DEPTH_STENCIL_DESC {
+        DepthEnable: (b(dc, 1, 1) == 1).into(),
+        DepthWriteMask: if b(dc, 2, 2) == 1 { D3D12_DEPTH_WRITE_MASK_ALL } else { D3D12_DEPTH_WRITE_MASK_ZERO },
+        DepthFunc: func(b(dc, 6, 4)),
+        StencilEnable: (b(dc, 0, 0) == 1).into(),
+        StencilReadMask: b(front, 15, 8) as u8,
+        StencilWriteMask: b(front, 23, 16) as u8,
+        FrontFace: front_ops,
+        BackFace: back_ops,
+    })
+}
+
+fn dxgi_integer(f: u32) -> bool {
+    matches!(f, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
+}
+
+fn topology_type(t: u32) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
+    match t {
+        1 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+        2 | 3 | 10 | 11 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+        33..=64 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH,
+        _ => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+    }
+}
+
+impl Pipeline {
+    fn pc(&self, targets: &[u32], topology: u32, dsv_format: u32) -> Option<ID3D12PipelineState> {
+        let key = (targets.to_vec(), (if topology == RECT_LIST { 1000 } else { topology_type(topology).0 as u32 }) | dsv_format << 16);
+        let mut m = self.by_targets.lock().unwrap();
+        if let Some(p) = m.get(&key) {
+            return Some(p.clone());
+        }
+        let device = crate::device::device()?;
+        let pc = pc()?;
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        for (k, f) in targets.iter().take(8).enumerate() {
+            formats[k] = DXGI_FORMAT(*f as i32);
+        }
+        if self.mesh {
+            let p = self.pc_mesh(device, pc, targets, formats, dsv_format)?;
+            m.insert(key, p.clone());
+            return Some(p);
+        }
+        let blend = self.blend;
+        if topology == RECT_LIST && self.vs.writes_system_values() {
+            crate::warn(format_args!("a rect list draw whose vertex shader writes clip/cull distances or a layer/viewport index is not drawn (not written yet)"));
+            return None;
+        }
+        let gs = if topology == RECT_LIST {
+            match self.rect_gs.get_or_init(|| crate::dxc::compile(&rect_gs_source(self.count), "gs_6_6")) {
+                Ok(b) => Some(b.clone()),
+                Err(e) => {
+                    crate::warn(format_args!("the rect list geometry shader did not compile: {e}"));
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(pc.root.clone())),
+            GS: gs.as_ref().map(|b| D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr() as *const _, BytecodeLength: b.len() }).unwrap_or_default(),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.vs_dxil.as_ptr() as *const _, BytecodeLength: self.vs_dxil.len() },
+            PS: if self.ps_dxil.is_empty() { D3D12_SHADER_BYTECODE::default() } else { D3D12_SHADER_BYTECODE { pShaderBytecode: self.ps_dxil.as_ptr() as *const _, BytecodeLength: self.ps_dxil.len() } },
+            BlendState: blend,
+            SampleMask: u32::MAX,
+            RasterizerState: {
+                let mut r = self.rasterizer.unwrap_or(D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() });
+                if topology == RECT_LIST {
+                    r.CullMode = D3D12_CULL_MODE_NONE;
+                }
+                r
+            },
+            DepthStencilState: match (self.depth, dsv_format) {
+                (Some(mut ds), f) if f != 0 => {
+                    if !matches!(f, 20 | 45) {
+                        ds.StencilEnable = false.into();
+                    }
+                    ds
+                }
+                _ => D3D12_DEPTH_STENCIL_DESC::default(),
+            },
+            DSVFormat: DXGI_FORMAT(if self.depth.is_some() { dsv_format as i32 } else { 0 }),
+            PrimitiveTopologyType: topology_type(topology),
+            NumRenderTargets: targets.len().min(8) as u32,
+            RTVFormats: formats,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let r: windows::core::Result<ID3D12PipelineState> = {
+            let _t = crate::timing::timed(crate::timing::DRIVER);
+            unsafe { crate::device::state(device).pc.CreateGraphicsPipelineState(&desc) }
+        };
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        match r {
+            Ok(p) => {
+                m.insert(key, p.clone());
+                Some(p)
+            }
+            Err(e) => {
+                crate::warn(format_args!("a translated pipeline was refused by the PC: {e}"));
+                None
+            }
+        }
+    }
+}
+
+#[repr(C, align(8))]
+struct Sub<T> {
+    ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE,
+    inner: T,
+}
+
+#[repr(C)]
+struct MeshStream {
+    root: Sub<*mut std::ffi::c_void>,
+    ms: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+    rts: Sub<D3D12_RT_FORMAT_ARRAY>,
+    dsv: Sub<DXGI_FORMAT>,
+    sample: Sub<DXGI_SAMPLE_DESC>,
+}
+
+impl Pipeline {
+    fn pc_mesh(&self, device: *mut Header, pc: &Pc, targets: &[u32], formats: [DXGI_FORMAT; 8], dsv_format: u32) -> Option<ID3D12PipelineState> {
+        let depth = match (self.depth, dsv_format) {
+            (Some(mut ds), f) if f != 0 => {
+                if !matches!(f, 20 | 45) {
+                    ds.StencilEnable = false.into();
+                }
+                ds
+            }
+            _ => D3D12_DEPTH_STENCIL_DESC::default(),
+        };
+        let stream = MeshStream {
+            root: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, inner: pc.root.as_raw() },
+            ms: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, inner: D3D12_SHADER_BYTECODE { pShaderBytecode: self.vs_dxil.as_ptr() as *const _, BytecodeLength: self.vs_dxil.len() } },
+            ps: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, inner: if self.ps_dxil.is_empty() { D3D12_SHADER_BYTECODE::default() } else { D3D12_SHADER_BYTECODE { pShaderBytecode: self.ps_dxil.as_ptr() as *const _, BytecodeLength: self.ps_dxil.len() } } },
+            blend: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, inner: self.blend },
+            mask: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, inner: u32::MAX },
+            raster: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, inner: self.rasterizer.unwrap_or(D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() }) },
+            depth: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, inner: depth },
+            rts: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, inner: D3D12_RT_FORMAT_ARRAY { RTFormats: formats, NumRenderTargets: targets.len().min(8) as u32 } },
+            dsv: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, inner: DXGI_FORMAT(if self.depth.is_some() { dsv_format as i32 } else { 0 }) },
+            sample: Sub { ty: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, inner: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 } },
+        };
+        let desc = D3D12_PIPELINE_STATE_STREAM_DESC { SizeInBytes: std::mem::size_of::<MeshStream>(), pPipelineStateSubobjectStream: &stream as *const _ as *mut _ };
+        let dev2: ID3D12Device2 = match unsafe { crate::device::state(device) }.pc.cast() {
+            Ok(d) => d,
+            Err(e) => {
+                crate::warn(format_args!("the PC device has no ID3D12Device2 (mesh pipelines): {e}"));
+                return None;
+            }
+        };
+        match unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) } {
+            Ok(p) => Some(p),
+            Err(e) => {
+                crate::warn(format_args!("a translated mesh pipeline was refused by the PC: {e}"));
+                None
+            }
+        }
+    }
+}
+
+pub static DRAWN: AtomicU64 = AtomicU64::new(0);
+pub static NOT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, list: &crate::list::State) -> Option<u64> {
+    let (rr, ur) = t.table_rows();
+    let (res_n, user_n) = (rr as usize * 4, ur as usize * 4);
+    let total = 2 * res_n + user_n + 4 + if t.dynamic() { 8 } else { 0 };
+    if total > 4096 * 4 {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            crate::warn(format_args!("a shader's per-draw table of {total} dwords is over D3D12's 64 KB constant buffer"));
+        }
+        return None;
+    }
+    let mut c = vec![0u32; total];
+    BIND_NOTES.with(|n| n.borrow_mut().clear());
+    for (k, r) in t.resources.iter().enumerate() {
+        let (index, stride) = match resolve(pc, r, d, user, t, list) {
+            Ok(v) => {
+                if !matches!(r, Resource::TableTexture { .. } | Resource::TableImage { .. }) {
+                    note_binding(format!("r{k} {r:?}: heap {}", v.0));
+                }
+                v
+            }
+            Err(why) => {
+                let kind = format!("{r:?}");
+                note_skip(&format!("bind {}: {why}", kind.split([' ', '(']).next().unwrap_or("?")));
+                LAST_BIND_FAILURE.with(|f| *f.borrow_mut() = format!("resource {k} of {} ({r:?}): {why}", t.resources.len()));
+                static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap();
+                if said.len() < 20 && !said.contains(&why) {
+                    said.push(why.clone());
+                    crate::warn(format_args!("a resource is not bound ({r:?}): {why}"));
+                }
+                return None;
+            }
+        };
+        c[k] = index;
+        c[res_n + k] = stride;
+    }
+    for (k, u) in user.iter().enumerate().take(user_n) {
+        c[2 * res_n + k] = *u;
+    }
+    c[2 * res_n + user_n] = base_vertex;
+    if t.dynamic() {
+        match mirror::heap_rows(pc, d, t, list) {
+            Ok(rows) => c[2 * res_n + user_n + 4..].copy_from_slice(&rows),
+            Err(why) => {
+                static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let mut said = SAID.lock().unwrap();
+                if said.len() < 8 && !said.contains(&why) {
+                    said.push(why.clone());
+                    crate::warn(format_args!("a draw is not made: {why}"));
+                }
+                return None;
+            }
+        }
+    }
+    let bytes = (c.len() * 4) as u64;
+    let len = bytes.next_multiple_of(256);
+    let at = pc.alloc(len, 256);
+    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr() as *const u8, (pc.ring_cpu as u64 + at) as *mut u8, bytes as usize) };
+    Some(pc.ring_va + at)
+}
+
+fn crash_dir() -> std::path::PathBuf {
+    let d = std::env::var_os("BLACKBEBE_RUNS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Blackbebe").join("runs")
+    });
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+pub fn code_hash(b: &[u8]) -> u64 {
+    b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+fn cs_code(pso: usize) -> Option<Vec<u8>> {
+    let s = unsafe { crate::pso::state(pso as *const Header) };
+    s.shaders.iter().find(|(n, _)| *n == "cs").map(|(_, b)| b.clone())
+}
+
+pub fn crash_dump(compute: bool, pso: usize) {
+    let dir = crash_dir();
+    let dir = dir.as_path();
+    let write = |stage: &str, t: &Translation, attrs: u32| {
+        let f = dir.join(format!("crash-pipeline-{pso:x}-{stage}.hlsl"));
+        match std::fs::write(&f, t.hlsl(attrs)) {
+            Ok(()) => crate::warn(format_args!("DRED: its {stage} translation saved to {}", f.display())),
+            Err(e) => crate::warn(format_args!("DRED: could not save its {stage} translation: {e}")),
+        }
+    };
+    if compute {
+        match compute_pipeline(pso) {
+            Ok(p) => {
+                write("cs", &p.t, 0);
+                if let Some(c) = cs_code(pso) {
+                    let f = dir.join(format!("crash-pipeline-{pso:x}-cs-code-{:016x}.bin", code_hash(&c)));
+                    match std::fs::write(&f, &c) {
+                        Ok(()) => crate::warn(format_args!("DRED: its code saved to {}", f.display())),
+                        Err(e) => crate::warn(format_args!("DRED: could not save its code: {e}")),
+                    }
+                }
+            }
+            Err(e) => crate::warn(format_args!("DRED: that compute pipeline has no translation ({e})")),
+        }
+    } else {
+        match pipeline(pso) {
+            Ok(p) => {
+                write("vs", &p.vs, p.count);
+                write("ps", &p.ps, p.count);
+            }
+            Err(e) => crate::warn(format_args!("DRED: that pipeline has no translation ({e})")),
+        }
+    }
+}
+
+static GPU_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+fn is_gpu_written(r: *mut Header) -> bool {
+    GPU_WRITTEN.lock().unwrap().as_ref().is_some_and(|m| m.contains(&(r as usize)))
+}
+
+pub fn gpu_written(r: *mut Header) -> bool {
+    is_gpu_written(r)
+}
+
+fn wanted_dim(r: &Resource) -> Option<u32> {
+    match r {
+        Resource::TableTexture { dim, .. } => Some(match dim { 0 => 2, 2 => 8, 4 => 3, 5 => 5, _ => 4 }),
+        Resource::TableImage { dim, .. } => Some(match dim { 0 => 2, 1 => 4, 2 => 8, 3 => 9, 4 => 3, _ => 5 }),
+        _ => None,
+    }
+}
+
+pub static VIEWS_REMADE: AtomicU64 = AtomicU64::new(0);
+pub static VIEWS_NULLED: AtomicU64 = AtomicU64::new(0);
+
+std::thread_local! {
+    static LAST_BIND_FAILURE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+std::thread_local! {
+    static BIND_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_binding(s: String) {
+    if crate::diagnose::dred_on() {
+        BIND_NOTES.with(|n| n.borrow_mut().push(s));
+    }
+}
+
+pub fn take_bind_notes() -> String {
+    BIND_NOTES.with(|n| std::mem::take(&mut *n.borrow_mut()).join("; "))
+}
+
+fn bind_view(pc: &Pc, kind: u32, number: u64, wanted: Option<u32>, uav: bool) -> Result<u32, String> {
+    let src = crate::descriptors::handle(kind, number).ok_or("an image descriptor with no PC view")?;
+    let made = crate::descriptors::made(kind, number);
+    let (i, h) = pc.view();
+    let device = crate::device::device().ok_or("no device")?;
+    let dev = unsafe { &crate::device::state(device).pc };
+    let note = |what: &str| {
+        note_binding(format!(
+            "{} #{number} heap {i}: {what} (made {}, shader {})",
+            if uav { "UAV" } else { "SRV" },
+            made.as_ref().map(|m| {
+                let res = m.resource.as_ref().map(|r| { let d = unsafe { r.GetDesc() }; format!(", resource {:#x} {}x{}x{} mips {} format {}", windows::core::Interface::as_raw(r) as usize, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0) }).unwrap_or_default();
+                let words = match (m.srv, m.uav) {
+                    (Some(v), _) => unsafe { *(&v.Anonymous as *const _ as *const [u32; 3]) },
+                    (_, Some(v)) => unsafe { *(&v.Anonymous as *const _ as *const [u32; 3]) },
+                    _ => [0; 3],
+                };
+                let console = if uav { crate::descriptors::uav_resource(number) } else { crate::descriptors::srv_resource(number) };
+                let origin = console.map(|r| {
+                    let d = unsafe { crate::resource::state(r as *mut Header) }.desc;
+                    let fills = FILLED_TIMES.lock().unwrap().as_ref().and_then(|m| m.get(&r).copied()).unwrap_or(0);
+                    format!(", console flags {:#x}, filled from memory {fills} times, written by copies {}", d.flags, is_gpu_texture(r))
+                }).unwrap_or_default();
+                format!("dim {}{}{}{res}{origin}, view words {words:?}", m.dim, if m.null { " null" } else { "" }, if m.resource.is_none() && !m.null { " no resource" } else { "" })
+            }).unwrap_or_else(|| "unknown".into()),
+            wanted.map(|w| w.to_string()).unwrap_or_else(|| "?".into())
+        ))
+    };
+    let mismatch = match (wanted, made.as_ref()) {
+        (Some(want), Some(m)) if m.dim != want => Some((want, m)),
+        _ => None,
+    };
+    let Some((want, m)) = mismatch else {
+        unsafe { dev.CopyDescriptorsSimple(1, h, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        note("copied");
+        return Ok(i);
+    };
+    static SAID: Mutex<Vec<(u32, u32, bool)>> = Mutex::new(Vec::new());
+    let say = |how: &str| {
+        let mut said = SAID.lock().unwrap();
+        if said.len() < 16 && !said.contains(&(m.dim, want, uav)) {
+            said.push((m.dim, want, uav));
+            crate::warn(format_args!("a {} view made as dimension {}{} is read as dimension {want}: {how}", if uav { "UAV" } else { "SRV" }, m.dim, if m.null { " (null)" } else { "" }));
+        }
+    };
+    if m.dim == 4 && want == 5 && !m.null {
+        if let Some(res) = m.resource.as_ref() {
+            unsafe {
+                if let (false, Some(v)) = (uav, m.srv) {
+                    let t = v.Anonymous.Texture2D;
+                    let mut a = v;
+                    a.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    a.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: t.MostDetailedMip, MipLevels: t.MipLevels, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: t.PlaneSlice, ResourceMinLODClamp: t.ResourceMinLODClamp };
+                    dev.CreateShaderResourceView(res, Some(&a), h);
+                    VIEWS_REMADE.fetch_add(1, Relaxed);
+                    say("made again as a one-slice 2D array of the same resource");
+                    note("remade as a one-slice 2D array");
+                    return Ok(i);
+                }
+                if let (true, Some(v)) = (uav, m.uav) {
+                    let t = v.Anonymous.Texture2D;
+                    let mut a = v;
+                    a.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+                    a.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: t.MipSlice, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: t.PlaneSlice };
+                    dev.CreateUnorderedAccessView(res, None, Some(&a), h);
+                    VIEWS_REMADE.fetch_add(1, Relaxed);
+                    say("made again as a one-slice 2D array of the same resource");
+                    note("remade as a one-slice 2D array");
+                    return Ok(i);
+                }
+            }
+        }
+    }
+    if uav && want == 9 {
+        return Err("a cube image written through unordered access (no such D3D12 view)".into());
+    }
+    unsafe {
+        if uav {
+            let d = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_UAV_DIMENSION(want as i32), ..Default::default() };
+            dev.CreateUnorderedAccessView(None, None, Some(&d), h);
+        } else {
+            let d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, ViewDimension: D3D12_SRV_DIMENSION(want as i32), Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+            dev.CreateShaderResourceView(None, Some(&d), h);
+        }
+    }
+    VIEWS_NULLED.fetch_add(1, Relaxed);
+    say("bound as a null view of the shader's dimension");
+    note("null view of the shader's dimension");
+    Ok(i)
+}
+
+pub static UAV_READS: AtomicU64 = AtomicU64::new(0);
+
+fn bind_uav_as_srv(pc: &Pc, number: u64, wanted: Option<u32>) -> Result<u32, String> {
+    use crate::descriptors::KIND_UAV;
+    crate::descriptors::handle(KIND_UAV, number).ok_or("an image read through an unordered access descriptor with no PC view")?;
+    let m = crate::descriptors::made(KIND_UAV, number).ok_or("an image read through an unordered access descriptor that was not made")?;
+    let (Some(u), Some(res), false) = (m.uav, m.resource.as_ref(), m.null) else { return Err("an image read through a null unordered access descriptor".into()) };
+    if wanted.is_some_and(|w| w != m.dim) {
+        return Err(format!("an image read through an unordered access view of dimension {} as dimension {}", m.dim, wanted.unwrap_or(0)));
+    }
+    let (anonymous, format) = unsafe {
+        let rd = res.GetDesc();
+        let format = if u.Format == DXGI_FORMAT_UNKNOWN { rd.Format } else { u.Format };
+        let a = match u.ViewDimension {
+            D3D12_UAV_DIMENSION_TEXTURE1D => D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_SRV { MostDetailedMip: u.Anonymous.Texture1D.MipSlice, MipLevels: 1, ResourceMinLODClamp: 0.0 } },
+            D3D12_UAV_DIMENSION_TEXTURE1DARRAY => {
+                let t = u.Anonymous.Texture1DArray;
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_SRV { MostDetailedMip: t.MipSlice, MipLevels: 1, FirstArraySlice: t.FirstArraySlice, ArraySize: t.ArraySize, ResourceMinLODClamp: 0.0 } }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2D => {
+                let t = u.Anonymous.Texture2D;
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: t.MipSlice, MipLevels: 1, PlaneSlice: t.PlaneSlice, ResourceMinLODClamp: 0.0 } }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+                let t = u.Anonymous.Texture2DArray;
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: t.MipSlice, MipLevels: 1, FirstArraySlice: t.FirstArraySlice, ArraySize: t.ArraySize, PlaneSlice: t.PlaneSlice, ResourceMinLODClamp: 0.0 } }
+            }
+            D3D12_UAV_DIMENSION_TEXTURE3D => {
+                let t = u.Anonymous.Texture3D;
+                let depth = (rd.DepthOrArraySize as u32 >> t.MipSlice).max(1);
+                if t.FirstWSlice != 0 || (t.WSize != u32::MAX && t.WSize != depth) {
+                    return Err(format!("an image read through an unordered access view of part of a 3D texture's depth (slices {}..+{})", t.FirstWSlice, t.WSize));
+                }
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture3D: D3D12_TEX3D_SRV { MostDetailedMip: t.MipSlice, MipLevels: 1, ResourceMinLODClamp: 0.0 } }
+            }
+            d => return Err(format!("an image read through an unordered access view of dimension {} (a buffer or unknown)", d.0)),
+        };
+        (a, format)
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format, ViewDimension: D3D12_SRV_DIMENSION(u.ViewDimension.0), Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: anonymous };
+    let (i, h) = pc.view();
+    let device = crate::device::device().ok_or("no device")?;
+    unsafe { crate::device::state(device).pc.CreateShaderResourceView(res, Some(&desc), h) };
+    UAV_READS.fetch_add(1, Relaxed);
+    note_binding(format!("SRV of UAV #{number} heap {i}: made (made dim {}, resource {:#x}, format {})", m.dim, windows::core::Interface::as_raw(res) as usize, format.0));
+    Ok(i)
+}
+
+const ROOT_BUFFER_MAX: u64 = 1 << 20;
+const ROOT_BUFFER_UNOWNED: u64 = 256 << 10;
+
+fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translation, list: &crate::list::State) -> Result<(u32, u32), String> {
+    let at = |offset: u32, index: &translate::Index| -> Result<u32, String> {
+        match index {
+            Some((src, mul)) => Ok(offset.wrapping_add(draw_word(d, user_data, t, *src, 0)?.wrapping_mul(*mul))),
+            None => Ok(offset),
+        }
+    };
+    let table_slot = |user: u8, offset: u32| table_slot(d, user, offset);
+    if r.is_dynamic() {
+        return mirror::resolve_dynamic(pc, r);
+    }
+    match r {
+        Resource::TableWords { user, offset, index } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let k = t.resources.iter().position(|x| x == r).ok_or("a descriptor's words not in the translation")?;
+            mirror::resolve_words(pc, k, slot, t)
+        }
+        Resource::VertexBuffer { slot } => {
+            let (va, size, stride) = *d.vertex_buffers.get(*slot as usize).ok_or("vertex buffer slot out of range")?;
+            if va == 0 || size == 0 {
+                return Err(format!("vertex buffer {slot} not set"));
+            }
+            UP_KIND[0].fetch_add(size as u64, Relaxed);
+            Ok((pc.buffer_read(list, va, size as u64)?, stride))
+        }
+        Resource::TableBuffer { user, offset, index } | Resource::TableTyped { user, offset, index } => {
+            let typed = matches!(r, Resource::TableTyped { .. });
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x} (table {user} + {offset})"))?;
+            let (va, size) = match kind {
+                crate::descriptors::KIND_CBV => crate::descriptors::cbv(number).map(|(v, s)| (v, s as u64)).ok_or("an unknown constant buffer view")?,
+                crate::descriptors::KIND_SRV => match crate::descriptors::buffer_view(number) {
+                    Some(v) => v,
+                    None => {
+                        let what = match (crate::descriptors::srv_resource(number), crate::descriptors::made(crate::descriptors::KIND_SRV, number)) {
+                            (None, _) if null_views_on(t) => {
+                                NULL_BUFFER_READS.fetch_add(1, Relaxed);
+                                return Ok((pc.null_raw_view(false)?, if typed { 4 | 42 << 16 } else { 0 }));
+                            }
+                            (None, _) => "a null view".to_string(),
+                            (Some(_), Some(m)) => format!("a view of dimension {}", m.dim),
+                            (Some(r), None) => {
+                                let d = unsafe { crate::resource::state(r as *mut Header) }.desc;
+                                format!("a view not made yet of a resource of dimension {} format {}", d.dimension, d.format)
+                            }
+                        };
+                        return Err(format!("a shader resource view that is not a buffer read as one ({what})"));
+                    }
+                },
+                crate::descriptors::KIND_UAV => {
+                    let r = crate::descriptors::uav_resource(number).ok_or("an unordered access view with no resource")? as *mut Header;
+                    let (off, bytes) = crate::descriptors::uav_buffer_view(number).ok_or("an unordered access view that is not a buffer read as one")?;
+                    (unsafe { crate::resource::state(r) }.va + off, bytes)
+                }
+                k => return Err(format!("a descriptor of kind {k} read as a buffer")),
+            };
+            let word = if typed {
+                let (fmt, stride) = crate::descriptors::buffer_format(kind, number).ok_or("a typed buffer read through a view with no buffer format")?;
+                if !translate::typed_format_ok(fmt) {
+                    return Err(format!("a typed buffer read of DXGI format {fmt} (not written yet)"));
+                }
+                if stride > 0xFFFF {
+                    return Err(format!("a typed buffer read with an element stride of {stride} bytes"));
+                }
+                stride | fmt << 16
+            } else {
+                0
+            };
+            UP_KIND[1].fetch_add(size.max(16), Relaxed);
+            if size >= 1 << 20 {
+                let mut g = BIG_VIEWS.lock().unwrap();
+                *g.get_or_insert_with(HashMap::new).entry((va, size)).or_insert(0) += 1;
+            }
+            Ok((pc.buffer_read(list, va, size.max(16))?, word))
+        }
+        Resource::TableTexture { user, offset, index, .. } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
+            if let Some(r) = crate::descriptors::srv_resource(number) {
+                pc.fill_texture(r, list);
+            }
+            bind_view(pc, kind, number, wanted_dim(r), false).map(|i| (i, 0))
+        }
+        Resource::RootBuffer { user } => {
+            let lo = user_data.get(*user as usize).copied().unwrap_or(0) as u64;
+            let hi = user_data.get(*user as usize + 1).copied().unwrap_or(0) as u64 & 0xFFFF;
+            let va = lo | hi << 32;
+            if va == 0 {
+                return Err(format!("root buffer at user dword {user} is null"));
+            }
+            let size = match crate::resource::buffer_containing(va) {
+                Some((start, width)) => (start + width - va).min(ROOT_BUFFER_MAX),
+                None => {
+                    let mut n = 0;
+                    while n < ROOT_BUFFER_UNOWNED && crate::gpupages::translate(va + n).is_some() {
+                        n += crate::gpupages::PAGE - (va + n) % crate::gpupages::PAGE;
+                    }
+                    if n == 0 {
+                        return Err(format!("the root address {va:#x} is neither in a buffer resource nor mapped"));
+                    }
+                    n.min(ROOT_BUFFER_UNOWNED)
+                }
+            };
+            UP_KIND[2].fetch_add(size.max(16), Relaxed);
+            Ok((pc.buffer_read(list, va, size.max(16))?, 0))
+        }
+        Resource::RootRwBuffer { user } => {
+            let lo = user_data.get(*user as usize).copied().unwrap_or(0) as u64;
+            let hi = user_data.get(*user as usize + 1).copied().unwrap_or(0) as u64 & 0xFFFF;
+            let va = lo | hi << 32;
+            let (r, start, width) = crate::resource::buffer_object_containing(va).ok_or_else(|| format!("a root address written ({va:#x}) is in no buffer resource"))?;
+            let pc_res = pc.gpu_own(r, list)?;
+            if unsafe { pc_res.GetDesc() }.Flags.0 & 0x4 == 0 {
+                return Err("the buffer written through a root address has no unordered access on the PC".into());
+            }
+            UAVS.with(|u| u.borrow_mut().push(pc_res.clone()));
+            Ok((pc.raw_view_of(&pc_res, va - start, start + width - va, true)?, 0))
+        }
+        Resource::TableRwTyped { user, offset, index, stores } => {
+            let (i, _) = resolve(pc, &Resource::TableRwBuffer { user: *user, offset: *offset, index: *index }, d, user_data, t, list)?;
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
+            let (fmt, stride) = crate::descriptors::buffer_format(kind, number).ok_or("a typed buffer write through a view with no buffer format")?;
+            if !translate::typed_store_ok(fmt, *stores) || (*stores == 0 && !translate::typed_format_ok(fmt)) {
+                return Err(format!("typed buffer stores {stores:#x} into DXGI format {fmt} are not written yet"));
+            }
+            if stride > 0xFFFF {
+                return Err(format!("a typed buffer write with an element stride of {stride} bytes"));
+            }
+            Ok((i, stride | fmt << 16))
+        }
+        Resource::TableRwBuffer { user, offset, index } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
+            if kind != crate::descriptors::KIND_UAV {
+                return Err(format!("a buffer written through a descriptor of kind {kind}"));
+            }
+            let Some(r) = crate::descriptors::uav_resource(number) else {
+                if null_views_on(t) {
+                    NULL_BUFFER_WRITES.fetch_add(1, Relaxed);
+                    let stride = crate::descriptors::buffer_format(kind, number).map(|(_, s)| s).filter(|s| *s <= 0xFFFF).unwrap_or(0);
+                    return Ok((pc.null_raw_view(true)?, stride));
+                }
+                return Err("a written buffer's view has no resource".into());
+            };
+            let r = r as *mut Header;
+            let (off, bytes) = crate::descriptors::uav_buffer_view(number).ok_or("a written buffer's view is not a buffer view")?;
+            view_range(off, bytes, unsafe { crate::resource::state(r) }.desc.width)?;
+            let pc_res = pc.gpu_own(r, list)?;
+            if unsafe { pc_res.GetDesc() }.Flags.0 & 0x4 == 0 {
+                return Err("the buffer written has no unordered access on the PC".into());
+            }
+            UAVS.with(|u| u.borrow_mut().push(pc_res.clone()));
+            let stride = crate::descriptors::buffer_format(kind, number).map(|(_, s)| s).unwrap_or(0);
+            if stride > 0xFFFF {
+                return Err(format!("a written buffer view with an element stride of {stride} bytes"));
+            }
+            Ok((pc.raw_view_of(&pc_res, off, bytes, true)?, stride))
+        }
+        Resource::StaticSampler(s) => Ok((pc.static_sampler(*s, false), 0)),
+        Resource::StaticSamplerCmp(s) => Ok((pc.static_sampler(*s, true), 0)),
+        Resource::TableSampler { user, offset, index } | Resource::TableSamplerCmp { user, offset, index } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no sampler record at {slot:#x}"))?;
+            if kind != crate::descriptors::KIND_SAMPLER {
+                return Err(format!("a sampler table slot holds a descriptor of kind {kind}"));
+            }
+            pc.table_sampler(number)
+        }
+        Resource::TableImageAtomic { user, offset, index, dim, wide } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
+            if kind == crate::descriptors::KIND_UAV {
+                if let Some(r) = crate::descriptors::uav_resource(number) {
+                    let f = unsafe { crate::resource::state(r as *mut Header) }.desc.format;
+                    let ok = if *wide { matches!(f, 17 | 18) } else { matches!(f, 42 | 43) };
+                    if !ok {
+                        return Err(format!("a {}-bit image atomic on DXGI format {f} is not written yet", if *wide { 64 } else { 32 }));
+                    }
+                }
+            }
+            resolve(pc, &Resource::TableImage { user: *user, offset: *offset, dim: *dim, uav: true, index: *index, d16: false }, d, user_data, t, list)
+        }
+        Resource::TableImage { user, offset, uav, index, d16, .. } => {
+            let slot = table_slot(*user, at(*offset, index)?)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
+            let want = if *uav { crate::descriptors::KIND_UAV } else { crate::descriptors::KIND_SRV };
+            if !*uav && kind == crate::descriptors::KIND_UAV {
+                let i = bind_uav_as_srv(pc, number, wanted_dim(r))?;
+                if *d16 {
+                    d16_view_ok(kind, number)?;
+                }
+                return Ok((i, 0));
+            }
+            if kind != want {
+                return Err(format!("an image used as {} holds a descriptor of kind {kind}", if *uav { "unordered access" } else { "a shader resource" }));
+            }
+            if *uav {
+                if let Some(r) = crate::descriptors::uav_resource(number) {
+                    pc.note_gpu_write(r);
+                    if let Some(pc_res) = unsafe { crate::resource::pc_resource(r as *mut Header) } {
+                        let (pcf, d1) = unsafe { (pc_res.GetDesc(), crate::resource::state(r as *mut Header).desc) };
+                        if pcf.Flags.0 & 0x4 == 0 {
+                            return Err(format!("the image written has no unordered access on the PC (console flags {:#x}, format {}, {}x{}x{}; PC format {})", d1.flags, d1.format, d1.width, d1.height, d1.depth_or_array_size, pcf.Format.0));
+                        }
+                        if *d16 && dxgi_integer(d1.format) {
+                            return Err(format!("a 16-bit image store into DXGI format {} (an integer format) is not written yet", d1.format));
+                        }
+                        UAVS.with(|u| u.borrow_mut().push(pc_res));
+                    }
+                }
+            } else if let Some(r) = crate::descriptors::srv_resource(number) {
+                pc.fill_texture(r, list);
+            }
+            let i = bind_view(pc, kind, number, wanted_dim(r), *uav)?;
+            if *d16 && !*uav {
+                d16_view_ok(kind, number)?;
+            }
+            Ok((i, 0))
+        }
+    }
+}
+
+fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
+    let f16 = |f: u32| matches!(f, 10 | 34 | 54);
+    let made = crate::descriptors::made(kind, number).ok_or("a D16 image load's view is not made")?;
+    if made.null {
+        return Err("a D16 image load from a null view is not written yet".into());
+    }
+    let pc_format = made.srv.map(|v| v.Format.0 as u32).filter(|f| *f != 0).or_else(|| made.resource.as_ref().map(|r| unsafe { r.GetDesc() }.Format.0 as u32));
+    let title_format = match crate::descriptors::view_desc(kind, number) {
+        Some((_, Some(crate::descriptors::ViewDesc::Srv(v)))) if v.Format.0 != 0 => Some(v.Format.0 as u32),
+        Some((res, _)) if res != 0 => Some(unsafe { crate::resource::state(res as *mut Header) }.desc.format),
+        _ => None,
+    };
+    match (title_format, pc_format) {
+        (Some(a), Some(b)) if f16(a) && f16(b) => Ok(()),
+        (a, b) => Err(format!("a 16-bit image load (D16) from DXGI format {a:?} (PC view {b:?}) is not written yet: only 16-bit float formats load exactly")),
+    }
+}
+
+thread_local! {
+    static UAVS: std::cell::RefCell<Vec<ID3D12Resource>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn user_data(d: &DrawState) -> Vec<u32> {
+    if d.root_signature == 0 {
+        return Vec::new();
+    }
+    let rs = unsafe { crate::rootsig::state(d.root_signature as *const Header) };
+    let mut out = Vec::new();
+    for (k, (t, n, first)) in user_layout(&rs.blob).into_iter().enumerate() {
+        if out.len() < (first + n) as usize {
+            out.resize((first + n) as usize, 0);
+        }
+        let a = d.root.get(k).cloned().unwrap_or_default();
+        match (t, a) {
+            (0, RootArg::Table(h)) => out[first as usize] = h as u32,
+            (1, RootArg::Constants(v)) => {
+                for (j, x) in v.iter().take(n as usize).enumerate() {
+                    out[first as usize + j] = *x;
+                }
+            }
+            (_, RootArg::Address(va)) if n == 2 => {
+                out[first as usize] = va as u32;
+                out[first as usize + 1] = (va >> 32) as u32;
+            }
+            _ => {}
+        }
+    }
+    let (views, samplers) = heap_slots(&rs.blob);
+    for (slot, base) in [(views, d.view_heap), (samplers, d.sampler_heap)] {
+        if let Some(k) = slot {
+            if out.len() <= k as usize {
+                out.resize(k as usize + 1, 0);
+            }
+            out[k as usize] = base as u32;
+        }
+    }
+    out
+}
+
+pub fn draw(list: *mut Header, indexed: bool, count: u32, instances: u32, start: u32, base_vertex: i32, start_instance: u32) {
+    let _t = crate::timing::timed(crate::timing::DRAW);
+    launch(list, Launch::Draw { indexed, count, instances, start, base_vertex, start_instance });
+}
+
+#[derive(Clone, Copy)]
+enum Launch {
+    Draw { indexed: bool, count: u32, instances: u32, start: u32, base_vertex: i32, start_instance: u32 },
+    Mesh { groups: u32 },
+}
+
+const MESH_GROUPS_MAX: u32 = 65_535;
+
+const MESH_ROOT_PARAMETER: u32 = 2;
+
+pub fn dispatch_mesh(list: *mut Header, x: u32, y: u32, z: u32, flags: u64, payload: u64) {
+    let why = if flags != 0 {
+        Some("an amplification shader launch (DispatchMeshX flags 1) is not written yet")
+    } else if y != 1 || z != 1 {
+        Some("a DispatchMesh with Y or Z thread group counts other than 1 (not valid on Xbox) is not written yet")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        NOT_DRAWN.fetch_add(1, Relaxed);
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            crate::warn(format_args!("a mesh dispatch is not drawn: {why}"));
+        }
+        return;
+    }
+    if payload != 0 {
+        static SAID: AtomicU32 = AtomicU32::new(0);
+        if SAID.fetch_add(1, Relaxed) < 2 {
+            crate::warn(format_args!("DispatchMeshX payload {payload:#x} not passed (the title's mesh shaders read none)"));
+        }
+    }
+    if x > 0 {
+        launch(list, Launch::Mesh { groups: x });
+    }
+}
+
+fn launch(list: *mut Header, launch: Launch) {
+    let (indexed, count, instances, start, base_vertex, start_instance) = match launch {
+        Launch::Draw { indexed, count, instances, start, base_vertex, start_instance } => (indexed, count, instances, start, base_vertex, start_instance),
+        Launch::Mesh { groups } => (false, groups, 1, 0, 0, 0),
+    };
+    let mesh = matches!(launch, Launch::Mesh { .. });
+    let s = unsafe { crate::list::state(list) };
+    let (pso, d) = {
+        let r = s.rec.lock().unwrap();
+        (r.pso, r.draw.clone())
+    };
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if !mesh && LOGGED.fetch_add(1, Relaxed) < 12 {
+        crate::warn(format_args!(
+            "draw: {} count {count} instances {instances} start {start} base {base_vertex} topology {} vb0 {:?} ib {:?} rtvs {:?}",
+            if indexed { "indexed" } else { "plain" }, d.topology, d.vertex_buffers[0], d.index_buffer, d.rtvs
+        ));
+        let (va, size, stride) = d.vertex_buffers[0];
+        if d.topology == 17 && va != 0 && stride >= 12 && size >= 3 * stride {
+            let at = va + start as u64 * stride as u64;
+            let mut corners = Vec::new();
+            for k in 0..3u64 {
+                if let Some(cpu) = crate::gpupages::translate(at + k * stride as u64) {
+                    let p = unsafe { std::slice::from_raw_parts(cpu as *const f32, 3) };
+                    corners.push(format!("({}, {}, {})", p[0], p[1], p[2]));
+                }
+            }
+            crate::warn(format_args!("rect list vertices: {}", corners.join(" ")));
+        }
+    }
+    let ok = (|| -> Result<(), &'static str> {
+        if pso == 0 {
+            return Err("no pipeline set");
+        }
+        if d.root_signature == 0 {
+            return Err("no root signature set");
+        }
+        let p = pipeline(pso).map_err(|_| "the pipeline is not translated")?;
+        if p.mesh != mesh {
+            return Err(if p.mesh { "a mesh pipeline used by a draw call" } else { "DispatchMesh with a VS + PS pipeline" });
+        }
+        let pc = pc().ok_or("the PC heaps or ring could not be made")?;
+        let targets: Vec<u32> = d.rtvs.iter().map(|n| crate::descriptors::rtv_format(*n).unwrap_or(28)).collect();
+        let depth = d.dsv.and_then(|n| Some((crate::descriptors::handle(crate::descriptors::KIND_DSV, n)?, crate::descriptors::view_resource(crate::descriptors::KIND_DSV, n)?, crate::descriptors::dsv_format(n)?)));
+        let dsv_format = if p.depth.is_some() { depth.as_ref().map(|x| x.2).unwrap_or(0) } else { 0 };
+        let pc_pso = p.pc(&targets, d.topology, dsv_format).ok_or("the PC refused the pipeline")?;
+        let user = user_data(&d);
+        let bv = if indexed { base_vertex as u32 } else { 0 };
+        let vs_c = constants(pc, &p.vs, &d, &user, bv, s).ok_or("a vertex shader resource could not be resolved")?;
+        let ps_c = constants(pc, &p.ps, &d, &user, bv, s).ok_or("a pixel shader resource could not be resolved")?;
+        let mut parts: Vec<(u64, u32)> = Vec::new();
+        if mesh {
+            let mut first = 0;
+            while first < count {
+                let c = if first == 0 { vs_c } else { constants(pc, &p.vs, &d, &user, first, s).ok_or("a mesh shader resource could not be resolved")? };
+                parts.push((c, (count - first).min(MESH_GROUPS_MAX)));
+                first += MESH_GROUPS_MAX;
+            }
+        }
+        let rt: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> = d
+            .rtvs
+            .iter()
+            .filter_map(|n| Some((crate::descriptors::handle(crate::descriptors::KIND_RTV, *n)?, crate::descriptors::view_resource(crate::descriptors::KIND_RTV, *n)?)))
+            .collect();
+        let ib = if indexed {
+            let (va, size, format) = d.index_buffer.ok_or("an indexed draw without an index buffer")?;
+            let gpu = crate::resource::buffer_object_containing(va).filter(|(r, _, _)| is_gpu_written(*r)).and_then(|(r, start, _)| {
+                unsafe { crate::resource::pc_resource(r) }.map(|p| unsafe { p.GetGPUVirtualAddress() } + (va - start))
+            });
+            let location = match gpu {
+                Some(a) => a,
+                None => {
+                    UP_KIND[3].fetch_add(size as u64, Relaxed);
+                    pc.ring_va + pc.upload_for(s, va, size as u64).ok_or("the index buffer is too big for the ring")?
+                }
+            };
+            Some(D3D12_INDEX_BUFFER_VIEW { BufferLocation: location, SizeInBytes: size, Format: DXGI_FORMAT(format as i32) })
+        } else {
+            None
+        };
+        if rt.len() != d.rtvs.len() {
+            return Err("a render target view has no PC resource");
+        }
+        if std::env::var_os("BLACKBEBE_TRACE_PRESENTS").is_some() {
+            static N: AtomicU32 = AtomicU32::new(0);
+            if N.fetch_add(1, Relaxed) < 120 {
+                let names: Vec<String> = rt.iter().map(|(_, r)| format!("{:p}", r.as_raw())).collect();
+                crate::warn(format_args!("draw into PC {names:?} (rtv records {:?})", d.rtvs));
+            }
+        }
+        crate::list::with_current(s, |l| {
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(pc.views.clone()), Some(pc.samplers.clone())]);
+                l.SetGraphicsRootSignature(&pc.root);
+                l.SetPipelineState(&pc_pso);
+                l.SetGraphicsRootConstantBufferView(0, vs_c);
+                l.SetGraphicsRootConstantBufferView(1, ps_c);
+                if !mesh {
+                    l.IASetPrimitiveTopology(if d.topology == RECT_LIST { D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST } else { D3D_PRIMITIVE_TOPOLOGY(d.topology as i32) });
+                }
+                if !d.viewports.is_empty() {
+                    l.RSSetViewports(&d.viewports);
+                }
+                if !d.scissors.is_empty() {
+                    l.RSSetScissorRects(&d.scissors);
+                }
+                let handles: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = rt.iter().map(|(h, _)| *h).collect();
+                let ds = depth.as_ref().filter(|_| dsv_format != 0);
+                let ds_state = match p.depth {
+                    Some(x) if x.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL || (x.StencilEnable.as_bool() && x.StencilWriteMask != 0) => D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                    _ => D3D12_RESOURCE_STATE_DEPTH_READ,
+                };
+                let dsv_handle = ds.map(|x| x.0);
+                l.OMSetRenderTargets(handles.len() as u32, if handles.is_empty() { None } else { Some(handles.as_ptr()) }, false, dsv_handle.as_ref().map(|h| h as *const _));
+                if ds.is_some() {
+                    l.OMSetStencilRef(d.stencil_ref);
+                }
+                if let Some(f) = d.blend_factor {
+                    l.OMSetBlendFactor(Some(&f));
+                }
+                let mut to: Vec<D3D12_RESOURCE_BARRIER> = rt.iter().map(|(_, r)| crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)).collect();
+                let mut back: Vec<D3D12_RESOURCE_BARRIER> = rt.iter().map(|(_, r)| crate::present::barrier(r, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)).collect();
+                if let Some((_, r, _)) = ds {
+                    to.push(crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, ds_state));
+                    back.push(crate::present::barrier(r, ds_state, D3D12_RESOURCE_STATE_COMMON));
+                }
+                if !to.is_empty() {
+                    l.ResourceBarrier(&to);
+                }
+                match ib {
+                    Some(v) => {
+                        l.IASetIndexBuffer(Some(&v));
+                        l.DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+                    }
+                    None if mesh => match l.cast::<ID3D12GraphicsCommandList6>() {
+                        Ok(l6) => {
+                            let notes = take_bind_notes();
+                            shown_draw_note(&d, pso, &notes);
+                            capture_note("mesh draw", pso, &d, &notes);
+                            for (c, n) in &parts {
+                                l6.SetGraphicsRootConstantBufferView(MESH_ROOT_PARAMETER, *c);
+                                l6.DispatchMesh(*n, 1, 1);
+                                crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, false, pso, notes.clone());
+                            }
+                        }
+                        Err(e) => crate::warn(format_args!("the PC list has no ID3D12GraphicsCommandList6 (DispatchMesh): {e}")),
+                    },
+                    None => l.DrawInstanced(count, instances, start, start_instance),
+                }
+                if !mesh {
+                    let notes = take_bind_notes();
+                    shown_draw_note(&d, pso, &notes);
+                    capture_note("draw", pso, &d, &notes);
+                    crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, false, pso, notes);
+                }
+                if !back.is_empty() {
+                    l.ResourceBarrier(&back);
+                }
+            }
+        })
+        .ok_or("the list has no PC piece recording")
+    })();
+    match ok {
+        Ok(()) => {
+            DRAWN.fetch_add(1, Relaxed);
+        }
+        Err(why) => {
+            NOT_DRAWN.fetch_add(1, Relaxed);
+            let detail = if why == "the pipeline is not translated" && pso != 0 { pipeline(pso).err().unwrap_or_default() } else { why.to_string() };
+            note_skip(&detail);
+            let unbound = if why.ends_with("could not be resolved") { LAST_BIND_FAILURE.with(|l| l.borrow().clone()) } else { String::new() };
+            note_skipped(if mesh { "mesh draw" } else { "draw" }, pso, &d, &format!("{detail} {unbound}"));
+            if d.rtvs.iter().any(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n).is_some_and(|r| crate::present::is_shown(&r))) {
+                let detail = if pso == 0 { String::new() } else { pipeline(pso).err().unwrap_or_default() };
+                let detail = if why.ends_with("resource could not be resolved") { LAST_BIND_FAILURE.with(|f| f.borrow().clone()) } else { detail };
+                let key = format!("{why}: {detail}");
+                static SHOWN_SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let mut said = SHOWN_SAID.lock().unwrap();
+                if said.len() < 40 && !said.contains(&key) {
+                    said.push(key.clone());
+                    crate::warn(format_args!("a draw into the shown buffer is not drawn (pipeline {pso:#x}, {} render targets, topology {}): {key}", d.rtvs.len(), d.topology));
+                }
+            }
+            static SAID: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap();
+            if !said.contains(&why) {
+                said.push(why);
+                crate::warn(format_args!("a draw is not drawn: {why}"));
+            }
+        }
+    }
+}
+
+fn shown_draw_note(d: &DrawState, pso: usize, notes: &str) {
+    let Ok(spec) = std::env::var("BLACKBEBE_CAPTURE_AT") else { return };
+    let frame = crate::present::PRESENTS.load(Relaxed) + 1;
+    let (from, to) = match spec.split_once('-') {
+        Some((a, b)) => (a.parse().unwrap_or(0u64), b.parse().unwrap_or(0u64)),
+        None => (spec.parse().unwrap_or(0u64), spec.parse().unwrap_or(0u64)),
+    };
+    let step: u64 = std::env::var("BLACKBEBE_CAPTURE_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    if frame < from || frame > to || (frame - from) % step != 0 {
+        return;
+    }
+    if d.rtvs.iter().any(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n).is_some_and(|r| crate::present::is_shown(&r))) {
+        crate::warn(format_args!("frame {frame}: a draw into the shown buffer, pipeline {pso:#x}, {} targets: {notes}", d.rtvs.len()));
+    }
+}
+
+fn capture_frame() -> Option<u64> {
+    let spec = std::env::var("BLACKBEBE_CAPTURE_AT").ok()?;
+    let frame = crate::present::PRESENTS.load(Relaxed) + 1;
+    let (from, to) = match spec.split_once('-') {
+        Some((a, b)) => (a.parse().unwrap_or(0u64), b.parse().unwrap_or(0u64)),
+        None => (spec.parse().unwrap_or(0u64), spec.parse().unwrap_or(0u64)),
+    };
+    let step: u64 = std::env::var("BLACKBEBE_CAPTURE_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    (frame >= from && frame <= to && (frame - from) % step == 0).then_some(frame)
+}
+
+fn capture_note(kind: &str, pso: usize, d: &DrawState, notes: &str) {
+    if crate::framenotes::on() {
+        crate::framenotes::note(format!("{kind} pipeline {pso:#x} {}: {notes}", note_targets(kind, d)));
+    }
+    let Some(frame) = capture_frame() else { return };
+    let targets: Vec<String> = d.rtvs.iter().filter_map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n)).map(|r| format!("{:#x}", windows::core::Interface::as_raw(&r) as usize)).collect();
+    let line = format!("{kind} pipeline {pso:#x} targets [{}]: {notes}
+", if kind == "dispatch" { String::new() } else { targets.join(", ") });
+    let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Blackbebe").join("runs")) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(format!("capture-notes-{frame}.txt"));
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+fn note_targets(kind: &str, d: &DrawState) -> String {
+    if kind.ends_with("dispatch") {
+        return "targets []".into();
+    }
+    let raw = |r: ID3D12Resource| format!("{:#x}", windows::core::Interface::as_raw(&r) as usize);
+    let targets: Vec<String> = d.rtvs.iter().map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n).map(raw).unwrap_or_else(|| format!("rtv#{n}"))).collect();
+    let depth = d.dsv.map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_DSV, n).map(raw).unwrap_or_else(|| format!("dsv#{n}"))).unwrap_or_default();
+    format!("targets [{}] depth [{depth}]", targets.join(", "))
+}
+
+fn note_skipped(kind: &str, pso: usize, d: &DrawState, why: &str) {
+    if crate::framenotes::on() {
+        crate::framenotes::note(format!("skipped {kind} pipeline {pso:#x} {}: {why}", note_targets(kind, d)));
+    }
+}
+
+static SKIPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+
+fn note_skip(reason: &str) {
+    if reason.starts_with("bind ") {
+        let folded: String = reason.split(' ').map(|w| if w.trim_start_matches('(').starts_with("0x") && w.len() > 8 { "X" } else { w }).collect::<Vec<_>>().join(" ");
+        *SKIPS.lock().unwrap().get_or_insert_with(HashMap::new).entry(folded.chars().take(160).collect()).or_insert(0) += 1;
+        return;
+    }
+    let mut out = String::with_capacity(reason.len());
+    let mut chars = reason.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() {
+            while chars.peek().is_some_and(|d| d.is_ascii_alphanumeric()) {
+                chars.next();
+            }
+            out.push('#');
+        } else {
+            out.push(c);
+        }
+    }
+    out.truncate(140);
+    *SKIPS.lock().unwrap().get_or_insert_with(HashMap::new).entry(out).or_insert(0) += 1;
+}
+
+pub fn take_skips() -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = SKIPS.lock().unwrap().take().unwrap_or_default().into_iter().collect();
+    v.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    v
+}
+
+pub fn loops_cut() -> (u32, u32) {
+    match pc() {
+        Some(p) => unsafe { ((p.diag_cpu as *const u32).read_volatile(), (p.diag_cpu as *const u32).add(1).read_volatile()) },
+        None => (0, 0),
+    }
+}
+
+pub fn canaries() -> [(u32, Vec<u32>); 2] {
+    let Some(p) = pc() else { return [(0, Vec::new()), (0, Vec::new())] };
+    let read = |first: usize| {
+        let v: Vec<u32> = (0..256).map(|k| unsafe { (p.diag_cpu as *const u32).add(first + k).read_volatile() }).collect();
+        let nz: Vec<u32> = v.iter().copied().filter(|x| *x != 0).collect();
+        unsafe { std::ptr::write_bytes((p.diag_cpu as *mut u32).add(first), 0, 256) };
+        (nz.len() as u32, nz.into_iter().take(6).collect())
+    };
+    [read(256), read(512)]
+}
+
+pub fn loops_cut_by_shader() -> Vec<(u32, u32)> {
+    let Some(p) = pc() else { return Vec::new() };
+    (0..31usize)
+        .filter_map(|k| {
+            let (id, n) = unsafe { ((p.diag_cpu as *const u32).add(2 + 2 * k).read_volatile(), (p.diag_cpu as *const u32).add(3 + 2 * k).read_volatile()) };
+            (n > 0).then_some((id, n))
+        })
+        .collect()
+}
+
+const RESIDENT_MIN: u64 = 64 << 10;
+const RESIDENT_COPIES: usize = 4;
+const RESIDENT_BUDGET: u64 = 6 << 30;
+
+struct Resident {
+    copies: Vec<(ID3D12Resource, usize, Vec<u64>)>,
+    page_hash: Vec<u64>,
+    page_ver: Vec<u64>,
+    hashed: u64,
+}
+
+unsafe impl Send for Resident {}
+
+static RESIDENT: Mutex<Option<HashMap<(u64, u64), Arc<Mutex<Resident>>>>> = Mutex::new(None);
+pub static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+pub static RESIDENT_COPIED: AtomicU64 = AtomicU64::new(0);
+pub static RESIDENT_HASH_US: AtomicU64 = AtomicU64::new(0);
+
+pub static UP_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub static BIG_VIEWS: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None);
+
+pub static NULL_BUFFER_READS: AtomicU64 = AtomicU64::new(0);
+pub static NULL_BUFFER_WRITES: AtomicU64 = AtomicU64::new(0);
+
+fn null_views_on(t: &Translation) -> bool {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    match *MODE.get_or_init(|| std::env::var("BLACKBEBE_NULL_VIEWS").ok().map(|v| v.trim() != "0")) {
+        Some(on) => on,
+        None => t.stage != translate::Stage::Compute,
+    }
+}
+
+fn view_range(at: u64, bytes: u64, width: u64) -> Result<u32, String> {
+    let n = (bytes.next_multiple_of(4) / 4).max(1);
+    if at >= width || at.saturating_add(bytes) > width {
+        return Err(format!("a buffer view of bytes {at}..{} past the end of its {width}-byte PC buffer (the PC removes the device for it)", at.saturating_add(bytes)));
+    }
+    if at + n * 4 > width {
+        return Err(format!("a raw view of bytes {at}..{} that ends in the last partial dword of its {width}-byte PC buffer", at + bytes));
+    }
+    if n > u32::MAX as u64 {
+        return Err(format!("a raw view of {bytes} bytes (over 4 G dwords)"));
+    }
+    Ok(n as u32)
+}
+
+pub static UNCOMMITTED_READS: AtomicU64 = AtomicU64::new(0);
+
+pub fn refresh(items: &[(u64, u64, usize)]) {
+    if std::env::var_os("BLACKBEBE_REFRESH").is_none() {
+        return;
+    }
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    for &(va, bytes, dst) in items {
+        let mut changed = false;
+        let mut done = 0;
+        while done < bytes {
+            let src = va + done;
+            let n = (crate::gpupages::PAGE - src % crate::gpupages::PAGE).min(bytes - done);
+            let to = (dst as u64 + done) as *mut u8;
+            match crate::gpupages::translate(src).filter(|&c| c + n <= crate::gpupages::readable_until(c, n)) {
+                Some(cpu) => unsafe {
+                    let a = std::slice::from_raw_parts(cpu as *const u8, n as usize);
+                    let b = std::slice::from_raw_parts_mut(to, n as usize);
+                    if a != b {
+                        changed = true;
+                        b.copy_from_slice(a);
+                    }
+                },
+                None => {}
+            }
+            done += n;
+        }
+        ALL.fetch_add(1, Relaxed);
+        if changed {
+            CHANGED.fetch_add(1, Relaxed);
+        }
+    }
+    if std::env::var_os("BLACKBEBE_TRACE_REFRESH").is_some() {
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        let all = ALL.load(Relaxed);
+        if all / 500 > SHOWN.load(Relaxed) {
+            SHOWN.store(all / 500, Relaxed);
+            crate::warn(format_args!("uploads changed between recording and running: {} of {all}", CHANGED.load(Relaxed)));
+        }
+    }
+}
+
+struct ComputePipeline {
+    t: Translation,
+    pso: Option<ID3D12PipelineState>,
+}
+
+unsafe impl Send for ComputePipeline {}
+unsafe impl Sync for ComputePipeline {}
+
+fn compute_root() -> Option<&'static ID3D12RootSignature> {
+    static ROOT: OnceLock<Option<ID3D12RootSignature>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let device = crate::device::device()?;
+        let params = [D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 99, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: params.as_ptr(), NumStaticSamplers: 0, pStaticSamplers: std::ptr::null(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED } },
+        };
+        let mut blob = None;
+        let mut errors = None;
+        unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut errors)) }.ok()?;
+        let blob = blob?;
+        unsafe {
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize());
+            crate::device::state(device).pc.CreateRootSignature(0, bytes).ok()
+        }
+    })
+    .as_ref()
+}
+
+fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
+    static CACHE: Mutex<Option<HashMap<usize, Result<Arc<ComputePipeline>, String>>>> = Mutex::new(None);
+    if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
+        if !retry_now(r) {
+            return r.clone();
+        }
+    }
+    let r = {
+        let _t = crate::timing::timed(crate::timing::BUILD);
+        build_compute(pso).map(Arc::new).map_err(pending_mark)
+    };
+    let h = cs_code(pso).map(|c| code_hash(&c)).unwrap_or(0);
+    match &r {
+        Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
+        Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
+    }
+    CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    r
+}
+
+fn build_compute(pso: usize) -> Result<ComputePipeline, String> {
+    let s = unsafe { crate::pso::state(pso as *const Header) };
+    let code = s.shaders.iter().find(|(n, _)| *n == "cs").map(|(_, b)| b.clone()).ok_or("no compute shader")?;
+    if code.starts_with(b"DXBC") {
+        let (isa, slot) = bb_shader::xbox::isa(&code).map_err(|e| format!("a DXIL compute pipeline's container: {e}"))?;
+        if slot != 11 {
+            return Err(format!("a DXIL compute pipeline's shader is in FSSM slot {slot}, not 11"));
+        }
+        let (rsrc2, numthreads, wave32) = bb_shader::xbox::compute_info(&code)?;
+        if numthreads.iter().any(|n| *n == 0 || *n > 1024) {
+            return Err(format!("numthreads {numthreads:?} from the container look wrong"));
+        }
+        let ins = bb_shader::decode::decode(&isa).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
+        let t = translate::with_code(&isa, || translate::translate_compute_wave(&ins, rsrc2, numthreads, wave32, true)).map_err(|e| e.0)?;
+        return finish_compute(t);
+    }
+    let packet = s.meta.iter().find(|(n, _)| n == "packet").map(|(_, b)| b.clone()).unwrap_or_default();
+    let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    if w.len() < 7 {
+        return Err(format!("a compute packet of {} dwords (7 measured)", w.len()));
+    }
+    let numthreads = [w[3] & 0xFFFF, w[3] >> 16, w[4] & 0xFFFF];
+    if numthreads.iter().any(|n| *n == 0 || *n > 1024) {
+        return Err(format!("numthreads {numthreads:?} from the packet look wrong"));
+    }
+    let ins = bb_shader::decode::decode(&code).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
+    let wave32 = w[4] & 0x10_0000 != 0;
+    let t = translate::with_code(&code, || translate::translate_compute_wave(&ins, w[6], numthreads, wave32, false)).map_err(|e| e.0)?;
+    finish_compute(t)
+}
+
+fn finish_compute(t: Translation) -> Result<ComputePipeline, String> {
+    let dxil = crate::dxc::compile(&t.hlsl(0), "cs_6_6")?;
+    let device = crate::device::device().ok_or("no device")?;
+    let root = compute_root().ok_or("no compute root signature")?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
+        ..Default::default()
+    };
+    let r: windows::core::Result<ID3D12PipelineState> = {
+        let _t = crate::timing::timed(crate::timing::DRIVER);
+        unsafe { crate::device::state(device).pc.CreateComputePipelineState(&desc) }
+    };
+    drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+    let pso = r.map_err(|e| format!("the PC refused the compute pipeline: {e}"))?;
+    Ok(ComputePipeline { t, pso: Some(pso) })
+}
+
+pub static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+
+pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
+    let _t = crate::timing::timed(crate::timing::DISPATCH);
+    if std::env::var_os("BLACKBEBE_NO_DISPATCH").is_some() {
+        return;
+    }
+    let s = unsafe { crate::list::state(list) };
+    let (pso, d) = {
+        let r = s.rec.lock().unwrap();
+        (r.pso, r.draw.clone())
+    };
+    let ok = (|| -> Result<(), String> {
+        if pso == 0 || d.compute_root_signature == 0 {
+            return Err("no pipeline or compute root signature set".into());
+        }
+        let p = compute_pipeline(pso)?;
+        if x > 65_535 || y > 65_535 || z > 65_535 {
+            return Err(format!("a dispatch of {x} x {y} x {z} thread groups (the PC takes 65,535 per dimension)"));
+        }
+        let pc = pc().ok_or("no PC heaps")?;
+        let mut view = d.clone();
+        view.root_signature = d.compute_root_signature;
+        view.root = d.compute_root.clone();
+        let user = user_data(&view);
+        if let Ok(want) = std::env::var("BLACKBEBE_TRACE_USER") {
+            static SEEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+            let last = user.last().copied().unwrap_or(0);
+            let ours = cs_code(pso).map(|c| format!("{:016x}", code_hash(&c))).is_some_and(|h| h == want.trim_start_matches("0x"));
+            let fresh = ours && { let mut g = SEEN.lock().unwrap(); let f = g.len() < 12 && !g.contains(&last); if f { g.push(last); } f };
+            if fresh {
+                let layout = user_layout(&unsafe { crate::rootsig::state(view.root_signature as *const Header) }.blob);
+                crate::warn(format_args!("user data of compute pipeline {pso:#x} ({x} {y} {z} groups): {:x?}; root layout (type, dwords, first) {layout:?}; root args {:x?}", user, view.root));
+            }
+        }
+        UAVS.with(|u| u.borrow_mut().clear());
+        let c = constants(pc, &p.t, &view, &user, 0, s).ok_or("a compute resource could not be resolved")?;
+        let mut uavs: Vec<ID3D12Resource> = UAVS.with(|u| std::mem::take(&mut *u.borrow_mut()));
+        let mut seen = std::collections::HashSet::new();
+        uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));
+        let root = compute_root().ok_or("no compute root signature")?;
+        let pc_pso = p.pso.clone().ok_or("no PC pipeline")?;
+        crate::list::with_current(s, |l| {
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(pc.views.clone()), Some(pc.samplers.clone())]);
+                l.SetComputeRootSignature(root);
+                l.SetPipelineState(&pc_pso);
+                l.SetComputeRootConstantBufferView(0, c);
+                let to: Vec<D3D12_RESOURCE_BARRIER> = uavs.iter().map(|r| crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)).collect();
+                let back: Vec<D3D12_RESOURCE_BARRIER> = uavs.iter().map(|r| crate::present::barrier(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)).collect();
+                if !to.is_empty() {
+                    l.ResourceBarrier(&to);
+                }
+                l.Dispatch(x, y, z);
+                let notes = take_bind_notes();
+                capture_note("dispatch", pso, &d, &notes);
+                crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, true, pso, notes);
+                if !back.is_empty() {
+                    l.ResourceBarrier(&back);
+                }
+            }
+        })
+        .ok_or_else(|| "the list has no PC piece recording".to_string())
+    })();
+    match ok {
+        Ok(()) => {
+            DISPATCHED.fetch_add(1, Relaxed);
+        }
+        Err(why) => {
+            note_skip(&format!("dispatch: {why}"));
+            let unbound = if why.ends_with("could not be resolved") { LAST_BIND_FAILURE.with(|l| l.borrow().clone()) } else { String::new() };
+            note_skipped("dispatch", pso, &d, &format!("{why} {unbound}"));
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap();
+            if said.len() < 10 && !said.contains(&why) {
+                said.push(why.clone());
+                crate::warn(format_args!("a dispatch is not run: {why}"));
+            }
+            drop(said);
+            static BY_MODULE: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+            let m = caller_module();
+            let mut g = BY_MODULE.lock().unwrap();
+            let n = g.get_or_insert_with(HashMap::new).entry(m.clone()).or_insert(0);
+            *n += 1;
+            if n.is_power_of_two() {
+                crate::warn(format_args!("dispatches not run, issued from {m}: {n} so far (latest: {why})"));
+            }
+        }
+    }
+}
+
+fn caller_module() -> String {
+    let mut frames = [std::ptr::null_mut(); 16];
+    unsafe {
+        let n = windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 16, frames.as_mut_ptr(), std::ptr::null_mut()) as usize;
+        let mut own = std::ptr::null_mut();
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(0x4 | 0x2, caller_module as *const () as *const u16, &mut own);
+        for f in &frames[..n] {
+            let mut m = std::ptr::null_mut();
+            if windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(0x4 | 0x2, *f as *const u16, &mut m) != 0 && m != own {
+                let mut name = [0u16; 260];
+                let k = windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(m, name.as_mut_ptr(), 260) as usize;
+                let path = String::from_utf16_lossy(&name[..k]);
+                return path.rsplit('\\').next().unwrap_or(&path).to_owned();
+            }
+            if m.is_null() {
+                return format!("a mapped image near {:#x}", (*f as usize) & !0xFFFF);
+            }
+        }
+        "unknown".into()
+    }
+}
+
+static GPU_TEXTURES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+fn is_gpu_texture(r: usize) -> bool {
+    GPU_TEXTURES.lock().unwrap().as_ref().is_some_and(|m| m.contains(&r))
+}
+
+#[repr(C)]
+pub struct CopyLocation {
+    pub resource: *mut Header,
+    pub ty: u32,
+    pub _pad: u32,
+    pub offset: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+
+fn copy_location(pc: &Pc, list: &crate::list::State, loc: &CopyLocation, dst: bool) -> Result<(D3D12_TEXTURE_COPY_LOCATION, Option<ID3D12Resource>), String> {
+    if loc.resource.is_null() {
+        return Err("a copy location with no resource".into());
+    }
+    let r = loc.resource;
+    let buffer = unsafe { crate::resource::state(r) }.desc.dimension == 1;
+    if (loc.ty == 0 && buffer) || (loc.ty == 1 && !buffer) {
+        return Err(format!("a copy location of type {} on a {}", loc.ty, if buffer { "buffer" } else { "texture" }));
+    }
+    match loc.ty {
+        0 => {
+            let pc_res = unsafe { crate::resource::pc_resource(r) }.ok_or("a copied texture with no PC resource")?;
+            if dst {
+                GPU_TEXTURES.lock().unwrap().get_or_insert_with(Default::default).insert(r as usize);
+            } else {
+                pc.fill_texture(r as usize, list);
+            }
+            let l = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&pc_res) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: loc.offset as u32 },
+            };
+            Ok((l, Some(pc_res)))
+        }
+        1 => {
+            if loc.row_pitch % 256 != 0 {
+                return Err(format!("a footprint row pitch of {} bytes (the PC needs multiples of 256)", loc.row_pitch));
+            }
+            let fmt = crate::formats::resource_format(loc.format);
+            let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(fmt as i32), Width: loc.width, Height: loc.height, Depth: loc.depth.max(1), RowPitch: loc.row_pitch };
+            let block = matches!(loc.format, 70..=84 | 94..=99);
+            let rows = if block { loc.height.div_ceil(4) } else { loc.height } as u64;
+            let bytes = loc.row_pitch as u64 * rows * loc.depth.max(1) as u64;
+            let st = unsafe { crate::resource::state(r) };
+            if loc.offset + bytes > st.desc.width {
+                return Err(format!("a footprint of {bytes} bytes at {} past its buffer's {} bytes", loc.offset, st.desc.width));
+            }
+            let (res, offset, barrier) = if dst {
+                let b = pc.gpu_own(r, list)?;
+                (b.clone(), loc.offset, Some(b))
+            } else if is_gpu_written(r) {
+                let b = unsafe { crate::resource::pc_resource(r) }.ok_or("a GPU-written buffer with no PC resource")?;
+                (b.clone(), loc.offset, Some(b))
+            } else {
+                let at = pc.upload_aligned(st.va + loc.offset, bytes, 512).ok_or("a footprint too big for the ring")?;
+                (pc.ring.clone(), at, None)
+            };
+            let l = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(&res) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, Footprint: footprint } },
+            };
+            Ok((l, barrier))
+        }
+        t => Err(format!("a copy location of type {t}")),
+    }
+}
+
+fn copy_said(what: &str, why: &str) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap();
+    let key = format!("{what}: {why}");
+    if said.len() < 12 && !said.contains(&key) {
+        said.push(key.clone());
+        crate::warn(format_args!("a {key}"));
+    }
+}
+
+pub static COPIES: AtomicU64 = AtomicU64::new(0);
+pub static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+fn copy_formats(a: u32, b: u32) -> Option<u32> {
+    if a == b {
+        return Some(1);
+    }
+    const GROUPS: [(u32, u32); 23] = [(1, 4), (5, 8), (9, 14), (15, 18), (23, 25), (27, 32), (33, 38), (39, 43), (48, 52), (53, 59), (60, 64), (70, 72), (73, 75), (76, 78), (79, 81), (82, 84), (87, 87), (90, 91), (88, 88), (92, 93), (94, 96), (97, 99), (100, 100)];
+    let depth = |f: u32| matches!(f, 20 | 40 | 45 | 55);
+    let group = |f: u32| GROUPS.iter().position(|&(lo, hi)| f >= lo && f <= hi);
+    if !depth(a) && !depth(b) && group(a).is_some() && group(a) == group(b) {
+        return Some(1);
+    }
+    let raw64 = |f: u32| matches!(f, 12 | 14 | 17 | 18);
+    let bc64 = |f: u32| matches!(f, 71 | 72 | 80 | 81);
+    let raw128 = |f: u32| matches!(f, 3 | 4);
+    let bc128 = |f: u32| matches!(f, 74 | 75 | 77 | 78 | 83 | 84);
+    if (raw64(a) && bc64(b)) || (raw128(a) && bc128(b)) {
+        return Some(4);
+    }
+    if (bc64(a) && raw64(b)) || (bc128(a) && raw128(b)) {
+        return Some(4);
+    }
+    if (matches!(a, 42 | 43) && b == 67) || (a == 67 && matches!(b, 42 | 43)) {
+        return Some(1);
+    }
+    None
+}
+
+pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32, z: u32, src: &CopyLocation, src_box: Option<&D3D12_BOX>) {
+    let s = unsafe { crate::list::state(list) };
+    let ok = (|| -> Result<(), String> {
+        let pc = pc().ok_or("no PC heaps")?;
+        let (sl, sb) = copy_location(pc, s, src, false)?;
+        let (dl, db) = copy_location(pc, s, dst, true)?;
+        if let (Some(a), Some(b)) = (&sb, &db) {
+            let (fa, fb) = unsafe { (a.GetDesc().Format.0, b.GetDesc().Format.0) };
+            if src.ty == 0 && dst.ty == 0 && copy_formats(fa as u32, fb as u32).is_none() {
+                return Err(format!("texture copy between PC formats {fa} and {fb} (not a D3D12 copy pair)"));
+            }
+        }
+        crate::list::with_current(s, |l| {
+            unsafe {
+                let mut to = Vec::new();
+                let mut back = Vec::new();
+                if let Some(r) = &sb {
+                    to.push(crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                    back.push(crate::present::barrier(r, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
+                }
+                if let Some(r) = &db {
+                    to.push(crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST));
+                    back.push(crate::present::barrier(r, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON));
+                }
+                if !to.is_empty() {
+                    l.ResourceBarrier(&to);
+                }
+                l.CopyTextureRegion(&dl, x, y, z, &sl, src_box.map(|b| b as *const _));
+                if !back.is_empty() {
+                    l.ResourceBarrier(&back);
+                }
+            }
+        })
+        .ok_or_else(|| "the list has no PC piece recording".to_string())
+    })();
+    match ok {
+        Ok(()) => {
+            COPIES.fetch_add(1, Relaxed);
+        }
+        Err(why) => {
+            COPIES_REFUSED.fetch_add(1, Relaxed);
+            copy_said("texture region copy is not made", &why);
+        }
+    }
+}
+
+pub fn copy_resource(list: *mut Header, dst: *mut Header, src: *mut Header) {
+    let s = unsafe { crate::list::state(list) };
+    let ok = (|| -> Result<(), String> {
+        let pc = pc().ok_or("no PC heaps")?;
+        let (a, b) = unsafe { (crate::resource::pc_resource(src), crate::resource::pc_resource(dst)) };
+        let (a, b) = (a.ok_or("a copied resource with no PC resource")?, b.ok_or("a copy target with no PC resource")?);
+        let (da, db) = unsafe { (a.GetDesc(), b.GetDesc()) };
+        let same_shape = |k: u64| da.Width * k == db.Width && da.Height as u64 * k == db.Height as u64 || da.Width == db.Width * k && da.Height as u64 == db.Height as u64 * k;
+        let ok = match copy_formats(da.Format.0 as u32, db.Format.0 as u32) {
+            Some(k) => same_shape(k as u64) && (da.DepthOrArraySize, da.MipLevels, da.Dimension.0) == (db.DepthOrArraySize, db.MipLevels, db.Dimension.0),
+            None => false,
+        };
+        if !ok {
+            return Err(format!("resources of different PC shapes ({}x{}x{} format {} -> {}x{}x{} format {})", da.Width, da.Height, da.DepthOrArraySize, da.Format.0, db.Width, db.Height, db.DepthOrArraySize, db.Format.0));
+        }
+        pc.fill_texture(src as usize, s);
+        GPU_TEXTURES.lock().unwrap().get_or_insert_with(Default::default).insert(dst as usize);
+        crate::list::with_current(s, |l| {
+            unsafe {
+                l.ResourceBarrier(&[crate::present::barrier(&a, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), crate::present::barrier(&b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                l.CopyResource(&b, &a);
+                l.ResourceBarrier(&[crate::present::barrier(&a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), crate::present::barrier(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+        })
+        .ok_or_else(|| "the list has no PC piece recording".to_string())
+    })();
+    match ok {
+        Ok(()) => {
+            COPIES.fetch_add(1, Relaxed);
+        }
+        Err(why) => {
+            COPIES_REFUSED.fetch_add(1, Relaxed);
+            copy_said("resource copy is not made", &why);
+        }
+    }
+}
+
+pub fn copy_buffer_gpu(list: *mut Header, dst: *mut Header, src: *mut Header) {
+    let s = unsafe { crate::list::state(list) };
+    let ok = (|| -> Result<(), String> {
+        let pc = pc().ok_or("no PC heaps")?;
+        let (ds, ss) = unsafe { (crate::resource::state(dst), crate::resource::state(src)) };
+        let bytes = ds.desc.width.min(ss.desc.width);
+        let d = pc.gpu_own(dst, s)?;
+        let (from, at, barrier) = if is_gpu_written(src) {
+            let b = unsafe { crate::resource::pc_resource(src) }.ok_or("a GPU-written buffer with no PC resource")?;
+            (b.clone(), 0, Some(b))
+        } else {
+            (pc.ring.clone(), pc.upload(ss.va, bytes).ok_or("a buffer copy too big for the ring")?, None)
+        };
+        crate::list::with_current(s, |l| {
+            unsafe {
+                let mut to = vec![crate::present::barrier(&d, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)];
+                let mut back = vec![crate::present::barrier(&d, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)];
+                if let Some(b) = &barrier {
+                    to.push(crate::present::barrier(b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE));
+                    back.push(crate::present::barrier(b, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON));
+                }
+                l.ResourceBarrier(&to);
+                l.CopyBufferRegion(&d, 0, &from, at, bytes);
+                l.ResourceBarrier(&back);
+            }
+        })
+        .ok_or_else(|| "the list has no PC piece recording".to_string())
+    })();
+    match ok {
+        Ok(()) => {
+            COPIES.fetch_add(1, Relaxed);
+        }
+        Err(why) => {
+            COPIES_REFUSED.fetch_add(1, Relaxed);
+            copy_said("buffer copy is not made", &why);
+        }
+    }
+}
+
+pub fn dispatch_x(list: *mut Header, x: u32, y: u32, z: u32, flags: u32) {
+    let (mut gx, mut gy, mut gz) = (x, y, z);
+    if flags & 0x8 != 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            crate::warn(format_args!("DispatchX with ordered append: the PC has no ordered append (run as a plain dispatch)"));
+        }
+    }
+    if flags & 0x20 != 0 {
+        let pso = unsafe { crate::list::state(list) }.rec.lock().unwrap().pso;
+        if let Ok(p) = compute_pipeline(pso) {
+            let n = p.t.numthreads();
+            let (nx, ny, nz) = (n[0].max(1), n[1].max(1), n[2].max(1));
+            if x % nx != 0 || y % ny != 0 || z % nz != 0 {
+                PARTIAL_GROUPS.fetch_add(1, Relaxed);
+            }
+            (gx, gy, gz) = (x.div_ceil(nx), y.div_ceil(ny), z.div_ceil(nz));
+        }
+    }
+    dispatch(list, gx, gy, gz);
+}
+
+pub static PARTIAL_GROUPS: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn fingerprint(p: *const u8, len: usize) -> u64 {
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut lanes = [K, K.rotate_left(17), K.rotate_left(31), K.rotate_left(47)];
+    let words = len / 8;
+    let w = p as *const u64;
+    let mut i = 0;
+    while i + 4 <= words {
+        for (k, lane) in lanes.iter_mut().enumerate() {
+            let v = unsafe { w.add(i + k).read_unaligned() };
+            *lane = (*lane ^ v).wrapping_mul(K).rotate_left(29);
+        }
+        i += 4;
+    }
+    let mut h = lanes[0] ^ lanes[1].rotate_left(7) ^ lanes[2].rotate_left(13) ^ lanes[3].rotate_left(19);
+    for j in i * 8..len {
+        h = (h ^ unsafe { p.add(j).read() } as u64).wrapping_mul(K);
+    }
+    h ^ len as u64
+}
+
+pub struct Detiler {
+    bpe: u64,
+    ew: u64,
+    eh: u64,
+    bw: u64,
+    bh: u64,
+    blocks_x: u64,
+    runs: Vec<Vec<(u32, u32, u32)>>,
+    bases: Vec<u64>,
+}
+
+impl Detiler {
+    unsafe fn copy(&self, tiled: *const u8, dst: *mut u8, pitch: u64) {
+        for (b, &base) in self.bases.iter().enumerate() {
+            let (bx, by) = (b as u64 % self.blocks_x, b as u64 / self.blocks_x);
+            for (r, runs) in self.runs.iter().enumerate() {
+                let y = by * self.bh + r as u64;
+                if y >= self.eh {
+                    break;
+                }
+                for &(x, off, n) in runs {
+                    let gx = bx * self.bw + x as u64;
+                    if gx >= self.ew {
+                        continue;
+                    }
+                    let n = (n as u64).min(self.ew - gx);
+                    unsafe { std::ptr::copy_nonoverlapping(tiled.add((base + off as u64) as usize), dst.add((y * pitch + gx * self.bpe) as usize), (n * self.bpe) as usize) };
+                }
+            }
+        }
+    }
+}
+
+pub static DETILED: AtomicU64 = AtomicU64::new(0);
+fn dump_texture(desc: &crate::resource::ResourceDesc, linear: *const u8, pitch: u64, rows: u64, row_bytes: u64, raw: *const u8) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Ok(spec) = std::env::var("BLACKBEBE_DUMP_TEXTURE") else { return };
+    if DONE.load(Relaxed) {
+        return;
+    }
+    let Some((shape, at)) = spec.split_once('@') else { return };
+    let want: Vec<u64> = shape.split('x').filter_map(|v| v.parse().ok()).collect();
+    let frame = crate::present::PRESENTS.load(Relaxed);
+    if want.len() != 3 || want[0] != desc.width || want[1] != desc.height as u64 || want[2] != desc.format as u64 || frame < at.parse().unwrap_or(0) {
+        return;
+    }
+    DONE.store(true, Relaxed);
+    let w = desc.width as usize;
+    let bpp = (row_bytes / desc.width.max(1)).max(1) as usize;
+    let mut out = format!("P5
+{w} {rows}
+255
+").into_bytes();
+    for y in 0..rows as usize {
+        for x in 0..w {
+            out.push(unsafe { linear.add(y * pitch as usize + x * bpp).read() });
+        }
+    }
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Blackbebe").join("runs")) {
+        let f = dir.join(format!("dump-{}x{}-f{}-frame{frame}.pgm", desc.width, desc.height, desc.format));
+        let _ = std::fs::write(&f, out);
+        crate::warn(format_args!("texture dumped to {}", f.display()));
+        let mut out2 = format!("P5
+{w} {rows}
+255
+").into_bytes();
+        for y in 0..rows as usize {
+            for x in 0..w {
+                out2.push(unsafe { raw.add((y * w + x) * bpp).read() });
+            }
+        }
+        let f2 = dir.join(format!("dump-{}x{}-f{}-frame{frame}-raw-rows.pgm", desc.width, desc.height, desc.format));
+        let _ = std::fs::write(&f2, out2);
+    }
+}
+
+struct Watch {
+    hash: u64,
+    next: u64,
+    interval: u64,
+    skip: bool,
+}
+static WATCH: Mutex<Option<HashMap<usize, Watch>>> = Mutex::new(None);
+
+static FILLED_TIMES: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+pub static XG_FILLS: AtomicU64 = AtomicU64::new(0);
+
+#[allow(clippy::too_many_arguments)]
+fn detiler_for(computer: &crate::xg::Computer, desc: &crate::resource::ResourceDesc, sub: u32, mip: u32, slice: u32, rows: u32, row_bytes: u64, pitch: u32, size: u64) -> Option<Arc<Detiler>> {
+    static CACHE: Mutex<Option<HashMap<[u64; 9], Option<Arc<Detiler>>>>> = Mutex::new(None);
+    let key = [desc.width, desc.height as u64, desc.depth_or_array_size as u64, desc.mip_levels as u64, desc.format as u64, desc.flags as u64, desc.layout as u64, sub as u64, pitch as u64];
+    if let Some(d) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&key) {
+        return d.clone();
+    }
+    let t = std::time::Instant::now();
+    let made = (|| -> Option<Detiler> {
+        if desc.dimension != 3 {
+            return None;
+        }
+        let bc = matches!(desc.format, 70..=84 | 94..=99);
+        let w = (desc.width >> mip).max(1);
+        let ew = if bc { w.div_ceil(4) } else { w };
+        let bpe = row_bytes / ew;
+        if bpe * ew != row_bytes || !matches!(bpe, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        let eh = rows.max(1) as u64;
+        let xg = computer.swizzle_block(0)?;
+        let (bw0, bh0) = (xg[1] as u64, xg[2] as u64);
+        if bw0 == 0 || bh0 == 0 {
+            return None;
+        }
+        let at = |x: u64, y: u64| computer.texel_offset(mip, x, y as u32, slice);
+        'scale: for scale in [4u64, 1] {
+            let (bw, bh) = (bw0 * scale, bh0 * scale);
+            let (pw, ph) = (bw.min(ew), bh.min(eh));
+            let base0 = at(0, 0);
+            let mut pattern = Vec::with_capacity((pw * ph) as usize);
+            for y in 0..ph {
+                for x in 0..pw {
+                    let o = at(x, y);
+                    if o < base0 || o - base0 > u32::MAX as u64 {
+                        continue 'scale;
+                    }
+                    pattern.push((o - base0) as u32);
+                }
+            }
+            let (blocks_x, blocks_y) = (ew.div_ceil(bw), eh.div_ceil(bh));
+            let mut bases = Vec::with_capacity((blocks_x * blocks_y) as usize);
+            for by in 0..blocks_y {
+                for bx in 0..blocks_x {
+                    bases.push(at(bx * bw, by * bh));
+                }
+            }
+            for y in 0..eh {
+                for x in 0..ew {
+                    let p = bases[((y / bh) * blocks_x + x / bw) as usize] + pattern[((y % bh) * pw + x % bw) as usize] as u64;
+                    if p != at(x, y) || p + bpe > size {
+                        continue 'scale;
+                    }
+                }
+            }
+            let mut runs = Vec::with_capacity(ph as usize);
+            for y in 0..ph {
+                let row = &pattern[(y * pw) as usize..((y + 1) * pw) as usize];
+                let mut v: Vec<(u32, u32, u32)> = Vec::new();
+                let mut x = 0usize;
+                while x < row.len() {
+                    let mut n = 1usize;
+                    while x + n < row.len() && row[x + n] as u64 == row[x] as u64 + n as u64 * bpe {
+                        n += 1;
+                    }
+                    v.push((x as u32, row[x], n as u32));
+                    x += n;
+                }
+                runs.push(v);
+            }
+            return Some(Detiler { bpe, ew, eh, bw, bh, blocks_x, runs, bases });
+        }
+        None
+    })();
+    crate::trace(format_args!(
+        "texture layout {}x{} format {} subresource {sub}: {} (checked in {:.0} ms)",
+        desc.width,
+        desc.height,
+        desc.format,
+        match &made {
+            Some(d) => format!("one {}x{} pattern over {} blocks, every element's place the same as XG's: copied by it from now on", d.bw, d.bh, d.bases.len()),
+            None => "kept on XG (not 2D, an odd element size, or not XG's places)".into(),
+        },
+        t.elapsed().as_secs_f64() * 1000.0
+    ));
+    let made = made.map(Arc::new);
+    CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, made.clone());
+    made
+}
+
+fn table_slot(d: &DrawState, user: u8, offset: u32) -> Result<u64, String> {
+    let rs = unsafe { crate::rootsig::state(d.root_signature as *const Header) };
+    let layout = user_layout(&rs.blob);
+    let (views, samplers) = heap_slots(&rs.blob);
+    for (slot, base, what) in [(views, d.view_heap, "CBV/SRV/UAV"), (samplers, d.sampler_heap, "sampler")] {
+        if slot == Some(user as u32) {
+            return if base == 0 { Err(format!("no {what} descriptor heap set for a shader that indexes it")) } else { Ok(base + offset as u64) };
+        }
+    }
+    let k = layout.iter().position(|(t, _, first)| *t == 0 && *first == user as u32).ok_or_else(|| format!("no table root parameter at user dword {user} (layout {layout:?})"))?;
+    match d.root.get(k) {
+        Some(RootArg::Table(h)) => Ok(h + offset as u64),
+        other => Err(format!("root parameter {k} (user dword {user}) holds {} instead of a table", match other { None | Some(RootArg::None) => "nothing", Some(RootArg::Constants(_)) => "constants", Some(RootArg::Address(_)) => "an address", _ => "?" })),
+    }
+}
+
+fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::Src, depth: u32) -> Result<u32, String> {
+    let all = &t.resources;
+    if depth > 8 {
+        return Err("draw-time indexes nested too deep".into());
+    }
+    match src {
+        translate::Src::User(k) => Ok(user_data.get(k as usize).copied().unwrap_or(0)),
+        translate::Src::Run(_) => Err("a descriptor address known only when the shader runs is needed when the draw is made".into()),
+        translate::Src::DescWord(id) => {
+            let w = t.desc_words.get(id as usize).ok_or("a descriptor dword that is not in the translation")?;
+            let off = match w.index {
+                Some((s, mul)) => w.offset.wrapping_add(draw_word(d, user_data, t, s, depth + 1)?.wrapping_mul(mul)),
+                None => w.offset,
+            };
+            mirror::draw_desc_word(table_slot(d, w.user, off)?, w.word)
+        }
+        translate::Src::Expr(id) => {
+            let e = t.exprs.get(id as usize).ok_or("a draw-time expression that is not in the translation")?;
+            e.eval(&mut |s| draw_word(d, user_data, t, s, depth + 1), &mut |res, off| draw_word(d, user_data, t, translate::Src::Buffer { res, offset: off, by: None }, depth + 1))
+        }
+        translate::Src::Buffer { res, offset, by } => {
+            let offset = match by {
+                Some((k, m)) => offset.wrapping_add(user_data.get(k as usize).copied().unwrap_or(0).wrapping_mul(m)),
+                None => offset,
+            };
+            let Some(Resource::TableBuffer { user, offset: toff, index }) = all.get(res as usize) else {
+                return Err("a draw-time index read from something other than a table buffer".into());
+            };
+            let toff = match index {
+                Some((s, mul)) => toff.wrapping_add(draw_word(d, user_data, t, *s, depth + 1)?.wrapping_mul(*mul)),
+                None => *toff,
+            };
+            let slot = table_slot(d, *user, toff)?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x} for a draw-time index"))?;
+            let (va, size) = match kind {
+                crate::descriptors::KIND_CBV => crate::descriptors::cbv(number).map(|(v, s)| (v, s as u64)).ok_or("an unknown constant buffer view")?,
+                crate::descriptors::KIND_SRV => crate::descriptors::buffer_view(number).ok_or("a shader resource view that is not a buffer")?,
+                k => return Err(format!("a draw-time index read from a descriptor of kind {k}")),
+            };
+            if offset as u64 + 4 > size {
+                return Err(format!("a draw-time index at byte {offset} of a {size}-byte buffer"));
+            }
+            let p = crate::gpupages::translate(va + offset as u64).ok_or("a draw-time index in a null page")?;
+            Ok(unsafe { (p as *const u32).read_unaligned() })
+        }
+    }
+}
+
+#[cfg(test)]
+mod depth_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn packets_from_the_gdk_serializer_decode_to_their_depth_state() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/pso_probe/out");
+        let read = |n: &str| std::fs::read(dir.join(format!("{n}.packet"))).ok();
+        let Some(d0) = read("d0_off") else { return };
+        let off = super::decode_depth(&d0).unwrap();
+        assert!(!off.DepthEnable.as_bool() && !off.StencilEnable.as_bool());
+        let d3 = super::decode_depth(&read("d3_gequal_write").unwrap()).unwrap();
+        assert!(d3.DepthEnable.as_bool());
+        assert_eq!((d3.DepthFunc, d3.DepthWriteMask), (D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_DEPTH_WRITE_MASK_ALL));
+        let d2 = super::decode_depth(&read("d2_less_nowrite").unwrap()).unwrap();
+        assert_eq!((d2.DepthFunc, d2.DepthWriteMask), (D3D12_COMPARISON_FUNC_LESS, D3D12_DEPTH_WRITE_MASK_ZERO));
+        let s2 = super::decode_depth(&read("s2_masks").unwrap()).unwrap();
+        assert!(s2.StencilEnable.as_bool());
+        assert_eq!((s2.StencilReadMask, s2.StencilWriteMask), (0x0F, 0xF0));
+        let s3 = super::decode_depth(&read("s3_funcs").unwrap()).unwrap();
+        assert_eq!((s3.FrontFace.StencilFunc, s3.BackFace.StencilFunc), (D3D12_COMPARISON_FUNC_EQUAL, D3D12_COMPARISON_FUNC_NOT_EQUAL));
+        let s4 = super::decode_depth(&read("s4_front_ops").unwrap()).unwrap();
+        assert_eq!((s4.FrontFace.StencilFailOp, s4.FrontFace.StencilDepthFailOp, s4.FrontFace.StencilPassOp), (D3D12_STENCIL_OP_INCR_SAT, D3D12_STENCIL_OP_DECR_SAT, D3D12_STENCIL_OP_INVERT));
+        if let Some(s5) = read("s5_ops2") {
+            let s5 = super::decode_depth(&s5).unwrap();
+            assert_eq!((s5.FrontFace.StencilFailOp, s5.FrontFace.StencilDepthFailOp, s5.FrontFace.StencilPassOp), (D3D12_STENCIL_OP_ZERO, D3D12_STENCIL_OP_INCR, D3D12_STENCIL_OP_DECR));
+            assert_eq!((s5.BackFace.StencilFailOp, s5.BackFace.StencilDepthFailOp, s5.BackFace.StencilPassOp, s5.BackFace.StencilFunc), (D3D12_STENCIL_OP_INCR_SAT, D3D12_STENCIL_OP_ZERO, D3D12_STENCIL_OP_INCR, D3D12_COMPARISON_FUNC_LESS_EQUAL));
+        }
+    }
+
+    #[test]
+    fn longer_packets_keep_the_measured_layout() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/pso_probe/out_interp");
+        for (n, dwords) in [(6, 101), (8, 103)] {
+            let read = |v: &str| std::fs::read(dir.join(format!("n{n}_{v}.packet"))).ok();
+            let Some(d0) = read("d0_off") else { return };
+            assert_eq!(d0.len(), dwords * 4);
+            let off = super::decode_depth(&d0).unwrap();
+            assert!(!off.DepthEnable.as_bool() && !off.StencilEnable.as_bool());
+            let d3 = super::decode_depth(&read("d3_gequal_write").unwrap()).unwrap();
+            assert_eq!((d3.DepthEnable.as_bool(), d3.DepthFunc, d3.DepthWriteMask), (true, D3D12_COMPARISON_FUNC_GREATER_EQUAL, D3D12_DEPTH_WRITE_MASK_ALL));
+            let s2 = super::decode_depth(&read("s2_masks").unwrap()).unwrap();
+            assert_eq!((s2.StencilEnable.as_bool(), s2.StencilReadMask, s2.StencilWriteMask), (true, 0x0F, 0xF0));
+            assert!(super::decode_blend(&d0).is_ok());
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_format_tests {
+    use super::copy_formats;
+
+    #[test]
+    fn copy_pairs_follow_the_documented_table() {
+        assert_eq!(copy_formats(3, 77), Some(4));
+        assert_eq!(copy_formats(3, 78), Some(4));
+        assert_eq!(copy_formats(17, 71), Some(4));
+        assert_eq!(copy_formats(78, 3), Some(4));
+        assert_eq!(copy_formats(3, 99), None);
+        assert_eq!(copy_formats(3, 95), None);
+        assert_eq!(copy_formats(2, 3), Some(1));
+        assert_eq!(copy_formats(28, 29), Some(1));
+        assert_eq!(copy_formats(28, 87), None);
+        assert_eq!(copy_formats(40, 41), None);
+        assert_eq!(copy_formats(42, 67), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod detiler_tests {
+    use super::detiler_for;
+    use crate::resource::ResourceDesc;
+
+    #[test]
+    fn detiler_matches_xg_on_every_subresource() {
+        let mut detiled = 0;
+        for &(w, h, a, mips, f) in &[(3840u64, 2160u32, 1u16, 1u16, 61u32), (2048, 2048, 1, 12, 98), (1024, 1024, 1, 11, 71), (1024, 512, 1, 11, 28), (512, 512, 6, 10, 10), (300, 200, 1, 9, 28), (1920, 1080, 1, 1, 87), (256, 256, 4, 9, 77), (130, 66, 1, 8, 98)] {
+            let desc = ResourceDesc { dimension: 3, alignment: 0, width: w, height: h, depth_or_array_size: a, mip_levels: mips, format: f, sample_count: 1, sample_quality: 0, layout: 0, flags: 0 };
+            let size = crate::xg::layout(&desc).expect("XG layout").size;
+            let tiled: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
+            let c = crate::xg::Computer::new(&desc).expect("XG computer");
+            let bc = matches!(f, 70..=84 | 94..=99);
+            let bpe: u64 = match f { 61 => 1, 28 | 87 => 4, 10 => 8, 71 => 8, 77 | 98 => 16, _ => unreachable!() };
+            for sub in 0..(mips as u32 * a as u32) {
+                let (mip, slice) = (sub % mips as u32, sub / mips as u32);
+                let (mw, mh) = ((w >> mip).max(1), ((h as u64) >> mip).max(1));
+                let (ew, eh) = if bc { (mw.div_ceil(4), mh.div_ceil(4)) } else { (mw, mh) };
+                let row_bytes = ew * bpe;
+                let pitch = row_bytes.next_multiple_of(256);
+                let (mut a1, mut a2) = (vec![0u8; (pitch * eh) as usize], vec![0u8; (pitch * eh) as usize]);
+                unsafe { assert_eq!(c.copy_from(a2.as_mut_ptr(), sub, tiled.as_ptr(), pitch as u32, (pitch * eh) as u32), 0) };
+                match detiler_for(&c, &desc, sub, mip, slice, eh as u32, row_bytes, pitch as u32, size) {
+                    Some(d) => {
+                        detiled += 1;
+                        unsafe { d.copy(tiled.as_ptr(), a1.as_mut_ptr(), pitch) };
+                        for y in 0..eh as usize {
+                            let r = y * pitch as usize..y * pitch as usize + row_bytes as usize;
+                            assert!(a1[r.clone()] == a2[r], "{w}x{h}x{a} format {f} mips {mips}: subresource {sub} row {y} differs");
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        assert!(detiled > 40, "only {detiled} subresources detiled");
+        println!("{detiled} subresources detiled, every one equal to XG");
+    }
+}
+
+#[cfg(test)]
+mod view_range_tests {
+    use super::view_range;
+
+    #[test]
+    fn raw_views_stay_inside_their_buffer() {
+        assert_eq!(view_range(0, 1000, 1001), Ok(250));
+        assert_eq!(view_range(16, 984, 1000), Ok(246));
+        assert_eq!(view_range(0, 1, 16), Ok(1));
+        assert_eq!(view_range(0, 0, 16), Ok(1));
+        assert!(view_range(0, 1001, 1001).unwrap_err().contains("last partial dword"));
+        assert!(view_range(1600, 64, 1000).unwrap_err().contains("past the end"));
+        assert!(view_range(512, 1000, 1000).unwrap_err().contains("past the end"));
+        assert!(view_range(1000, 0, 1000).unwrap_err().contains("past the end"));
+        assert!(view_range(u64::MAX - 3, 64, 1000).is_err());
+    }
+}

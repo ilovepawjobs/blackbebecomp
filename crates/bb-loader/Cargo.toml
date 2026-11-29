@@ -1,0 +1,13 @@
+[package]
+name = "bb-loader"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Maps PE images into memory and resolves their imports"
+
+[dependencies]
+bb-pe = { path = "../bb-pe" }
+windows-sys.workspace = true
+
+[build-dependencies]
+cc = "1"

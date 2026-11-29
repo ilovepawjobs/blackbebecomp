@@ -1,0 +1,602 @@
+
+use crate::object::{self, Header, Kind};
+use crate::sched::{Op, Value};
+use crate::{Guid, HRESULT, S_OK, slots};
+use std::ffi::c_void;
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, ID3D12CommandAllocator, ID3D12GraphicsCommandList};
+
+pub const SIZE: usize = 1392;
+const TYPE_AT: usize = 16;
+pub const STATE_AT: usize = 1384;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ListDesc {
+    pub list_type: u32,
+    pub flags: u32,
+    pub node_mask: u32,
+    pub resource_barrier_batch_size: u32,
+}
+
+pub struct Recording {
+    pub allocator: ID3D12CommandAllocator,
+    pub console_allocator: usize,
+    pub current: Option<ID3D12GraphicsCommandList>,
+    pub ops: Vec<Op>,
+    pub pso: usize,
+    pub draw: crate::draw::DrawState,
+    pub refresh: Vec<(u64, u64, usize)>,
+    pub open_queries: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap, i32, u32)>,
+}
+
+impl Recording {
+    fn push_piece(&mut self, c: ID3D12GraphicsCommandList) {
+        if !self.refresh.is_empty() {
+            let items = std::mem::take(&mut self.refresh);
+            self.ops.push(Op::Refresh(items));
+        }
+        self.ops.push(Op::Pc(c));
+    }
+}
+
+pub struct State {
+    pub desc: ListDesc,
+    pub rec: Mutex<Recording>,
+}
+
+pub unsafe fn state(list: *const Header) -> &'static State {
+    unsafe { &*((list as *const u8).add(STATE_AT) as *const *const State).read() }
+}
+
+pub fn is_list(list: *const Header) -> bool {
+    matches!(object::kind_of(list).map(|k| k.name), Some("ID3D12GraphicsCommandList") | Some("ID3D12XboxDmaCommandList"))
+}
+
+unsafe fn destroy(this: *mut Header) {
+    unsafe {
+        drop(Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read()));
+        object::free_object(this, SIZE);
+    }
+}
+
+fn graphics_kind() -> &'static Kind {
+    static K: OnceLock<Kind> = OnceLock::new();
+    K.get_or_init(|| Kind {
+        name: "ID3D12GraphicsCommandList",
+        slots: slots::D3D12_GRAPHICS_COMMAND_LIST8,
+        iids: vec![
+            slots::IID_D3D12_OBJECT,
+            slots::IID_D3D12_DEVICE_CHILD,
+            slots::IID_D3D12_COMMAND_LIST,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST1,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST2,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST3,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST4,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST5,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST6,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST7,
+            slots::IID_D3D12_GRAPHICS_COMMAND_LIST8,
+        ],
+        destroy,
+        other: None,
+        skip_void: Some(slots::D3D12_GRAPHICS_COMMAND_LIST8_RETURNS),
+    })
+}
+
+fn dma_kind() -> &'static Kind {
+    static K: OnceLock<Kind> = OnceLock::new();
+    K.get_or_init(|| Kind {
+        name: "ID3D12XboxDmaCommandList",
+        slots: slots::D3D12_DMA_COMMAND_LIST,
+        iids: vec![slots::IID_D3D12_OBJECT, slots::IID_D3D12_DEVICE_CHILD, slots::IID_D3D12_COMMAND_LIST, slots::IID_D3D12_XBOX_DMA_COMMAND_LIST],
+        destroy,
+        other: None,
+        skip_void: Some(slots::D3D12_DMA_COMMAND_LIST_RETURNS),
+    })
+}
+
+fn new_piece(list_type: u32, allocator: &ID3D12CommandAllocator) -> Option<ID3D12GraphicsCommandList> {
+    let device = crate::device::device()?;
+    let r: windows::core::Result<ID3D12GraphicsCommandList> = unsafe { crate::device::state(device).pc.CreateCommandList(0, crate::queue::pc_type(list_type), allocator, None) };
+    match r {
+        Ok(l) => {
+            if crate::diagnose::dred_on() {
+                let n = crate::diagnose::new_piece(windows::core::Interface::as_raw(&l) as usize);
+                let _ = unsafe { l.SetName(&windows::core::HSTRING::from(format!("bb-piece-{n}"))) };
+            }
+            Some(l)
+        }
+        Err(e) => {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+                crate::warn(format_args!("a PC command list piece (type {list_type}) was refused: {e}"));
+            }
+            crate::diagnose::report_removed();
+            None
+        }
+    }
+}
+
+pub fn close_piece(c: &ID3D12GraphicsCommandList) -> Result<(), windows::core::Error> {
+    close_piece_with(c, &mut Vec::new())
+}
+
+fn close_piece_with(c: &ID3D12GraphicsCommandList, open: &mut Vec<(windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap, i32, u32)>) -> Result<(), windows::core::Error> {
+    for (heap, ty, index) in open.drain(..) {
+        crate::query::SPLIT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        unsafe { c.EndQuery(&heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE(ty), index) };
+    }
+    let r = unsafe { c.Close() };
+    crate::diagnose::removed_after("closing a recorded PC piece");
+    if let Err(e) = &r {
+        static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 10 || n.is_power_of_two() {
+            crate::warn(format_args!("a recorded PC piece could not be closed and is dropped (refusal {}): {e}", n + 1));
+        }
+    }
+    r
+}
+
+fn split(s: &State) {
+    let mut r = s.rec.lock().unwrap();
+    if let Some(c) = r.current.take() {
+        let mut open = std::mem::take(&mut r.open_queries);
+        if close_piece_with(&c, &mut open).is_ok() {
+            r.push_piece(c);
+        }
+    }
+    let a = r.allocator.clone();
+    r.current = new_piece(s.desc.list_type, &a);
+}
+
+pub fn with_current<T>(s: &State, f: impl FnOnce(&ID3D12GraphicsCommandList) -> T) -> Option<T> {
+    let r = s.rec.lock().unwrap();
+    r.current.as_ref().map(f)
+}
+
+unsafe extern "system" fn get_type(this: *mut Header) -> u32 {
+    unsafe { state(this).desc.list_type }
+}
+
+unsafe extern "system" fn close(this: *mut Header) -> HRESULT {
+    let s = unsafe { state(this) };
+    let mut r = s.rec.lock().unwrap();
+    if let Some(c) = r.current.take() {
+        let mut open = std::mem::take(&mut r.open_queries);
+        if let Err(e) = close_piece_with(&c, &mut open) {
+            return e.code().0;
+        }
+        r.push_piece(c);
+    }
+    S_OK
+}
+
+unsafe extern "system" fn reset(this: *mut Header, allocator: *mut Header, _initial: *mut Header) -> HRESULT {
+    if allocator.is_null() {
+        crate::warn(format_args!("command list Reset without an allocator: E_INVALIDARG"));
+        return crate::E_INVALIDARG;
+    }
+    let (s, a) = unsafe { (state(this), crate::allocator::state(allocator).pc.clone()) };
+    let piece = new_piece(s.desc.list_type, &a);
+    let mut r = s.rec.lock().unwrap();
+    r.ops.clear();
+    r.open_queries.clear();
+    r.allocator = a;
+    r.console_allocator = allocator as usize;
+    r.current = piece;
+    if r.current.is_some() { S_OK } else { crate::E_FAIL }
+}
+
+unsafe extern "system" fn reset_x(this: *mut Header, allocator: *mut Header, initial: *mut Header, _flags: u32) -> HRESULT {
+    unsafe { reset(this, allocator, initial) }
+}
+
+fn full_barrier(s: &State) {
+    if s.desc.list_type == 3 || s.desc.list_type == crate::queue::TYPE_DMA {
+        return;
+    }
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER};
+    let b = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
+        ..Default::default()
+    };
+    with_current(s, |c| unsafe { c.ResourceBarrier(&[b]) });
+}
+
+unsafe extern "system" fn sync_x(this: *mut Header, _sync: u32, _control: u32, _base: u64, _size: usize) {
+    full_barrier(unsafe { state(this) });
+}
+
+unsafe extern "system" fn resource_barrier(_this: *mut Header, _count: u32, _barriers: *const c_void) -> u64 {
+    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    0
+}
+
+unsafe extern "system" fn resource_barrier_x(_this: *mut Header, _count: u32, _barriers: *const c_void, _flags: u32, actions: *mut u64) {
+    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !actions.is_null() {
+        unsafe { actions.write(0) };
+    }
+}
+
+pub static BARRIERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn push(this: *mut Header, op: Op) {
+    let s = unsafe { state(this) };
+    let mut r = s.rec.lock().unwrap();
+    if let Some(c) = r.current.take() {
+        let mut open = std::mem::take(&mut r.open_queries);
+        if close_piece_with(&c, &mut open).is_ok() {
+            r.ops.push(Op::Pc(c));
+        }
+    }
+    r.ops.push(op);
+    let a = r.allocator.clone();
+    r.current = new_piece(s.desc.list_type, &a);
+}
+
+fn value_of(value: u64, flags: u32) -> Value {
+    if flags & 0x3 != 0 { Value::Timestamp } else { Value::Plain(value) }
+}
+
+unsafe extern "system" fn write32_bop(this: *mut Header, address: u64, value: u32, _flush: u32, flags: u32) {
+    push(this, Op::Write { address, value: value_of(value as u64, flags), bytes: 4 });
+}
+
+unsafe extern "system" fn write64_bop(this: *mut Header, address: u64, value: u64, _flush: u32, flags: u32) {
+    push(this, Op::Write { address, value: value_of(value, flags), bytes: 8 });
+}
+
+unsafe extern "system" fn write32_bop2(this: *mut Header, address: u64, value: u32, _sync: u32, _control: u32, flags: u32) {
+    push(this, Op::Write { address, value: value_of(value as u64, flags), bytes: 4 });
+}
+
+unsafe extern "system" fn write64_bop2(this: *mut Header, address: u64, value: u64, _sync: u32, _control: u32, flags: u32) {
+    push(this, Op::Write { address, value: value_of(value, flags), bytes: 8 });
+}
+
+unsafe extern "system" fn write32_top(this: *mut Header, address: u64, value: u32, flags: u32) {
+    push(this, Op::Write { address, value: value_of(value as u64, flags), bytes: 4 });
+}
+
+unsafe extern "system" fn write64_top(this: *mut Header, address: u64, value: u64, flags: u32) {
+    push(this, Op::Write { address, value: value_of(value, flags), bytes: 8 });
+}
+
+unsafe extern "system" fn write32_bos(this: *mut Header, address: u64, value: u32, _stage: u32) {
+    push(this, Op::Write { address, value: Value::Plain(value as u64), bytes: 4 });
+}
+
+unsafe extern "system" fn wait32(this: *mut Header, address: u64, func: u32, reference: u32, mask: u32, _flags: u32) {
+    push(this, Op::Wait { address, func, reference: reference as u64, mask: mask as u64, bytes: 4 });
+}
+
+unsafe extern "system" fn wait64(this: *mut Header, address: u64, func: u32, reference: u64, _flags: u32) {
+    push(this, Op::Wait { address, func, reference, mask: u64::MAX, bytes: 8 });
+}
+
+unsafe extern "system" fn clear_render_target_view(this: *mut Header, rtv: u64, color: *const [f32; 4], rect_count: u32, rects: *const windows::Win32::Foundation::RECT) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+    unsafe {
+        let Some((kind, number)) = crate::descriptors::read_record(rtv) else { return };
+        if kind != crate::descriptors::KIND_RTV || color.is_null() {
+            return;
+        }
+        let (Some(handle), Some(res)) = (crate::descriptors::handle(kind, number), crate::descriptors::view_resource(kind, number)) else { return };
+        let rects = if rects.is_null() || rect_count == 0 { None } else { Some(std::slice::from_raw_parts(rects, rect_count as usize)) };
+        let c = *color;
+        if std::env::var_os("BLACKBEBE_TRACE_PRESENTS").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                crate::warn(format_args!("clear rtv record {number} to {c:?}"));
+            }
+        }
+        with_current(state(this), |l| {
+            l.ResourceBarrier(&[crate::present::barrier(&res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+            l.ClearRenderTargetView(handle, &c, rects);
+            l.ResourceBarrier(&[crate::present::barrier(&res, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON)]);
+        });
+        CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+unsafe extern "system" fn clear_depth_stencil_view(this: *mut Header, dsv: u64, flags: u32, depth: f32, stencil: u8, rect_count: u32, rects: *const windows::Win32::Foundation::RECT) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_CLEAR_FLAGS, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+    unsafe {
+        let Some((kind, number)) = crate::descriptors::read_record(dsv) else { return };
+        if kind != crate::descriptors::KIND_DSV {
+            return;
+        }
+        let (Some(handle), Some(res)) = (crate::descriptors::handle(kind, number), crate::descriptors::view_resource(kind, number)) else { return };
+        let has_stencil = matches!(crate::descriptors::dsv_format(number), Some(20 | 45));
+        let f = if has_stencil { flags & 3 } else { flags & 1 };
+        if f == 0 {
+            return;
+        }
+        let rects = if rects.is_null() || rect_count == 0 { None } else { Some(std::slice::from_raw_parts(rects, rect_count as usize)) };
+        with_current(state(this), |l| {
+            l.ResourceBarrier(&[crate::present::barrier(&res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_DEPTH_WRITE)]);
+            l.ClearDepthStencilView(handle, D3D12_CLEAR_FLAGS(f as i32), depth, stencil, rects);
+            l.ResourceBarrier(&[crate::present::barrier(&res, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COMMON)]);
+        });
+    }
+}
+
+pub static CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "system" fn marker(_this: *mut Header) {}
+
+fn graphics_slot(name: &str) -> usize {
+    slots::D3D12_GRAPHICS_COMMAND_LIST8.iter().position(|s| *s == name).unwrap_or_else(|| panic!("no list slot {name}"))
+}
+
+fn dma_slot(name: &str) -> usize {
+    slots::D3D12_DMA_COMMAND_LIST.iter().position(|s| *s == name).unwrap_or_else(|| panic!("no DMA list slot {name}"))
+}
+
+unsafe extern "system" fn set_pipeline_state(this: *mut Header, pso: *mut Header) {
+    unsafe { state(this) }.rec.lock().unwrap().pso = pso as usize;
+}
+
+fn census_draw(this: *mut Header, dispatch: bool) {
+    let pso = unsafe { state(this) }.rec.lock().unwrap().pso;
+    crate::census::draw(pso, dispatch);
+}
+
+unsafe extern "system" fn draw_instanced(this: *mut Header, v: u32, i: u32, sv: u32, si: u32) {
+    census_draw(this, false);
+    crate::draw::draw(this, false, v, i, sv, 0, si);
+}
+unsafe extern "system" fn draw_indexed_instanced(this: *mut Header, c: u32, i: u32, s: u32, b: i32, si: u32) {
+    census_draw(this, false);
+    crate::draw::draw(this, true, c, i, s, b, si);
+}
+
+unsafe extern "system" fn set_descriptor_heaps(this: *mut Header, n: u32, heaps: *const *mut Header) {
+    unsafe { crate::draw::set_descriptor_heaps(this, n, heaps) };
+}
+
+unsafe extern "system" fn driver_hint_x(_this: *mut Header, feature: u64, value: u64) -> u64 {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3 {
+        crate::trace(format_args!("DriverHintX(feature {feature}, value {value}): nothing to do on the PC"));
+    }
+    0
+}
+
+unsafe extern "system" fn allocate_from_command_allocator_x(this: *mut Header, size: u32, align: u32) -> *mut c_void {
+    let a = unsafe { state(this) }.rec.lock().unwrap().console_allocator;
+    if a == 0 {
+        return std::ptr::null_mut();
+    }
+    let p = unsafe { crate::allocator::state(a as *const Header) }.arena.lock().unwrap().alloc(size as usize, align as usize);
+    p.map_or(std::ptr::null_mut(), |p| p as *mut c_void)
+}
+
+unsafe extern "system" fn copy_memory_to_memory_x(this: *mut Header, dst: u64, src: u64, bytes: u64, _flags: u32) {
+    if bytes > 0 {
+        push(this, Op::Copy { dst, src, bytes });
+    }
+}
+
+unsafe extern "system" fn copy_buffer_region(this: *mut Header, dst: *mut Header, dst_offset: u64, src: *mut Header, src_offset: u64, bytes: u64) {
+    if dst.is_null() || src.is_null() || bytes == 0 {
+        return;
+    }
+    let (d, s) = unsafe { (crate::resource::state(dst).va, crate::resource::state(src).va) };
+    push(this, Op::Copy { dst: d + dst_offset, src: s + src_offset, bytes });
+}
+unsafe extern "system" fn dispatch(this: *mut Header, x: u32, y: u32, z: u32) {
+    census_draw(this, true);
+    crate::draw::dispatch(this, x, y, z);
+}
+unsafe extern "system" fn dispatch_x(this: *mut Header, x: u32, y: u32, z: u32, flags: u32) {
+    census_draw(this, true);
+    crate::draw::dispatch_x(this, x, y, z, flags);
+}
+unsafe extern "system" fn barrier(_this: *mut Header, _groups: u32, _barrier_groups: *const c_void) {
+    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+unsafe extern "system" fn copy_texture_region_x(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX, _flags: u32) {
+    unsafe {
+        if let (Some(d), Some(s)) = (dst.as_ref(), src.as_ref()) {
+            crate::draw::copy_texture_region(this, d, x, y, z, s, src_box.as_ref());
+        }
+    }
+}
+unsafe extern "system" fn copy_texture_region(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX) {
+    unsafe { copy_texture_region_x(this, dst, x, y, z, src, src_box, 0) };
+}
+unsafe extern "system" fn copy_resource_x(this: *mut Header, dst: *mut Header, src: *mut Header, _flags: u32) {
+    if dst.is_null() || src.is_null() {
+        return;
+    }
+    let (d, s) = unsafe { (crate::resource::state(dst), crate::resource::state(src)) };
+    match (d.desc.dimension == 1, s.desc.dimension == 1) {
+        (true, true) if !crate::draw::gpu_written(dst) && !crate::draw::gpu_written(src) => push(this, Op::Copy { dst: d.va, src: s.va, bytes: s.desc.width.min(d.desc.width) }),
+        (true, true) => crate::draw::copy_buffer_gpu(this, dst, src),
+        (false, false) => crate::draw::copy_resource(this, dst, src),
+        _ => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::warn(format_args!("CopyResourceX between a buffer and a texture (D3D12 has no such copy): not made"));
+            }
+        }
+    }
+}
+unsafe extern "system" fn dispatch_mesh(this: *mut Header, x: u32, y: u32, z: u32) {
+    census_draw(this, false);
+    crate::draw::dispatch_mesh(this, x, y, z, 0, 0);
+}
+unsafe extern "system" fn dispatch_mesh_x(this: *mut Header, x: u32, flags: u64, _indirect: u64, payload: u64) {
+    census_draw(this, false);
+    crate::draw::dispatch_mesh(this, x, 1, 1, flags, payload);
+}
+unsafe extern "system" fn execute_indirect(this: *mut Header, _sig: *mut Header, _max: u32, _args: *mut Header, _ao: u64, _count: *mut Header, _co: u64) {
+    census_draw(this, false);
+}
+
+fn graphics_table() -> *const usize {
+    static T: OnceLock<usize> = OnceLock::new();
+    *T.get_or_init(|| {
+        let mut w = crate::common::object_slots();
+        w.push((7, crate::common::get_device as *const () as usize));
+        for (name, f) in [
+            ("GetType", get_type as *const () as usize),
+            ("Close", close as *const () as usize),
+            ("Reset", reset as *const () as usize),
+            ("ResetX", reset_x as *const () as usize),
+            ("ResourceBarrier", resource_barrier as *const () as usize),
+            ("ResourceBarrierX", resource_barrier_x as *const () as usize),
+            ("SyncBottomOfPipeX", sync_x as *const () as usize),
+            ("SyncTopOfPipeX", sync_x as *const () as usize),
+            ("FlushPipelineX", sync_x as *const () as usize),
+            ("Write32BitValueBottomOfPipeX", write32_bop as *const () as usize),
+            ("Write64BitValueBottomOfPipeX", write64_bop as *const () as usize),
+            ("Write32BitValueBottomOfPipe2X", write32_bop2 as *const () as usize),
+            ("Write64BitValueBottomOfPipe2X", write64_bop2 as *const () as usize),
+            ("Write32BitValueTopOfPipeX", write32_top as *const () as usize),
+            ("Write64BitValueTopOfPipeX", write64_top as *const () as usize),
+            ("Write32BitValueBottomOfShaderX", write32_bos as *const () as usize),
+            ("Wait32BitValueX", wait32 as *const () as usize),
+            ("Wait64BitValueX", wait64 as *const () as usize),
+            ("ClearRenderTargetView", clear_render_target_view as *const () as usize),
+            ("ClearDepthStencilView", clear_depth_stencil_view as *const () as usize),
+            ("OMSetStencilRef", crate::draw::om_set_stencil_ref as *const () as usize),
+            ("OMSetBlendFactor", crate::draw::om_set_blend_factor as *const () as usize),
+            ("BeginQuery", crate::query::begin_query as *const () as usize),
+            ("EndQuery", crate::query::end_query as *const () as usize),
+            ("ResolveQueryData", crate::query::resolve_query_data as *const () as usize),
+            ("SetPipelineState", set_pipeline_state as *const () as usize),
+            ("DrawInstanced", draw_instanced as *const () as usize),
+            ("DrawIndexedInstanced", draw_indexed_instanced as *const () as usize),
+            ("Dispatch", dispatch as *const () as usize),
+            ("DispatchX", dispatch_x as *const () as usize),
+            ("Barrier", barrier as *const () as usize),
+            ("CopyTextureRegion", copy_texture_region as *const () as usize),
+            ("CopyTextureRegionX", copy_texture_region_x as *const () as usize),
+            ("CopyResource", copy_resource_x as *const () as usize),
+            ("CopyResourceX", copy_resource_x as *const () as usize),
+            ("DispatchMesh", dispatch_mesh as *const () as usize),
+            ("DispatchMeshX", dispatch_mesh_x as *const () as usize),
+            ("CopyMemoryToMemoryX", copy_memory_to_memory_x as *const () as usize),
+            ("DriverHintX", driver_hint_x as *const () as usize),
+            ("AllocateFromCommandAllocatorX", allocate_from_command_allocator_x as *const () as usize),
+            ("CopyBufferRegion", copy_buffer_region as *const () as usize),
+            ("ExecuteIndirect", execute_indirect as *const () as usize),
+            ("SetDescriptorHeaps", set_descriptor_heaps as *const () as usize),
+            ("SetGraphicsRootSignature", crate::draw::set_graphics_root_signature as *const () as usize),
+            ("SetGraphicsRootDescriptorTable", crate::draw::set_graphics_root_descriptor_table as *const () as usize),
+            ("SetGraphicsRoot32BitConstant", crate::draw::set_graphics_root_32bit_constant as *const () as usize),
+            ("SetGraphicsRoot32BitConstants", crate::draw::set_graphics_root_32bit_constants as *const () as usize),
+            ("SetGraphicsRootConstantBufferView", crate::draw::set_graphics_root_address as *const () as usize),
+            ("SetGraphicsRootShaderResourceView", crate::draw::set_graphics_root_address as *const () as usize),
+            ("SetGraphicsRootUnorderedAccessView", crate::draw::set_graphics_root_address as *const () as usize),
+            ("IASetPrimitiveTopology", crate::draw::ia_set_primitive_topology as *const () as usize),
+            ("IASetVertexBuffers", crate::draw::ia_set_vertex_buffers as *const () as usize),
+            ("IASetIndexBuffer", crate::draw::ia_set_index_buffer as *const () as usize),
+            ("RSSetViewports", crate::draw::rs_set_viewports as *const () as usize),
+            ("RSSetScissorRects", crate::draw::rs_set_scissor_rects as *const () as usize),
+            ("OMSetRenderTargets", crate::draw::om_set_render_targets as *const () as usize),
+            ("SetComputeRootSignature", crate::draw::set_compute_root_signature as *const () as usize),
+            ("SetComputeRootDescriptorTable", crate::draw::set_compute_root_descriptor_table as *const () as usize),
+            ("SetComputeRoot32BitConstant", crate::draw::set_compute_root_32bit_constant as *const () as usize),
+            ("SetComputeRoot32BitConstants", crate::draw::set_compute_root_32bit_constants as *const () as usize),
+            ("SetComputeRootConstantBufferView", crate::draw::set_compute_root_address as *const () as usize),
+            ("SetComputeRootShaderResourceView", crate::draw::set_compute_root_address as *const () as usize),
+            ("SetComputeRootUnorderedAccessView", crate::draw::set_compute_root_address as *const () as usize),
+        ] {
+            w.push((graphics_slot(name), f));
+        }
+        for m in ["SetMarker", "BeginEvent", "EndEvent", "InsertGpuMarker", "InsertTimingMarker"] {
+            w.push((graphics_slot(m), marker as *const () as usize));
+        }
+        object::table(graphics_kind(), &w) as usize
+    }) as *const usize
+}
+
+fn dma_table() -> *const usize {
+    static T: OnceLock<usize> = OnceLock::new();
+    *T.get_or_init(|| {
+        let mut w = crate::common::object_slots();
+        w.push((7, crate::common::get_device as *const () as usize));
+        for (name, f) in [
+            ("GetType", get_type as *const () as usize),
+            ("Close", close as *const () as usize),
+            ("Reset", reset as *const () as usize),
+            ("Write64BitValueBottomOfPipeX", write64_bop as *const () as usize),
+            ("Wait64BitValueX", wait64 as *const () as usize),
+        ] {
+            w.push((dma_slot(name), f));
+        }
+        for m in ["SetMarker", "BeginEvent", "EndEvent", "InsertGpuMarker", "InsertTimingMarker"] {
+            w.push((dma_slot(m), marker as *const () as usize));
+        }
+        object::table(dma_kind(), &w) as usize
+    }) as *const usize
+}
+
+pub unsafe extern "system" fn create_command_list_x(
+    _device: *mut Header,
+    desc: *const ListDesc,
+    allocator: *mut Header,
+    _initial: *mut Header,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(d) = (unsafe { desc.as_ref() }).copied() else { return crate::E_INVALIDARG };
+    if allocator.is_null() {
+        return crate::E_INVALIDARG;
+    }
+    let a = unsafe { crate::allocator::state(allocator).pc.clone() };
+    let Some(piece) = new_piece(d.list_type, &a) else { return crate::E_FAIL };
+    static MADE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+        crate::trace(format_args!("CreateCommandListX(type {}, flags {:#x}, barrier batch {})", d.list_type, d.flags, d.resource_barrier_batch_size));
+    }
+    let table = if d.list_type == crate::queue::TYPE_DMA { dma_table() } else { graphics_table() };
+    let object = object::new_object(table, SIZE);
+    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pso: 0, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new() }) };
+    unsafe {
+        let base = object as *mut u8;
+        (base.add(TYPE_AT) as *mut u32).write(d.list_type);
+        (base.add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s)));
+    }
+    unsafe { crate::common::hand_out(object, riid, out) }
+}
+
+unsafe fn ops_of(count: u32, lists: *const *mut Header) -> Vec<Op> {
+    let mut ops = Vec::new();
+    for i in 0..count as usize {
+        let l = unsafe { *lists.add(i) };
+        if is_list(l) {
+            ops.extend(unsafe { state(l) }.rec.lock().unwrap().ops.iter().cloned());
+        }
+    }
+    ops
+}
+
+pub unsafe extern "system" fn execute_command_lists(queue: *mut Header, count: u32, lists: *const *mut Header) {
+    unsafe {
+        let ops = ops_of(count, lists);
+        if std::env::var_os("BLACKBEBE_TRACE_PRESENTS").is_some() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 80 {
+                let pcs = ops.iter().filter(|o| matches!(o, Op::Pc(_))).count();
+                crate::warn(format_args!("submit on queue {queue:p} type {}: {count} lists, {pcs} PC pieces, {} ops", crate::queue::state(queue).desc.list_type, ops.len()));
+            }
+        }
+        crate::queue::state(queue).worker.send(crate::sched::Work::Ops(ops));
+    }
+    SUBMITTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub unsafe extern "system" fn execute_command_lists_2x(queue: *mut Header, count: u32, lists: *const *mut Header, _token: u64, _flags: u32) {
+    unsafe { execute_command_lists(queue, count, lists) };
+}
+
+pub static SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

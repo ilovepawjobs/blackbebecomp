@@ -1,0 +1,271 @@
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry, RtlVirtualUnwind};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+
+static IMAGES: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
+static REPORTED: AtomicU32 = AtomicU32::new(0);
+
+const CONTINUE_SEARCH: i32 = 0;
+
+pub fn add_image(name: &str, base: usize, size: usize) {
+    IMAGES.lock().unwrap().push((name.to_owned(), base, size));
+}
+
+pub fn place(address: usize) -> String {
+    let images = IMAGES.lock().unwrap();
+    for (name, base, size) in images.iter() {
+        if address >= *base && address < base + size {
+            return format!("{name}+{:#x}", address - base);
+        }
+    }
+    drop(images);
+    let mut module = std::ptr::null_mut();
+    unsafe {
+        if GetModuleHandleExW(0x4 | 0x2, address as *const u16, &mut module) != 0 {
+            let mut name = [0u16; 260];
+            let n = GetModuleFileNameW(module, name.as_mut_ptr(), 260) as usize;
+            let path = String::from_utf16_lossy(&name[..n]);
+            let file = path.rsplit('\\').next().unwrap_or(&path).to_owned();
+            return format!("{file}+{:#x}", address - module as usize);
+        }
+    }
+    format!("{address:#x}")
+}
+
+fn stack(context: &CONTEXT) -> Vec<usize> {
+    let mut c = *context;
+    let mut out = Vec::new();
+    for _ in 0..16 {
+        let mut base = 0u64;
+        unsafe {
+            let entry = RtlLookupFunctionEntry(c.Rip, &mut base, std::ptr::null_mut());
+            if entry.is_null() {
+                c.Rip = (c.Rsp as *const u64).read();
+                c.Rsp += 8;
+            } else {
+                let mut handler_data = std::ptr::null_mut();
+                let mut frame = 0u64;
+                RtlVirtualUnwind(0, base, c.Rip, entry, &mut c, &mut handler_data, &mut frame, std::ptr::null_mut());
+            }
+        }
+        if c.Rip == 0 {
+            break;
+        }
+        out.push(c.Rip as usize);
+    }
+    out
+}
+
+fn describe(code: u32) -> &'static str {
+    match code {
+        0xC000_0005 => "access violation",
+        0xC000_001D => "illegal instruction",
+        0xC000_0096 => "privileged instruction",
+        0xC000_0094 => "integer divide by zero",
+        0xC000_00FD => "stack overflow",
+        0x8000_0003 => "breakpoint",
+        _ => "exception",
+    }
+}
+
+unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    let record = unsafe { &*(*info).ExceptionRecord };
+    let code = record.ExceptionCode as u32;
+    let fault = matches!(code, 0xC000_0005 | 0xC000_001D | 0xC000_0096 | 0xC000_0094 | 0xC000_00FD | 0x8000_0003);
+    if fault && REPORTED.fetch_add(1, Relaxed) < 3 {
+        let at = record.ExceptionAddress as usize;
+        let extra = if code == 0xC000_0005 && record.NumberParameters >= 2 {
+            let kind = match record.ExceptionInformation[0] {
+                0 => "reading",
+                1 => "writing",
+                8 => "executing",
+                _ => "touching",
+            };
+            format!(" {kind} {:#x}", record.ExceptionInformation[1])
+        } else {
+            String::new()
+        };
+        let bytes: String = (0..8)
+            .map(|i| unsafe { ((at + i) as *const u8).read_volatile() })
+            .map(|b| format!("{b:02x} "))
+            .collect();
+        eprintln!("Blackbebe: {} ({code:#x}) at {}{extra}; bytes {bytes}", describe(code), place(at));
+        let context = unsafe { &*(*info).ContextRecord };
+        let frames: Vec<String> = stack(context).into_iter().map(place).collect();
+        eprintln!("Blackbebe:   called from {}", frames.join(" <- "));
+        if code == 0xC000_0005 {
+            eprintln!("Blackbebe:   {}", bb_xmem::physical::history_of(record.ExceptionInformation[1]));
+        }
+        crate::apitrace::dump();
+        bb_xmem::physical::report_aliases();
+        eprintln!("Blackbebe:   AMD instructions carried out so far: CLZERO {}, SSE4a {}, MONITORX {}, MWAITX {}", crate::amd::CLZERO.load(Relaxed), crate::amd::SSE4A.load(Relaxed), crate::amd::MONITORX.load(Relaxed), crate::amd::MWAITX.load(Relaxed));
+        eprintln!(
+            "Blackbebe:   rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} r8 {:#x} r9 {:#x} r12 {:#x}",
+            context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.R8, context.R9, context.R12
+        );
+    }
+    CONTINUE_SEARCH
+}
+
+pub fn install() {
+    unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+}
+
+pub fn watchdog(seconds: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(seconds));
+        dump_threads(&format!("watchdog after {seconds} s"));
+    });
+}
+
+pub fn stall_watch(seconds: u64) {
+    std::thread::spawn(move || {
+        let mut last = (0u64, std::time::Instant::now());
+        let mut said = false;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let n = bb_d3d12::present::PRESENTS.load(Relaxed);
+            if n != last.0 {
+                last = (n, std::time::Instant::now());
+                said = false;
+            } else if n > 0 && !said && last.1.elapsed().as_secs() >= seconds {
+                said = true;
+                dump_threads(&format!("no frame shown for {seconds} s (frame {n})"));
+            }
+        }
+    });
+}
+
+pub fn dump_threads(why: &str) {
+    use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_ALL_ACCESS};
+    {
+        let seconds = why;
+        eprintln!("Blackbebe: {seconds}: where every thread is");
+        unsafe {
+            let me = GetCurrentThreadId();
+            let pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut ok = Thread32First(snap, &mut entry) != 0;
+            while ok {
+                if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
+                    let t = OpenThread(THREAD_ALL_ACCESS, 0, entry.th32ThreadID);
+                    if !t.is_null() {
+                        SuspendThread(t);
+                        #[repr(align(16))]
+                        struct Aligned(CONTEXT);
+                        let mut c: Aligned = std::mem::zeroed();
+                        c.0.ContextFlags = 0x10_000B;
+                        if GetThreadContext(t, &mut c.0) != 0 {
+                            let mut frames = vec![place(c.0.Rip as usize)];
+                            frames.extend(stack(&c.0).into_iter().map(place));
+                            eprintln!("Blackbebe:   thread {}: {}", entry.th32ThreadID, frames.join(" <- "));
+                        }
+                        ResumeThread(t);
+                        windows_sys::Win32::Foundation::CloseHandle(t);
+                    }
+                }
+                ok = Thread32Next(snap, &mut entry) != 0;
+            }
+            windows_sys::Win32::Foundation::CloseHandle(snap);
+        }
+    }
+}
+
+pub fn here() -> String {
+    let mut frames = [std::ptr::null_mut(); 24];
+    let n = unsafe { windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 24, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    frames[..n].iter().map(|f| place(*f as usize)).collect::<Vec<_>>().join(" <- ")
+}
+
+pub mod exits {
+    use std::ffi::c_void;
+    unsafe extern "C" {
+        fn _exit(code: i32) -> !;
+    }
+    pub unsafe extern "system" fn exit_process(code: u32) -> ! {
+        eprintln!("Blackbebe: the game called ExitProcess({code}) from {}", super::here());
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(code) }
+    }
+    pub unsafe extern "system" fn terminate_process(process: *mut c_void, code: u32) -> i32 {
+        eprintln!("Blackbebe: the game called TerminateProcess({process:?}, {code}) from {}", super::here());
+        unsafe { windows_sys::Win32::System::Threading::TerminateProcess(process, code) }
+    }
+    pub unsafe extern "C" fn exit(code: i32) -> ! {
+        eprintln!("Blackbebe: the game called exit({code}) from {}", super::here());
+        unsafe { _exit(code) }
+    }
+    pub unsafe extern "C" fn exit_now(code: i32) -> ! {
+        eprintln!("Blackbebe: the game called _exit({code}) from {}", super::here());
+        unsafe { _exit(code) }
+    }
+    pub unsafe extern "C" fn abort() -> ! {
+        eprintln!("Blackbebe: the game called abort() from {}", super::here());
+        unsafe { _exit(3) }
+    }
+
+    pub fn redirect(name: &str) -> Option<usize> {
+        Some(match name {
+            "ExitProcess" => exit_process as *const () as usize,
+            "TerminateProcess" => terminate_process as *const () as usize,
+            "exit" => exit as *const () as usize,
+            "_exit" | "_Exit" | "quick_exit" => exit_now as *const () as usize,
+            "abort" => abort as *const () as usize,
+            _ => return None,
+        })
+    }
+}
+
+pub fn invalid_parameter_handler() {
+    unsafe extern "C" {
+        fn _set_invalid_parameter_handler(handler: Option<unsafe extern "C" fn(*const u16, *const u16, *const u16, u32, usize)>) -> usize;
+    }
+    unsafe extern "C" fn handler(_expression: *const u16, _function: *const u16, _file: *const u16, _line: u32, _reserved: usize) {
+        eprintln!("Blackbebe: a C runtime function got an invalid parameter; caller {}", here());
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0xC000_000D) }
+    }
+    unsafe { _set_invalid_parameter_handler(Some(handler)) };
+}
+
+pub mod debug_output {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    static LINES: AtomicU32 = AtomicU32::new(0);
+
+    fn line(s: &str) {
+        if LINES.fetch_add(1, Relaxed) < 2000 {
+            eprintln!("game: {}", s.trim_end());
+        }
+    }
+
+    pub unsafe extern "system" fn output_a(s: *const u8) {
+        if !s.is_null() {
+            line(&unsafe { std::ffi::CStr::from_ptr(s.cast()) }.to_string_lossy());
+        }
+    }
+
+    pub unsafe extern "system" fn output_w(s: *const u16) {
+        if s.is_null() {
+            return;
+        }
+        let mut n = 0;
+        unsafe {
+            while *s.add(n) != 0 {
+                n += 1;
+            }
+            line(&String::from_utf16_lossy(std::slice::from_raw_parts(s, n)));
+        }
+    }
+
+    pub fn redirect(name: &str) -> Option<usize> {
+        Some(match name {
+            "OutputDebugStringA" => output_a as *const () as usize,
+            "OutputDebugStringW" => output_w as *const () as usize,
+            _ => return None,
+        })
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "bb-xmem"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "The console's memory library on Windows"
+
+[dependencies]
+windows-sys.workspace = true

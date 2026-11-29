@@ -1,0 +1,1023 @@
+
+use crate::object::Header;
+use std::ffi::c_void;
+use std::sync::Mutex;
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE,
+    D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION,
+    ID3D12DescriptorHeap,
+};
+
+pub const MAGIC: u32 = 0x5344_4242;
+pub const KIND_SRV: u32 = 1;
+pub const KIND_UAV: u32 = 2;
+pub const KIND_CBV: u32 = 3;
+pub const KIND_SAMPLER: u32 = 4;
+pub const KIND_RTV: u32 = 5;
+pub const KIND_DSV: u32 = 6;
+
+const CHUNK: u32 = 65536;
+
+struct Staging {
+    heaps: Vec<(ID3D12DescriptorHeap, usize)>,
+    increment: usize,
+    next: u64,
+    free: Vec<u64>,
+}
+
+static STAGING: Mutex<[Option<Staging>; 4]> = Mutex::new([None, None, None, None]);
+
+pub fn heap_type_of(kind: u32) -> usize {
+    match kind {
+        KIND_SAMPLER => 1,
+        KIND_RTV => 2,
+        KIND_DSV => 3,
+        _ => 0,
+    }
+}
+
+pub fn allocate(kind: u32) -> Option<(u64, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+    let t = heap_type_of(kind);
+    let device = crate::device::device()?;
+    let pc = unsafe { &crate::device::state(device).pc };
+    let mut all = STAGING.lock().unwrap();
+    let s = all[t].get_or_insert_with(|| Staging {
+        heaps: Vec::new(),
+        increment: unsafe { pc.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE(t as i32)) } as usize,
+        next: 0,
+        free: Vec::new(),
+    });
+    if let Some(n) = s.free.pop() {
+        let chunk = (n / CHUNK as u64) as usize;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.heaps[chunk].1 + (n % CHUNK as u64) as usize * s.increment };
+        drop(all);
+        born(space_of(kind), n);
+        return Some((n, handle));
+    }
+    let n = s.next;
+    let chunk = (n / CHUNK as u64) as usize;
+    if chunk >= s.heaps.len() {
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE(t as i32), NumDescriptors: CHUNK, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE, NodeMask: 0 };
+        let heap: ID3D12DescriptorHeap = unsafe { pc.CreateDescriptorHeap(&desc) }.ok()?;
+        let start = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+        s.heaps.push((heap, start));
+    }
+    s.next += 1;
+    let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s.heaps[chunk].1 + (n % CHUNK as u64) as usize * s.increment };
+    drop(all);
+    born(space_of(kind), n);
+    Some((n, handle))
+}
+
+pub fn handle(kind: u32, number: u64) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    {
+        let _t = crate::timing::timed(crate::timing::VIEWS);
+        make_pending(kind, number);
+    }
+    let all = STAGING.lock().unwrap();
+    let s = all[heap_type_of(kind)].as_ref()?;
+    let (_, start) = s.heaps.get((number / CHUNK as u64) as usize)?;
+    Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + (number % CHUNK as u64) as usize * s.increment })
+}
+
+pub unsafe fn write_record(slot: u64, kind: u32, number: u64) {
+    let p = slot as *mut u8;
+    unsafe {
+        (p as *mut u32).write_unaligned(MAGIC);
+        (p.add(4) as *mut u32).write_unaligned(kind);
+        (p.add(8) as *mut u64).write_unaligned(number);
+        if let Some(sp) = space_of(kind) {
+            (p.add(16) as *mut u32).write_unaligned(generation(sp, number));
+        }
+    }
+}
+
+pub unsafe fn read_record(slot: u64) -> Option<(u32, u64)> {
+    let p = slot as *const u8;
+    unsafe {
+        if (p as *const u32).read_unaligned() != MAGIC {
+            return None;
+        }
+        let (kind, number) = ((p.add(4) as *const u32).read_unaligned(), (p.add(8) as *const u64).read_unaligned());
+        if let Some(sp) = space_of(kind) {
+            if (p.add(16) as *const u32).read_unaligned() != generation(sp, number) {
+                note_stale(kind);
+                return None;
+            }
+        }
+        Some((kind, number))
+    }
+}
+
+pub unsafe extern "system" fn create_shader_resource_view(_device: *mut Header, resource: *mut Header, desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC, dest: u64) {
+    let Some((number, handle)) = allocate(KIND_SRV) else { return };
+    unsafe {
+        keep_view_desc(KIND_SRV, number, resource, desc.as_ref().map(|d| ViewDesc::Srv(*d)));
+        if !resource.is_null() {
+            SRV_RESOURCES.lock().unwrap().insert(number, resource as usize);
+        }
+        if let (false, Some(v)) = (resource.is_null(), desc.as_ref()) {
+            if v.ViewDimension.0 == 1 {
+                let b = v.Anonymous.Buffer;
+                let stride = if b.StructureByteStride != 0 { b.StructureByteStride as u64 } else if b.Flags.0 & 1 != 0 { 4 } else { format_bytes(v.Format.0 as u32) };
+                let va = crate::resource::state(resource).va;
+                let first = if b.Flags.0 & 2 != 0 { b.FirstElement } else { b.FirstElement.saturating_mul(stride) };
+                BUFFER_VIEWS.lock().unwrap().insert(number, (va.saturating_add(first), b.NumElements as u64 * stride));
+                BUFFER_FORMATS.lock().unwrap().insert((KIND_SRV, number), (v.Format.0 as u32, stride as u32));
+            }
+        }
+        PENDING_SRV.lock().unwrap().get_or_insert_with(Default::default).insert(number, (resource as usize, desc.as_ref().copied(), handle.ptr));
+        write_record(dest, KIND_SRV, number);
+    }
+}
+
+type Deferred = Box<dyn FnOnce() + Send>;
+static PENDING_VIEWS: Mutex<Option<std::collections::HashMap<(u32, u64), Deferred>>> = Mutex::new(None);
+
+fn defer(kind: u32, number: u64, make: Deferred) {
+    PENDING_VIEWS.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), make);
+}
+
+fn make_pending(kind: u32, number: u64) {
+    if kind == KIND_SRV {
+        return make_pending_srv(number);
+    }
+    let make = PENDING_VIEWS.lock().unwrap().get_or_insert_with(Default::default).remove(&(kind, number));
+    if let Some(make) = make {
+        make();
+    }
+}
+
+static PENDING_SRV: Mutex<Option<std::collections::HashMap<u64, (usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>, usize)>>> = Mutex::new(None);
+
+fn make_pending_srv(number: u64) {
+    let Some((resource, desc, handle)) = PENDING_SRV.lock().unwrap().get_or_insert_with(Default::default).remove(&number) else { return };
+    let resource = resource as *mut Header;
+    let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: handle };
+    let desc: *const D3D12_SHADER_RESOURCE_VIEW_DESC = desc.as_ref().map_or(std::ptr::null(), |d| d as *const _);
+    let device = crate::device::device().unwrap();
+    unsafe {
+        let pc = crate::resource::pc_resource(resource);
+        let mut d = desc.as_ref().copied();
+        let mut ok = true;
+        if let Some(v) = d.as_mut() {
+            let res = pc.as_ref().map(|r| r.GetDesc().Format.0 as u32).unwrap_or(0);
+            let mut f = crate::formats::view_format(v.Format.0 as u32, res);
+            let dims = v.ViewDimension.0;
+            let plane = if dims == 4 { v.Anonymous.Texture2D.PlaneSlice } else if dims == 5 { v.Anonymous.Texture2DArray.PlaneSlice } else { 0 };
+            if let Some((_, read, stencil)) = crate::formats::depth_view(res) {
+                let wants_stencil = plane == 1 || matches!(f, 22 | 47 | 62);
+                f = if wants_stencil && stencil != 0 { stencil } else { read };
+                let p = if wants_stencil && stencil != 0 { 1 } else { 0 };
+                if dims == 4 { v.Anonymous.Texture2D.PlaneSlice = p } else if dims == 5 { v.Anonymous.Texture2DArray.PlaneSlice = p }
+            } else if plane > 0 {
+                ok = view_refused("shader resource", "a plane slice on a single-plane format", f);
+            }
+            v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
+            if ok {
+                if let Some(r) = pc.as_ref() {
+                    ok = fit_view(v, &r.GetDesc());
+                }
+            }
+            if ok && dims == 1 {
+                if let Err(why) = buffer_srv_ok(v, pc.as_ref().map(|r| r.GetDesc().Width)) {
+                    ok = view_refused("shader resource", why, f);
+                }
+            }
+            if ok && v.Shader4ComponentMapping == 0 {
+                ok = view_refused("shader resource", "a component mapping of 0 (the PC removes the device for it)", f);
+            }
+            if ok && f != 0 && !crate::formats::is_typeless(f) && crate::formats::support(f) & (crate::formats::SUPPORT_SHADER_LOAD | crate::formats::SUPPORT_SHADER_SAMPLE) == 0 {
+                ok = view_refused("shader resource", "a format the PC cannot read", f);
+            }
+        }
+        if ok && (pc.is_some() || d.is_some()) {
+            crate::device::state(device).pc.CreateShaderResourceView(pc.as_ref(), d.as_ref().map(|d| d as *const _), handle);
+            let dim = match d.as_ref() {
+                Some(v) => v.ViewDimension.0 as u32,
+                None => pc.as_ref().map(|r| resource_view_dim(&r.GetDesc())).unwrap_or(0),
+            };
+            note_made(KIND_SRV, number, Made { dim, null: false, srv: d, uav: None, resource: pc.clone() });
+        } else {
+            null_srv(handle, desc.as_ref().copied());
+            note_made(KIND_SRV, number, Made { dim: desc.as_ref().map_or(4, |v| v.ViewDimension.0 as u32), null: true, srv: None, uav: None, resource: None });
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Made {
+    pub dim: u32,
+    pub null: bool,
+    pub srv: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    pub uav: Option<windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    pub resource: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+}
+
+unsafe impl Send for Made {}
+
+static MADE: Mutex<Option<std::collections::HashMap<(u32, u64), Made>>> = Mutex::new(None);
+
+fn note_made(kind: u32, number: u64, m: Made) {
+    MADE.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), m);
+}
+
+pub fn made(kind: u32, number: u64) -> Option<Made> {
+    MADE.lock().unwrap().as_ref()?.get(&(kind, number)).cloned()
+}
+
+fn resource_view_dim(r: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u32 {
+    match r.Dimension.0 {
+        1 => 1,
+        2 => if r.DepthOrArraySize > 1 { 3 } else { 2 },
+        3 => match (r.SampleDesc.Count > 1, r.DepthOrArraySize > 1) {
+            (false, false) => 4,
+            (false, true) => 5,
+            (true, false) => 6,
+            (true, true) => 7,
+        },
+        4 => 8,
+        _ => 0,
+    }
+}
+
+fn null_srv(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>) {
+    let Some(device) = crate::device::device() else { return };
+    let mut d = desc.unwrap_or(D3D12_SHADER_RESOURCE_VIEW_DESC {
+        ViewDimension: D3D12_SRV_DIMENSION(4),
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        ..Default::default()
+    });
+    d.Format = null_format(d.Format.0 as u32, d.ViewDimension.0 == 1, d.ViewDimension.0 == 1 && unsafe { d.Anonymous.Buffer }.Flags.0 & 1 != 0, unsafe { d.ViewDimension.0 == 1 && d.Anonymous.Buffer.StructureByteStride != 0 });
+    if d.Shader4ComponentMapping == 0 {
+        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    }
+    unsafe { crate::device::state(device).pc.CreateShaderResourceView(None, Some(&d), handle) };
+}
+
+fn null_uav(handle: D3D12_CPU_DESCRIPTOR_HANDLE, desc: Option<windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC>) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_UAV_DIMENSION, D3D12_UNORDERED_ACCESS_VIEW_DESC};
+    let Some(device) = crate::device::device() else { return };
+    let mut d = desc.unwrap_or(D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION(4), ..Default::default() });
+    let (buffer, raw, structured) = unsafe { (d.ViewDimension.0 == 1, d.ViewDimension.0 == 1 && d.Anonymous.Buffer.Flags.0 & 1 != 0, d.ViewDimension.0 == 1 && d.Anonymous.Buffer.StructureByteStride != 0) };
+    d.Format = null_format(d.Format.0 as u32, buffer, raw, structured);
+    if buffer {
+        d.Anonymous.Buffer.CounterOffsetInBytes = 0;
+    }
+    unsafe { crate::device::state(device).pc.CreateUnorderedAccessView(None, None, Some(&d), handle) };
+}
+
+fn null_format(f: u32, buffer: bool, raw: bool, structured: bool) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+    let f = if raw {
+        39
+    } else if structured {
+        0
+    } else if f != 0 && !crate::formats::is_typeless(f) && crate::formats::support(f) != 0 {
+        f
+    } else if buffer {
+        42
+    } else {
+        28
+    };
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)
+}
+
+#[allow(dead_code)]
+fn _unused(_: *mut c_void) {}
+
+fn allowed(pc: Option<&windows::Win32::Graphics::Direct3D12::ID3D12Resource>, flag: i32, what: &str, no_desc: bool) -> bool {
+    match pc {
+        Some(r) if unsafe { r.GetDesc() }.Flags.0 & flag == 0 => {
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut said = SAID.lock().unwrap();
+            if !said.iter().any(|w| w == what) {
+                said.push(what.to_owned());
+                crate::warn(format_args!("a {what} view of a resource the PC did not make for it is left empty (first case: format {})", unsafe { r.GetDesc() }.Format.0));
+            }
+            false
+        }
+        Some(_) => true,
+        None => !no_desc,
+    }
+}
+
+fn buffer_srv_ok(v: &D3D12_SHADER_RESOURCE_VIEW_DESC, width: Option<u64>) -> Result<(), &'static str> {
+    let b = unsafe { v.Anonymous.Buffer };
+    let f = v.Format.0 as u32;
+    if b.Flags.0 & !1 != 0 {
+        return Err("a buffer view flag the PC does not have (the console's strided typed views)");
+    }
+    let raw = b.Flags.0 & 1 != 0;
+    let elem = if raw {
+        if f != 39 || b.StructureByteStride != 0 {
+            return Err("a raw buffer view that is not R32_TYPELESS with no stride");
+        }
+        4
+    } else if b.StructureByteStride != 0 {
+        if f != 0 {
+            return Err("a structured buffer view with a format");
+        }
+        b.StructureByteStride as u64
+    } else {
+        if f == 0 || crate::formats::is_typeless(f) {
+            return Err("a typed buffer view with no typed format");
+        }
+        format_bytes(f)
+    };
+    if b.NumElements == 0 {
+        return Err("a buffer view of no elements");
+    }
+    match width {
+        Some(w) if b.FirstElement.saturating_add(b.NumElements as u64).saturating_mul(elem) > w => Err("a buffer view past the end of its PC buffer"),
+        _ => Ok(()),
+    }
+}
+
+fn view_refused(what: &str, why: &str, format: u32) -> bool {
+    static SAID: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap();
+    if !said.iter().any(|(w, y)| w == what && y == why) {
+        said.push((what.to_owned(), why.to_owned()));
+        crate::warn(format_args!("a {what} view is left empty: {why} (format {format})"));
+    }
+    false
+}
+
+pub unsafe extern "system" fn create_unordered_access_view(_device: *mut Header, resource: *mut Header, counter: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC, dest: u64) {
+    let Some((number, handle)) = allocate(KIND_UAV) else { return };
+    keep_view_desc(KIND_UAV, number, resource, unsafe { desc.as_ref() }.map(|d| ViewDesc::Uav(*d)));
+    if !resource.is_null() {
+        UAV_RESOURCES.lock().unwrap().insert(number, resource as usize);
+    }
+    match unsafe { desc.as_ref() } {
+        Some(v) if v.ViewDimension.0 == 1 => {
+            let b = unsafe { v.Anonymous.Buffer };
+            let elem = if b.StructureByteStride > 0 { b.StructureByteStride as u64 } else if b.Flags.0 & 1 != 0 { 4 } else { format_bytes(v.Format.0 as u32) };
+            let first = if b.Flags.0 & 2 != 0 { b.FirstElement } else { b.FirstElement.saturating_mul(elem) };
+            UAV_BUFFER_VIEWS.lock().unwrap().insert(number, (first, b.NumElements as u64 * elem));
+            BUFFER_FORMATS.lock().unwrap().insert((KIND_UAV, number), (v.Format.0 as u32, elem as u32));
+        }
+        _ => {
+            UAV_BUFFER_VIEWS.lock().unwrap().remove(&number);
+        }
+    }
+    let (resource, counter, desc, hptr) = (resource as usize, counter as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
+    defer(KIND_UAV, number, Box::new(move || {
+        let resource = resource as *mut Header;
+        let counter = counter as *mut Header;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hptr };
+        let desc: *const windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC = desc.as_ref().map_or(std::ptr::null(), |d| d as *const _);
+            let device = crate::device::device().unwrap();
+            unsafe {
+                let pc = crate::resource::pc_resource(resource);
+                let counter = crate::resource::pc_resource(counter);
+                let mut d = desc.as_ref().copied();
+                let mut ok = allowed(pc.as_ref(), 0x4, "unordered access", desc.is_null());
+                if let (true, Some(v)) = (ok, d.as_mut()) {
+                    let res = pc.as_ref().map(|r| r.GetDesc().Format.0 as u32).unwrap_or(0);
+                    let f = crate::formats::view_format(v.Format.0 as u32, res);
+                    let dims = v.ViewDimension.0;
+                    let plane = if dims == 4 { v.Anonymous.Texture2D.PlaneSlice } else if dims == 5 { v.Anonymous.Texture2DArray.PlaneSlice } else { 0 };
+                    v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
+                    if plane > 0 {
+                        ok = view_refused("unordered access", "a plane slice on a single-plane format", f);
+                    } else if f != 0 && !crate::formats::is_typeless(f) && crate::formats::support(f) & crate::formats::SUPPORT_TYPED_UAV == 0 {
+                        ok = view_refused("unordered access", "a format the PC cannot write through a typed UAV", f);
+                    }
+                    if ok {
+                        if let Some(r) = pc.as_ref() {
+                            ok = fit_uav(v, &r.GetDesc());
+                        }
+                    }
+                }
+                if ok {
+                    crate::device::state(device).pc.CreateUnorderedAccessView(pc.as_ref(), counter.as_ref(), d.as_ref().map(|d| d as *const _), handle);
+                    let dim = match d.as_ref() {
+                        Some(v) => v.ViewDimension.0 as u32,
+                        None => pc.as_ref().map(|r| resource_view_dim(&r.GetDesc())).unwrap_or(0),
+                    };
+                    note_made(KIND_UAV, number, Made { dim, null: false, srv: None, uav: d, resource: pc.clone() });
+                } else {
+                    null_uav(handle, desc.as_ref().copied());
+                    note_made(KIND_UAV, number, Made { dim: desc.as_ref().map_or(4, |v| v.ViewDimension.0 as u32), null: true, srv: None, uav: None, resource: None });
+                }
+            }
+    }));
+    unsafe { write_record(dest, KIND_UAV, number) };
+}
+
+static CBVS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+
+pub fn cbv(number: u64) -> Option<(u64, u32)> {
+    CBVS.lock().unwrap().get(number as usize).copied()
+}
+
+#[repr(C)]
+pub struct CbvDesc {
+    pub buffer_location: u64,
+    pub size_in_bytes: u32,
+}
+
+pub unsafe extern "system" fn create_constant_buffer_view(device: *mut Header, desc: *const CbvDesc, dest: u64) {
+    let (va, size) = match unsafe { desc.as_ref() } {
+        Some(d) => (d.buffer_location, d.size_in_bytes),
+        None => (unsafe { ((device as *const u8).add(16) as *const u64).read() }, 256),
+    };
+    let number = {
+        let reused = SPACES.lock().unwrap()[SPACE_CBV].free.pop();
+        let mut c = CBVS.lock().unwrap();
+        match reused {
+            Some(n) => {
+                c[n as usize] = (va, size);
+                n
+            }
+            None => {
+                c.push((va, size));
+                (c.len() - 1) as u64
+            }
+        }
+    };
+    born(Some(SPACE_CBV), number);
+    unsafe { write_record(dest, KIND_CBV, number) };
+}
+
+pub unsafe extern "system" fn create_sampler(_device: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC, dest: u64) {
+    let Some((number, handle)) = allocate(KIND_SAMPLER) else { return };
+    let device = crate::device::device().unwrap();
+    unsafe {
+        if let Some(d) = desc.as_ref() {
+            crate::device::state(device).pc.CreateSampler(d, handle);
+        }
+        write_record(dest, KIND_SAMPLER, number);
+    }
+}
+
+static VIEW_RESOURCES: Mutex<Option<std::collections::HashMap<(u32, u64), Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>>>> = Mutex::new(None);
+
+fn keep_view_resource(kind: u32, number: u64, r: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>) {
+    VIEW_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), r);
+}
+
+pub fn view_resource(kind: u32, number: u64) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    make_pending(kind, number);
+    VIEW_RESOURCES.lock().unwrap().as_ref().and_then(|m| m.get(&(kind, number)).cloned().flatten())
+}
+
+pub fn view_resource_if_made(kind: u32, number: u64) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    VIEW_RESOURCES.lock().unwrap().as_ref().and_then(|m| m.get(&(kind, number)).cloned().flatten())
+}
+
+pub unsafe extern "system" fn create_render_target_view(_device: *mut Header, resource: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC, dest: u64) {
+    let Some((number, handle)) = allocate(KIND_RTV) else { return };
+    let (resource, desc, hptr) = (resource as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
+    defer(KIND_RTV, number, Box::new(move || {
+        let resource = resource as *mut Header;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hptr };
+        let desc: *const windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC = desc.as_ref().map_or(std::ptr::null(), |d| d as *const _);
+            let device = crate::device::device().unwrap();
+            unsafe {
+                let pc = crate::resource::pc_resource(resource);
+                let mut d = desc.as_ref().copied();
+                let mut ok = allowed(pc.as_ref(), 0x1, "render target", desc.is_null());
+                if let (true, Some(v)) = (ok, d.as_mut()) {
+                    let res = pc.as_ref().map(|r| r.GetDesc().Format.0 as u32).unwrap_or(0);
+                    let f = crate::formats::view_format(v.Format.0 as u32, res);
+                    let dims = v.ViewDimension.0;
+                    let plane = if dims == 4 { v.Anonymous.Texture2D.PlaneSlice } else if dims == 5 { v.Anonymous.Texture2DArray.PlaneSlice } else { 0 };
+                    v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
+                    if plane > 0 {
+                        ok = view_refused("render target", "a plane slice on a single-plane format", f);
+                    } else if f != 0 && crate::formats::support(f) & crate::formats::SUPPORT_RENDER_TARGET == 0 {
+                        ok = view_refused("render target", "a format the PC cannot render to", f);
+                    }
+                }
+                if ok {
+                    crate::device::state(device).pc.CreateRenderTargetView(pc.as_ref(), d.as_ref().map(|d| d as *const _), handle);
+                    let f = d.map(|v| v.Format.0 as u32).filter(|f| *f != 0).or_else(|| pc.as_ref().map(|r| r.GetDesc().Format.0 as u32)).unwrap_or(0);
+                    RTV_FORMATS.lock().unwrap().insert(number, f);
+                }
+                keep_view_resource(KIND_RTV, number, pc);
+            }
+    }));
+    unsafe { write_record(dest, KIND_RTV, number) };
+}
+
+pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, resource: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC, dest: u64) {
+    let Some((number, handle)) = allocate(KIND_DSV) else { return };
+    let (resource, desc, hptr) = (resource as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
+    defer(KIND_DSV, number, Box::new(move || {
+        let resource = resource as *mut Header;
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hptr };
+        let desc: *const windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC = desc.as_ref().map_or(std::ptr::null(), |d| d as *const _);
+            let device = crate::device::device().unwrap();
+            unsafe {
+                let pc = crate::resource::pc_resource(resource);
+                let mut d = desc.as_ref().copied();
+                let ok = allowed(pc.as_ref(), 0x2, "depth stencil", desc.is_null());
+                if let (true, Some(v)) = (ok, d.as_mut()) {
+                    let res = pc.as_ref().map(|r| r.GetDesc().Format.0 as u32).unwrap_or(0);
+                    let f = match crate::formats::depth_view(res) {
+                        Some((depth, _, _)) => depth,
+                        None => crate::formats::view_format(v.Format.0 as u32, res),
+                    };
+                    v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
+                    DSV_FORMATS.lock().unwrap().insert(number, f);
+                    if !matches!(f, 20 | 45) {
+                        v.Flags = windows::Win32::Graphics::Direct3D12::D3D12_DSV_FLAGS(v.Flags.0 & !2);
+                    }
+                }
+                if ok {
+                    crate::device::state(device).pc.CreateDepthStencilView(pc.as_ref(), d.as_ref().map(|d| d as *const _), handle);
+                }
+                keep_view_resource(KIND_DSV, number, pc);
+            }
+    }));
+    unsafe { write_record(dest, KIND_DSV, number) };
+}
+
+pub unsafe extern "system" fn copy_descriptors_simple(_device: *mut Header, count: u32, dest: u64, src: u64, heap_type: u32) {
+    let stride = crate::device::descriptor_size(heap_type) as usize;
+    unsafe { std::ptr::copy(src as *const u8, dest as *mut u8, count as usize * stride) };
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn copy_descriptors(
+    _device: *mut Header,
+    dest_ranges: u32,
+    dest_starts: *const u64,
+    dest_sizes: *const u32,
+    src_ranges: u32,
+    src_starts: *const u64,
+    src_sizes: *const u32,
+    heap_type: u32,
+) {
+    let stride = crate::device::descriptor_size(heap_type) as usize;
+    let size = |p: *const u32, i: usize| if p.is_null() { 1 } else { (unsafe { *p.add(i) }) as usize };
+    let (mut di, mut d_off, mut si, mut s_off) = (0usize, 0usize, 0usize, 0usize);
+    while di < dest_ranges as usize && si < src_ranges as usize {
+        unsafe {
+            let d = *dest_starts.add(di) as usize + d_off * stride;
+            let s = *src_starts.add(si) as usize + s_off * stride;
+            std::ptr::copy(s as *const u8, d as *mut u8, stride);
+        }
+        d_off += 1;
+        s_off += 1;
+        if d_off == size(dest_sizes, di) {
+            di += 1;
+            d_off = 0;
+        }
+        if s_off == size(src_sizes, si) {
+            si += 1;
+            s_off = 0;
+        }
+    }
+}
+
+unsafe fn location_of(xdesc: *const u8) -> u64 {
+    unsafe { (xdesc.add(40) as *const u64).read_unaligned() }
+}
+
+pub unsafe extern "system" fn create_placed_raw_shader_resource_view_x(device: *mut Header, resource_desc: *const crate::resource::ResourceDesc, xdesc: *const u8, dest: u64) {
+    unsafe {
+        let (Some(rd), false) = (resource_desc.as_ref(), xdesc.is_null()) else { return };
+        let r = crate::resource::internal(location_of(xdesc), *rd);
+        create_shader_resource_view(device, r, xdesc.cast(), dest);
+    }
+}
+
+pub unsafe extern "system" fn create_placed_raw_unordered_access_view_x(device: *mut Header, resource_desc: *const crate::resource::ResourceDesc, xdesc: *const u8, dest: u64) {
+    unsafe {
+        let (Some(rd), false) = (resource_desc.as_ref(), xdesc.is_null()) else { return };
+        if (xdesc.add(48) as *const u64).read_unaligned() != 0 {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::trace(format_args!("CreatePlacedRawUnorderedAccessViewX: a counter location given; views are made without counters for now"));
+            }
+        }
+        let r = crate::resource::internal(location_of(xdesc), *rd);
+        create_unordered_access_view(device, r, std::ptr::null_mut(), xdesc.cast(), dest);
+    }
+}
+
+pub unsafe extern "system" fn create_placed_shader_resource_view_x(device: *mut Header, resource: *mut Header, xdesc: *const u8, dest: u64) {
+    unsafe { create_shader_resource_view(device, resource, xdesc.cast(), dest) };
+}
+
+pub unsafe extern "system" fn create_placed_unordered_access_view_x(device: *mut Header, resource: *mut Header, xdesc: *const u8, dest: u64) {
+    unsafe { create_unordered_access_view(device, resource, std::ptr::null_mut(), xdesc.cast(), dest) };
+}
+
+#[repr(C)]
+pub struct SamplerDescX {
+    pub flags: u32,
+    pub filter_mag: u32,
+    pub filter_min: u32,
+    pub filter_mip: u32,
+    pub filter_z: u32,
+    pub filter_mode: u32,
+    pub address_u: u32,
+    pub address_v: u32,
+    pub address_w: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub mip_lod_bias: f32,
+    pub mip_lod_bias_secondary: f32,
+    pub max_anisotropy: u32,
+    pub anisotropy_bias: f32,
+    pub anisotropy_threshold: u32,
+    pub comparison_func: u32,
+    pub border_color: [f32; 4],
+}
+
+pub fn pc_sampler(x: &SamplerDescX) -> windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMPARISON_FUNC, D3D12_FILTER, D3D12_SAMPLER_DESC, D3D12_TEXTURE_ADDRESS_MODE};
+    let reduction = match x.filter_mode {
+        1 => 2,
+        2 => 3,
+        _ if x.comparison_func > 1 => 1,
+        _ => 0,
+    };
+    let aniso = x.filter_mag >= 2 || x.filter_min >= 2;
+    let filter = if aniso {
+        0x55 | (reduction << 7)
+    } else {
+        let mip = u32::from(x.filter_mip == 2);
+        ((x.filter_min & 1) << 4) | ((x.filter_mag & 1) << 2) | mip | (reduction << 7)
+    };
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER(filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(x.address_u as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(x.address_v as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(x.address_w as i32),
+        MipLODBias: x.mip_lod_bias,
+        MaxAnisotropy: if aniso { x.max_anisotropy.clamp(1, 16) } else { 1 },
+        ComparisonFunc: D3D12_COMPARISON_FUNC(if reduction == 1 { x.comparison_func } else { 1 } as i32),
+        BorderColor: x.border_color,
+        MinLOD: x.min_lod,
+        MaxLOD: x.max_lod,
+    }
+}
+
+pub unsafe extern "system" fn create_sampler_x(_device: *mut Header, desc: *const SamplerDescX, dest: u64) {
+    let Some((number, handle)) = allocate(KIND_SAMPLER) else { return };
+    let device = crate::device::device().unwrap();
+    unsafe {
+        if let Some(x) = desc.as_ref() {
+            crate::device::state(device).pc.CreateSampler(&pc_sampler(x), handle);
+        }
+        write_record(dest, KIND_SAMPLER, number);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ViewDesc {
+    Srv(D3D12_SHADER_RESOURCE_VIEW_DESC),
+    Uav(windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC),
+}
+
+unsafe impl Send for ViewDesc {}
+
+static VIEW_DESCS: Mutex<Option<std::collections::HashMap<(u32, u64), (usize, Option<ViewDesc>)>>> = Mutex::new(None);
+
+fn keep_view_desc(kind: u32, number: u64, resource: *mut Header, desc: Option<ViewDesc>) {
+    VIEW_DESCS.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), (resource as usize, desc));
+}
+
+pub fn view_desc(kind: u32, number: u64) -> Option<(usize, Option<ViewDesc>)> {
+    VIEW_DESCS.lock().unwrap().as_ref().and_then(|m| m.get(&(kind, number)).copied())
+}
+
+static BUFFER_VIEWS: Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn buffer_view(number: u64) -> Option<(u64, u64)> {
+    BUFFER_VIEWS.lock().unwrap().get(&number).copied()
+}
+
+static DSV_FORMATS: Mutex<std::collections::BTreeMap<u64, u32>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn dsv_format(number: u64) -> Option<u32> {
+    make_pending(KIND_DSV, number);
+    DSV_FORMATS.lock().unwrap().get(&number).copied()
+}
+
+static RTV_FORMATS: Mutex<std::collections::BTreeMap<u64, u32>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn rtv_format(number: u64) -> Option<u32> {
+    make_pending(KIND_RTV, number);
+    RTV_FORMATS.lock().unwrap().get(&number).copied()
+}
+
+fn format_bytes(f: u32) -> u64 {
+    match f {
+        1..=4 => 16,
+        5..=8 => 12,
+        9..=18 => 8,
+        19..=47 => 4,
+        48..=59 => 2,
+        60..=65 => 1,
+        _ => 4,
+    }
+}
+
+static SRV_RESOURCES: Mutex<std::collections::BTreeMap<u64, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn srv_resource(number: u64) -> Option<usize> {
+    SRV_RESOURCES.lock().unwrap().get(&number).copied()
+}
+
+static BUFFER_FORMATS: Mutex<std::collections::BTreeMap<(u32, u64), (u32, u32)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn buffer_format(kind: u32, number: u64) -> Option<(u32, u32)> {
+    BUFFER_FORMATS.lock().unwrap().get(&(kind, number)).copied()
+}
+
+static UAV_BUFFER_VIEWS: Mutex<std::collections::BTreeMap<u64, (u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn uav_buffer_view(number: u64) -> Option<(u64, u64)> {
+    UAV_BUFFER_VIEWS.lock().unwrap().get(&number).copied()
+}
+
+static UAV_RESOURCES: Mutex<std::collections::BTreeMap<u64, usize>> = Mutex::new(std::collections::BTreeMap::new());
+
+pub fn uav_resource(number: u64) -> Option<usize> {
+    UAV_RESOURCES.lock().unwrap().get(&number).copied()
+}
+
+unsafe fn fit_view(v: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, r: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+    let dims = v.ViewDimension.0;
+    if !matches!(dims, 2 | 3 | 4 | 5 | 8 | 9 | 10) {
+        return true;
+    }
+    let mips = r.MipLevels.max(1) as u32;
+    let head = unsafe { &mut *(&mut v.Anonymous as *mut _ as *mut [u32; 2]) };
+    let (first, count) = (head[0], head[1]);
+    let mut changed = false;
+    if first >= mips {
+        note_fit(dims, first, count, mips, r, "refused");
+        return false;
+    }
+    if count != u32::MAX && first + count > mips {
+        head[1] = mips - first;
+        changed = true;
+    }
+    if matches!(dims, 3 | 5) {
+        let a = unsafe { &mut *(&mut v.Anonymous as *mut _ as *mut [u32; 4]) };
+        let size = r.DepthOrArraySize as u32;
+        if a[2] >= size {
+            note_fit(dims, first, count, mips, r, "refused (array slice past the end)");
+            return false;
+        }
+        if a[2] + a[3] > size {
+            a[3] = size - a[2];
+            changed = true;
+        }
+    }
+    if changed {
+        note_fit(dims, first, count, mips, r, "cut to the texture");
+    }
+    true
+}
+
+unsafe fn fit_uav(v: &mut windows::Win32::Graphics::Direct3D12::D3D12_UNORDERED_ACCESS_VIEW_DESC, r: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+    let dims = v.ViewDimension.0;
+    let mips = r.MipLevels.max(1) as u32;
+    let mut changed = false;
+    unsafe {
+        match dims {
+            1 => {
+                let b = &mut v.Anonymous.Buffer;
+                let stride = if b.StructureByteStride > 0 { b.StructureByteStride as u64 } else if b.Flags.0 & 1 != 0 { 4 } else { format_bytes(v.Format.0 as u32).max(1) };
+                let elements = r.Width / stride;
+                if b.Flags.0 & !1 != 0 {
+                    note_fit(dims, b.FirstElement as u32, b.NumElements, 0, r, "UAV refused (a buffer view flag the PC does not have)");
+                    return false;
+                }
+                if b.FirstElement >= elements {
+                    note_fit(dims, b.FirstElement as u32, b.NumElements, 0, r, "UAV refused (buffer view past the end)");
+                    return false;
+                }
+                if b.FirstElement + b.NumElements as u64 > elements {
+                    b.NumElements = (elements - b.FirstElement) as u32;
+                    changed = true;
+                }
+            }
+            2 | 4 => {
+                let m = *(&v.Anonymous as *const _ as *const u32);
+                if m >= mips {
+                    note_fit(dims, m, 1, mips, r, "UAV refused (mip slice past the end)");
+                    return false;
+                }
+            }
+            3 | 5 => {
+                let a = &mut *(&mut v.Anonymous as *mut _ as *mut [u32; 3]);
+                let size = r.DepthOrArraySize as u32;
+                if a[0] >= mips || a[1] >= size {
+                    note_fit(dims, a[0], a[2], mips, r, "UAV refused (mip or array slice past the end)");
+                    return false;
+                }
+                if a[2] == u32::MAX || a[1] + a[2] > size {
+                    a[2] = size - a[1];
+                    changed = true;
+                }
+            }
+            8 => {
+                let a = &mut *(&mut v.Anonymous as *mut _ as *mut [u32; 3]);
+                if a[0] >= mips {
+                    note_fit(dims, a[0], a[2], mips, r, "UAV refused (mip slice past the end)");
+                    return false;
+                }
+                let depth = (r.DepthOrArraySize as u32 >> a[0]).max(1);
+                if a[1] >= depth {
+                    note_fit(dims, a[0], a[2], mips, r, "UAV refused (depth slice past the end)");
+                    return false;
+                }
+                if a[2] != u32::MAX && a[1] + a[2] > depth {
+                    a[2] = depth - a[1];
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if changed {
+        note_fit(dims, 0, 0, mips, r, "UAV cut to the resource");
+    }
+    true
+}
+
+fn note_fit(dims: i32, first: u32, count: u32, mips: u32, r: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, what: &str) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 8 || n.is_power_of_two() {
+        crate::warn(format_args!(
+            "a shader resource view (dimension {dims}, mips {first}+{count}) of a {}x{}x{} texture with {mips} mips (format {}): {what} (case {})",
+            r.Width, r.Height, r.DepthOrArraySize, r.Format.0, n + 1
+        ));
+    }
+}
+
+pub fn counts() -> ([u64; 4], usize, usize, usize) {
+    let st = STAGING.lock().unwrap();
+    let per = [0, 1, 2, 3].map(|t| st[t].as_ref().map(|s| s.next).unwrap_or(0));
+    drop(st);
+    let cbvs = CBVS.lock().unwrap().len();
+    let srv = PENDING_SRV.lock().unwrap().as_ref().map(|m| m.len()).unwrap_or(0);
+    let views = PENDING_VIEWS.lock().unwrap().as_ref().map(|m| m.len()).unwrap_or(0);
+    (per, cbvs, srv, views)
+}
+
+const SPACE_VIEW: usize = 0;
+const SPACE_RTV: usize = 1;
+const SPACE_DSV: usize = 2;
+const SPACE_CBV: usize = 3;
+
+fn space_of(kind: u32) -> Option<usize> {
+    match kind {
+        KIND_SRV | KIND_UAV => Some(SPACE_VIEW),
+        KIND_RTV => Some(SPACE_RTV),
+        KIND_DSV => Some(SPACE_DSV),
+        KIND_CBV => Some(SPACE_CBV),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Space {
+    generation: Vec<u32>,
+    birth: Vec<u32>,
+    free: Vec<u64>,
+    made: u64,
+}
+
+static SPACES: Mutex<[Space; 4]> = Mutex::new([const { Space { generation: Vec::new(), birth: Vec::new(), free: Vec::new(), made: 0 } }; 4]);
+static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+const SWEEP_EVERY: u64 = 1 << 16;
+
+fn generation(space: usize, number: u64) -> u32 {
+    SPACES.lock().unwrap()[space].generation.get(number as usize).copied().unwrap_or(0)
+}
+
+fn born(space: Option<usize>, number: u64) {
+    let Some(sp) = space else { return };
+    let due = {
+        let mut all = SPACES.lock().unwrap();
+        let s = &mut all[sp];
+        let n = number as usize;
+        if s.birth.len() <= n {
+            s.birth.resize(n + 1, 0);
+            s.generation.resize(n + 1, 0);
+        }
+        s.birth[n] = EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        s.made += 1;
+        static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let every = *EVERY.get_or_init(|| std::env::var("BLACKBEBE_SWEEP_EVERY").ok().and_then(|v| v.parse().ok()).filter(|v: &u64| *v > 0).unwrap_or(SWEEP_EVERY));
+        s.made % every == 0
+    };
+    if due {
+        sweep();
+    }
+}
+
+fn note_stale(kind: u32) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
+        crate::warn(format_args!("a descriptor record of kind {kind} names a number freed since (a copy Blackbebe could not see outlived its view): refused"));
+    }
+}
+
+pub fn sweep() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if SWEEPING.swap(true, Relaxed) {
+        return;
+    }
+    let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
+    let mut live: [std::collections::HashSet<u64>; 4] = Default::default();
+    {
+        let heaps = crate::heap::HEAPS.lock().unwrap();
+        for &(base, bytes, heap_type) in heaps.iter() {
+            let stride = crate::device::descriptor_size(heap_type) as usize;
+            if stride < 32 {
+                continue;
+            }
+            for slot in (0..bytes / stride).map(|k| base + (k * stride) as u64) {
+                let p = slot as *const u8;
+                unsafe {
+                    if (p as *const u32).read_unaligned() == MAGIC {
+                        let kind = (p.add(4) as *const u32).read_unaligned();
+                        if let Some(sp) = space_of(kind) {
+                            live[sp].insert((p.add(8) as *const u64).read_unaligned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut freed = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    {
+        let mut all = SPACES.lock().unwrap();
+        for sp in 0..4 {
+            let s = &mut all[sp];
+            let already: std::collections::HashSet<u64> = if sp == SPACE_CBV {
+                s.free.iter().copied().collect()
+            } else {
+                let st = STAGING.lock().unwrap();
+                st[[0usize, 2, 3, 0][sp]].as_ref().map(|x| x.free.iter().copied().collect()).unwrap_or_default()
+            };
+            for n in 0..s.birth.len() {
+                let (b, num) = (s.birth[n], n as u64);
+                if b + 2 <= epoch && !live[sp].contains(&num) && !already.contains(&num) {
+                    s.generation[n] = s.generation[n].wrapping_add(1);
+                    freed[sp].push(num);
+                }
+            }
+            if sp == SPACE_CBV {
+                s.free.extend(freed[sp].iter().copied());
+            }
+        }
+    }
+    {
+        let mut st = STAGING.lock().unwrap();
+        for (sp, t) in [(SPACE_VIEW, 0usize), (SPACE_RTV, 2), (SPACE_DSV, 3)] {
+            if let Some(s) = st[t].as_mut() {
+                s.free.extend(freed[sp].iter().copied());
+            }
+        }
+    }
+    let gone = |sp: usize| freed[sp].iter().copied().collect::<std::collections::HashSet<u64>>();
+    let (views, rtvs, dsvs) = (gone(SPACE_VIEW), gone(SPACE_RTV), gone(SPACE_DSV));
+    if let Some(m) = PENDING_SRV.lock().unwrap().as_mut() {
+        m.retain(|n, _| !views.contains(n));
+    }
+    if let Some(m) = PENDING_VIEWS.lock().unwrap().as_mut() {
+        m.retain(|(k, n), _| !match *k {
+            KIND_UAV => views.contains(n),
+            KIND_RTV => rtvs.contains(n),
+            KIND_DSV => dsvs.contains(n),
+            _ => false,
+        });
+    }
+    if let Some(m) = VIEW_RESOURCES.lock().unwrap().as_mut() {
+        m.retain(|(k, n), _| !match *k {
+            KIND_RTV => rtvs.contains(n),
+            KIND_DSV => dsvs.contains(n),
+            _ => false,
+        });
+    }
+    SRV_RESOURCES.lock().unwrap().retain(|n, _| !views.contains(n));
+    UAV_RESOURCES.lock().unwrap().retain(|n, _| !views.contains(n));
+    if let Some(m) = VIEW_DESCS.lock().unwrap().as_mut() {
+        m.retain(|(k, n), _| !(matches!(*k, KIND_SRV | KIND_UAV) && views.contains(n)));
+    }
+    BUFFER_VIEWS.lock().unwrap().retain(|n, _| !views.contains(n));
+    RTV_FORMATS.lock().unwrap().retain(|n, _| !rtvs.contains(n));
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Relaxed) < 10 {
+        crate::warn(format_args!(
+            "descriptor sweep {epoch}: live views {} RTV {} DSV {} CBV {}; freed views {} RTV {} DSV {} CBV {}",
+            live[0].len(), live[1].len(), live[2].len(), live[3].len(), freed[0].len(), freed[1].len(), freed[2].len(), freed[3].len()
+        ));
+    }
+    SWEEPING.store(false, Relaxed);
+}
