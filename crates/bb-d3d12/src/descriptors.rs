@@ -312,6 +312,9 @@ fn buffer_srv_ok(v: &D3D12_SHADER_RESOURCE_VIEW_DESC, width: Option<u64>) -> Res
         if f != 39 || b.StructureByteStride != 0 {
             return Err("a raw buffer view that is not R32_TYPELESS with no stride");
         }
+        if b.FirstElement % 4 != 0 {
+            return Err("a raw buffer view not starting at a multiple of 16 bytes");
+        }
         4
     } else if b.StructureByteStride != 0 {
         if f != 0 {
@@ -326,6 +329,9 @@ fn buffer_srv_ok(v: &D3D12_SHADER_RESOURCE_VIEW_DESC, width: Option<u64>) -> Res
     };
     if b.NumElements == 0 {
         return Err("a buffer view of no elements");
+    }
+    if b.FirstElement.saturating_add(b.NumElements as u64).saturating_mul(elem) > crate::draw::RAW_SRV_END_MAX * 4 {
+        return Err("a buffer view ending past 4 GB - 32 bytes of its PC buffer");
     }
     match width {
         Some(w) if b.FirstElement.saturating_add(b.NumElements as u64).saturating_mul(elem) > w => Err("a buffer view past the end of its PC buffer"),
@@ -458,6 +464,16 @@ fn keep_view_resource(kind: u32, number: u64, r: Option<windows::Win32::Graphics
     VIEW_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), r);
 }
 
+static TARGET_RESOURCES: Mutex<Option<std::collections::HashMap<(u32, u64), usize>>> = Mutex::new(None);
+
+fn note_target_resource(kind: u32, number: u64, resource: usize) {
+    TARGET_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), resource);
+}
+
+pub fn target_resource(kind: u32, number: u64) -> Option<usize> {
+    TARGET_RESOURCES.lock().unwrap().as_ref().and_then(|m| m.get(&(kind, number)).copied()).filter(|r| *r != 0)
+}
+
 pub fn view_resource(kind: u32, number: u64) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     make_pending(kind, number);
     VIEW_RESOURCES.lock().unwrap().as_ref().and_then(|m| m.get(&(kind, number)).cloned().flatten())
@@ -469,6 +485,7 @@ pub fn view_resource_if_made(kind: u32, number: u64) -> Option<windows::Win32::G
 
 pub unsafe extern "system" fn create_render_target_view(_device: *mut Header, resource: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC, dest: u64) {
     let Some((number, handle)) = allocate(KIND_RTV) else { return };
+    note_target_resource(KIND_RTV, number, resource as usize);
     let (resource, desc, hptr) = (resource as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
     defer(KIND_RTV, number, Box::new(move || {
         let resource = resource as *mut Header;
@@ -496,7 +513,7 @@ pub unsafe extern "system" fn create_render_target_view(_device: *mut Header, re
                     let f = d.map(|v| v.Format.0 as u32).filter(|f| *f != 0).or_else(|| pc.as_ref().map(|r| r.GetDesc().Format.0 as u32)).unwrap_or(0);
                     RTV_FORMATS.lock().unwrap().insert(number, f);
                 }
-                keep_view_resource(KIND_RTV, number, pc);
+                keep_view_resource(KIND_RTV, number, if ok { pc } else { None });
             }
     }));
     unsafe { write_record(dest, KIND_RTV, number) };
@@ -504,6 +521,7 @@ pub unsafe extern "system" fn create_render_target_view(_device: *mut Header, re
 
 pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, resource: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC, dest: u64) {
     let Some((number, handle)) = allocate(KIND_DSV) else { return };
+    note_target_resource(KIND_DSV, number, resource as usize);
     let (resource, desc, hptr) = (resource as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
     defer(KIND_DSV, number, Box::new(move || {
         let resource = resource as *mut Header;
@@ -529,7 +547,7 @@ pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, re
                 if ok {
                     crate::device::state(device).pc.CreateDepthStencilView(pc.as_ref(), d.as_ref().map(|d| d as *const _), handle);
                 }
-                keep_view_resource(KIND_DSV, number, pc);
+                keep_view_resource(KIND_DSV, number, if ok { pc } else { None });
             }
     }));
     unsafe { write_record(dest, KIND_DSV, number) };

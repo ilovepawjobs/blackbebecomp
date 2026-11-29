@@ -9,7 +9,7 @@ thread_local! {
     static OFF: Cell<bool> = const { Cell::new(false) };
 }
 
-fn off() -> bool {
+pub(super) fn off() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     OFF.with(|o| o.get()) || *ENV.get_or_init(|| std::env::var("BLACKBEBE_H9_OFF").as_deref() == Ok("1"))
 }

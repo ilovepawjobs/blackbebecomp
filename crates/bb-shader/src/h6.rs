@@ -31,7 +31,7 @@ pub(super) fn retry(first: Result<Translation, Error>, again: impl FnOnce() -> R
 
 pub fn d16_sample_enabled() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
-    D16_OVERRIDE.with(|o| o.get()).unwrap_or_else(|| *ENV.get_or_init(|| std::env::var("BLACKBEBE_D16_SAMPLE").as_deref() == Ok("1")))
+    D16_OVERRIDE.with(|o| o.get()).unwrap_or_else(|| *ENV.get_or_init(super::h13::d16_sample_default))
 }
 
 pub fn with_d16_sample<R>(on: bool, f: impl FnOnce() -> R) -> R {

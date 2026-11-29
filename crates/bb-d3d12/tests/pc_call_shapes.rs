@@ -140,6 +140,68 @@ unsafe fn make(rig: &Rig, shape: &str) -> Result<(), String> {
     let def = D3D12_HEAP_TYPE_DEFAULT;
     unsafe {
         match shape {
+            "as_buffer_raw_uav" | "as_buffer_only" | "as_buffer_gpu_own" | "as_buffer_uav_barrier" => {
+                let h = D3D12_HEAP_PROPERTIES { Type: def, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 65536, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAGS(0x100 | 0x4), ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                if let Err(e) = dev.CreateCommittedResource(&h, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+                    return Err(format!("CreateCommittedResource {:#010x}", e.code().0 as u32));
+                }
+                if shape == "as_buffer_raw_uav" {
+                    dev.CreateUnorderedAccessView(r.as_ref(), None, Some(&raw_uav(0, 256)), slot);
+                }
+                if shape == "as_buffer_gpu_own" {
+                    let ring = buffer(dev, 65536, none, D3D12_HEAP_TYPE_UPLOAD);
+                    let b = r.as_ref().unwrap();
+                    l.ResourceBarrier(&[transition(b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    l.CopyBufferRegion(b, 0, &ring, 0, 4096);
+                    l.ResourceBarrier(&[transition(b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                    std::mem::forget(ring);
+                }
+                if shape == "as_buffer_uav_barrier" {
+                    let b = r.as_ref().unwrap();
+                    l.ResourceBarrier(&[transition(b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    l.ResourceBarrier(&[transition(b, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                std::mem::forget(r);
+            }
+            "uav_raw_1gb" | "uav_raw_2gb" | "uav_raw_3gb" | "uav_raw_4gb" | "uav_raw_5gb" | "srv_raw_5gb" => {
+                let gb: u64 = match shape { "uav_raw_1gb" => 1, "uav_raw_2gb" => 2, "uav_raw_3gb" => 3, "uav_raw_4gb" => 4, _ => 5 };
+                let width = gb << 30;
+                let h = D3D12_HEAP_PROPERTIES { Type: def, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: uav, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                if let Err(e) = dev.CreateCommittedResource(&h, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+                    return Err(format!("CreateCommittedResource {:#010x}", e.code().0 as u32));
+                }
+                let n = (width / 4).min(u32::MAX as u64) as u32;
+                if shape == "srv_raw_5gb" {
+                    dev.CreateShaderResourceView(r.as_ref(), Some(&raw_srv(0, n)), slot);
+                } else {
+                    dev.CreateUnorderedAccessView(r.as_ref(), None, Some(&raw_uav(0, n)), slot);
+                }
+                std::mem::forget(r);
+            }
+            "big_view" => {
+                let spec = std::env::var("BB_VIEW").unwrap_or_default();
+                let mut it = spec.split_whitespace();
+                let kind = it.next().unwrap_or("srv").to_string();
+                let first: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let n: u32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+                let width: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(5u64 << 30);
+                let h = D3D12_HEAP_PROPERTIES { Type: def, ..Default::default() };
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: width, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: uav, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                if let Err(e) = dev.CreateCommittedResource(&h, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+                    return Err(format!("CreateCommittedResource {:#010x}", e.code().0 as u32));
+                }
+                if kind == "srv" {
+                    dev.CreateShaderResourceView(r.as_ref(), Some(&raw_srv(first, n)), slot);
+                } else {
+                    dev.CreateUnorderedAccessView(r.as_ref(), None, Some(&raw_uav(first, n)), slot);
+                }
+                std::mem::forget(r);
+            }
             "srv_raw_in_range" => dev.CreateShaderResourceView(&buffer(dev, 1001, none, def), Some(&raw_srv(4, 246)), slot),
             "uav_raw_in_range" => dev.CreateUnorderedAccessView(&buffer(dev, 1001, uav, def), None, Some(&raw_uav(4, 246)), slot),
             "null_srv_raw" => dev.CreateShaderResourceView(None, Some(&raw_srv(0, 1)), slot),
@@ -338,6 +400,173 @@ fn run_shape(shape: &str, debug: bool) -> String {
             match &made { Ok(()) => "ok".to_string(), Err(e) => format!("failed({e})") },
             hr(&closed)
         )
+    }
+}
+
+#[test]
+fn raw_views_off_16_bytes_remove_the_device() {
+    let view = |spec: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "one_shape", "--nocapture", "--test-threads=1"])
+            .env("BB_SHAPE", "big_view")
+            .env("BB_SHAPE_DEBUG", "0")
+            .env("BB_VIEW", spec)
+            .output()
+            .expect("the test binary runs itself");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines().find_map(|l| l.find("RESULT ").map(|i| l[i..].to_string())).unwrap_or_default()
+    };
+    for (spec, removed) in [("uav 0 8 65536", false), ("uav 4 8 65536", false), ("srv 4 8 65536", false), ("uav 1 8 65536", true), ("uav 2 8 65536", true), ("uav 3 8 65536", true), ("srv 1 8 65536", true), ("srv 2 8 65536", true), ("uav 1 1440 5764", true)] {
+        let line = view(spec);
+        if line.contains("no device") || !line.contains("made=ok") {
+            println!("skipped: {line}");
+            return;
+        }
+        println!("{spec}: {line}");
+        assert_eq!(field(&line, "removed_after_call") == "0x887a0001", removed, "{spec}: {line}");
+    }
+}
+
+#[test]
+fn raw_views_aligned_down_are_clean() {
+    let view = |spec: &str, debug: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "one_shape", "--nocapture", "--test-threads=1"])
+            .env("BB_SHAPE", "big_view")
+            .env("BB_SHAPE_DEBUG", debug)
+            .env("BB_VIEW", spec)
+            .output()
+            .expect("the test binary runs itself");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines().find_map(|l| l.find("RESULT ").map(|i| l[i..].to_string())).unwrap_or_default()
+    };
+    for (kind, at, bytes, width) in [("uav", 4u64, 5760u64, 5764u64), ("uav", 12, 64, 65536), ("srv", 28, 64, 65536), ("srv", 8, 4, 65536), ("uav", 65532, 4, 65536), ("srv", 65532, 4, 65536)] {
+        let lo = at & !15;
+        let n = (at - lo + bytes).div_ceil(4);
+        let spec = format!("{kind} {} {n} {width}", lo / 4);
+        for debug in ["0", "1"] {
+            let line = view(&spec, debug);
+            if line.contains("no device") || line.contains("no debug layer") || !line.contains("made=ok") {
+                println!("skipped: {line}");
+                return;
+            }
+            println!("{spec} (the title's bytes {at}..{}): {line}", at + bytes);
+            assert_ne!(field(&line, "removed_after_call"), "0x887a0001", "{spec}: {line}");
+            assert_ne!(field(&line, "removed_after_run"), "0x887a0001", "{spec}: {line}");
+            if debug == "1" {
+                assert_eq!(field(&line, "messages"), "0", "{spec}: {line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn shader_reads_and_writes_at_a_view_remainder() {
+    unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+            println!("skipped: no device");
+            return;
+        }
+        let dev = dev.unwrap();
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 16, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).unwrap();
+        let hlsl = format!(
+            "cbuffer BbDraw : register(b0, space99) {{ uint4 bb_index[1]; uint4 bb_strides[1]; }};\n{}[numthreads(1, 1, 1)] void main() {{\n    ByteAddressBuffer s = ResourceDescriptorHeap[bb_index[0][0]];\n    RWByteAddressBuffer d = ResourceDescriptorHeap[bb_index[0][1]];\n    for (uint k = 0u; k < 12u; k++) d.Store(bb_at(1u, 4u * k), s.Load(bb_at(0u, 4u * k)));\n    d.Store(bb_at(1u, 48u), s.Load(bb_at(0u, 0xFFFFFFFCu)) + 7u);\n    d.Store(bb_at(1u, 52u), bb_stride(0u));\n    d.Store(bb_at(1u, 0xFFFFFFFCu), 0xDEADu);\n    d.Store(bb_at(1u, 64u), 0xBEEFu);\n}}\n",
+            bb_shader::translate::VIEW_OFFSET_HLSL
+        );
+        let dxil = bb_d3d12::dxc::compile(&hlsl, "cs_6_6").expect("the shader compiles");
+        let params = [D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 99, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
+        let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: params.as_ptr(), NumStaticSamplers: 0, pStaticSamplers: std::ptr::null(), Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED } },
+        };
+        let mut blob = None;
+        D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
+        let pd = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() }, ..Default::default() };
+        let pso: windows::core::Result<ID3D12PipelineState> = dev.CreateComputePipelineState(&pd);
+        drop(std::mem::ManuallyDrop::into_inner(pd.pRootSignature));
+        let pso = pso.unwrap();
+        let c = buffer(&dev, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD);
+        let mut p = std::ptr::null_mut();
+        c.Map(0, None, Some(&mut p)).unwrap();
+        let words: [u32; 8] = [0, 1, 0, 0, 12 | 42 << 16 | 4 << 24, 8 << 24, 0, 0];
+        std::ptr::copy_nonoverlapping(words.as_ptr(), p as *mut u32, 8);
+        let src = buffer(&dev, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_UPLOAD);
+        let mut p = std::ptr::null_mut();
+        src.Map(0, None, Some(&mut p)).unwrap();
+        for i in 0..64 {
+            (p as *mut u32).add(i).write(0x1000 + i as u32);
+        }
+        let dst = buffer(&dev, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_TYPE_DEFAULT);
+        let hp = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+        let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut back: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).unwrap();
+        let back = back.unwrap();
+        let h0 = heap.GetCPUDescriptorHandleForHeapStart();
+        let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        dev.CreateShaderResourceView(&src, Some(&raw_srv(4, 9)), h0);
+        dev.CreateUnorderedAccessView(&dst, None, Some(&raw_uav(8, 18)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h0.ptr + inc });
+        let run = |record: &dyn Fn(&ID3D12GraphicsCommandList)| {
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            record(&list);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        };
+        run(&|l| {
+            l.SetDescriptorHeaps(&[Some(heap.clone())]);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pso);
+            l.SetComputeRootConstantBufferView(0, c.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+        });
+        run(&|l| l.CopyResource(&back, &dst));
+        let mut p = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut p)).unwrap();
+        let got: Vec<u32> = (0..64).map(|i| (p as *const u32).add(i).read()).collect();
+        let mut want = vec![0u32; 64];
+        for k in 0..8 {
+            want[10 + k] = 0x1005 + k as u32;
+        }
+        want[22] = 7;
+        want[23] = 12 | 42 << 16;
+        println!("dwords 8..27: {:x?}", &got[8..27]);
+        assert_eq!(got, want);
+        assert!(dev.GetDeviceRemovedReason().is_ok());
+    }
+}
+
+#[test]
+fn raw_read_views_past_4gb_remove_the_device() {
+    let view = |spec: &str| {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "one_shape", "--nocapture", "--test-threads=1"])
+            .env("BB_SHAPE", "big_view")
+            .env("BB_SHAPE_DEBUG", "0")
+            .env("BB_VIEW", spec)
+            .output()
+            .expect("the test binary runs itself");
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        text.lines().find_map(|l| l.find("RESULT ").map(|i| l[i..].to_string())).unwrap_or_default()
+    };
+    let limit: u64 = (1 << 30) - 8;
+    let first = view(&format!("srv 0 {limit}"));
+    if !first.contains("made=ok") {
+        println!("skipped: {first}");
+        return;
+    }
+    assert_eq!(field(&first, "removed_after_call"), "ok", "{first}");
+    for (spec, removed) in [(format!("srv 0 {}", limit + 1), true), (format!("srv {} 1000", limit - 1000), false), (format!("srv {} 1001", limit - 1000), true), (format!("srv {limit} 1"), true), (format!("uav 0 {}", limit + 1), false)] {
+        let line = view(&spec);
+        println!("{spec}: {line}");
+        assert_eq!(field(&line, "removed_after_call") == "0x887a0001", removed, "{spec}: {line}");
     }
 }
 

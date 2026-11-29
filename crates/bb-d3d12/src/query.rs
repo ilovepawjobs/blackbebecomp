@@ -116,6 +116,7 @@ pub unsafe extern "system" fn begin_query(list: *mut Header, heap: *mut Header, 
     unsafe { c.BeginQuery(&pc, D3D12_QUERY_TYPE(ty), index) };
     r.open_queries.push((pc, ty, index));
     BEGUN.fetch_add(1, Relaxed);
+    crate::diagnose::removed_at(|| format!("recording BeginQuery (type {ty}, index {index})"));
 }
 
 pub unsafe extern "system" fn end_query(list: *mut Header, heap: *mut Header, ty: u32, index: u32) {
@@ -138,7 +139,7 @@ pub unsafe extern "system" fn end_query(list: *mut Header, heap: *mut Header, ty
 
 static POOL: std::sync::Mutex<Vec<(ID3D12Resource, u64)>> = std::sync::Mutex::new(Vec::new());
 
-fn read_back_buffer(bytes: u64) -> Option<ID3D12Resource> {
+pub fn read_back_buffer(bytes: u64) -> Option<ID3D12Resource> {
     let want = bytes.next_multiple_of(65536);
     {
         let mut p = POOL.lock().unwrap();
@@ -182,6 +183,7 @@ pub unsafe extern "system" fn resolve_query_data(list: *mut Header, heap: *mut H
         return;
     }
     RESOLVED.fetch_add(count as u64, Relaxed);
+    crate::diagnose::removed_at(|| format!("recording ResolveQueryData (type {ty}, queries {start}..+{count} of {heap_count}, {bytes} bytes)"));
     crate::list::push(list, crate::sched::Op::ReadBack { from: buffer, bytes, dst: d.va + offset });
 }
 
@@ -209,7 +211,7 @@ pub fn read_back(from: ID3D12Resource, bytes: u64, dst: u64) {
     unsafe { from.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
     let width = unsafe { from.GetDesc() }.Width;
     let mut pool = POOL.lock().unwrap();
-    if pool.len() < 64 {
+    if pool.len() < 64 && width <= 1 << 20 {
         pool.push((from, width));
     }
 }

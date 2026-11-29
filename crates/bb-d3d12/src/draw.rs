@@ -696,7 +696,7 @@ impl Pc {
         i
     }
 
-    fn raw_view_of(&self, res: &ID3D12Resource, at: u64, bytes: u64, uav: bool) -> Result<u32, String> {
+    fn raw_view_of(&self, res: &ID3D12Resource, at: u64, bytes: u64, uav: bool) -> Result<(u32, u32), String> {
         if at % 4 != 0 {
             return Err(format!("a raw view at byte {at} (not a multiple of 4)"));
         }
@@ -704,9 +704,22 @@ impl Pc {
         if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
             return Err("a raw buffer view of a PC resource that is not a buffer".into());
         }
-        let n = view_range(at, bytes, d.Width)?;
+        let (lo, n, rem) = view_range_at(at, bytes, d.Width, translate::view_offsets_on())?;
         if uav && d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return Err("a writable raw view of a PC buffer made without unordered access".into());
+        }
+        if !uav && lo / 4 + n as u64 > RAW_SRV_END_MAX {
+            return Err(format!("a raw read view of bytes {at}..{} of a {}-byte PC buffer: it ends past 4 GB - 32 bytes (the PC removes the device for it)", lo + n as u64 * 4, d.Width));
+        }
+        if uav && rem != 0 && lo / 4 + n as u64 > RAW_SRV_END_MAX {
+            return Err(format!("a raw writable view of bytes {at}..{} of a {}-byte PC buffer, {rem} bytes off a multiple of 16: it ends past 4 GB - 32 bytes (not written)", lo + n as u64 * 4, d.Width));
+        }
+        if rem != 0 {
+            VIEW_OFFSETS.fetch_add(1, Relaxed);
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 8 {
+                crate::warn(format_args!("a raw {} view of bytes {at}..{} of a {}-byte PC buffer is made from byte {lo}; its shader adds {rem} to its addresses", if uav { "writable" } else { "read" }, at + bytes, d.Width));
+            }
         }
         let (i, h) = self.view();
         let device = crate::device::device().ok_or("no device")?;
@@ -715,7 +728,7 @@ impl Pc {
                 let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: at / 4, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+                    Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: lo / 4, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
                 };
                 crate::device::state(device).pc.CreateUnorderedAccessView(res, None, Some(&desc), h);
             } else {
@@ -723,20 +736,28 @@ impl Pc {
                     Format: DXGI_FORMAT_R32_TYPELESS,
                     ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: at / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: lo / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
                 };
                 crate::device::state(device).pc.CreateShaderResourceView(res, Some(&desc), h);
             }
         }
-        Ok(i)
+        Ok((i, rem))
     }
 
     fn gpu_own(&self, r: *mut Header, list: &crate::list::State) -> Result<ID3D12Resource, String> {
+        let width = unsafe { crate::resource::state(r) }.desc.width;
+        if width > gpu_own_max() && !is_gpu_written(r) {
+            return Err(format!("a GPU write into a buffer of {} MB (over {} MB: a shared arena; GPU ownership by written range is not written yet)", width >> 20, gpu_own_max() >> 20));
+        }
         let pc_res = unsafe { crate::resource::pc_resource(r) }.ok_or("a buffer written by the GPU has no PC resource")?;
         let first = GPU_WRITTEN.lock().unwrap().get_or_insert_with(std::collections::HashSet::new).insert(r as usize);
         if first {
             let st = unsafe { crate::resource::state(r) };
             let (va, width) = (st.va, st.desc.width);
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Relaxed) < 60 {
+                crate::warn(format_args!("a buffer of {} bytes at {va:#x} (console flags {:#x}) is owned by the GPU from frame {} on (its first GPU write)", width, st.desc.flags, crate::present::PRESENTS.load(Relaxed) + 1));
+            }
             let mut done = 0;
             while done < width {
                 let n = (width - done).min(RING / 8);
@@ -755,7 +776,7 @@ impl Pc {
         Ok(pc_res)
     }
 
-    fn buffer_read(&self, list: &crate::list::State, va: u64, bytes: u64) -> Result<u32, String> {
+    fn buffer_read(&self, list: &crate::list::State, va: u64, bytes: u64) -> Result<(u32, u32), String> {
         if let Some((r, start, width)) = crate::resource::buffer_object_containing(va) {
             if is_gpu_written(r) {
                 let pc_res = unsafe { crate::resource::pc_resource(r) }.ok_or("a GPU-written buffer with no PC resource")?;
@@ -764,7 +785,7 @@ impl Pc {
         }
         if bytes >= RESIDENT_MIN {
             match self.resident_view(va, bytes) {
-                Ok(i) => return Ok(i),
+                Ok(i) => return Ok((i, 0)),
                 Err(why) => {
                     static SAID: AtomicU32 = AtomicU32::new(0);
                     if SAID.fetch_add(1, Relaxed) < 4 {
@@ -774,7 +795,7 @@ impl Pc {
             }
         }
         let at = self.upload_for(list, va, bytes).ok_or("a buffer too big for the ring")?;
-        Ok(self.raw_view(at, bytes))
+        Ok((self.raw_view(at, bytes), 0))
     }
 
     fn resident_view(&self, va: u64, bytes: u64) -> Result<u32, String> {
@@ -855,7 +876,7 @@ impl Pc {
         }
         let res = res.clone();
         drop(rg);
-        self.raw_view_of(&res, 0, bytes, false)
+        self.raw_view_of(&res, 0, bytes, false).map(|v| v.0)
     }
 
     fn table_sampler(&self, number: u64) -> Result<(u32, u32), String> {
@@ -953,6 +974,103 @@ fn retry_now<T>(r: &Result<T, String>) -> bool {
     }
 }
 
+static BUILD_SPENT: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+pub static BUILDS_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+fn build_budget_left() -> bool {
+    static B: OnceLock<u64> = OnceLock::new();
+    let budget = *B.get_or_init(|| std::env::var("BLACKBEBE_BUILD_FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100));
+    let frame = crate::present::PRESENTS.load(Relaxed);
+    let mut g = BUILD_SPENT.lock().unwrap();
+    if g.0 != frame {
+        *g = (frame, 0);
+    }
+    g.1 < budget
+}
+
+fn build_spent(since: std::time::Instant, frame: u64) {
+    let mut g = BUILD_SPENT.lock().unwrap();
+    if g.0 == frame {
+        g.1 += since.elapsed().as_millis() as u64;
+    }
+}
+
+const DEFERRED: &str = "its build waits for a later frame (this frame's build budget is spent)";
+const BEING_BUILT: &str = "its pipeline is being translated and compiled on a helper thread (used from the frame it is there)";
+static BUILDING: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+type PcKey = (usize, Vec<u32>, u32);
+static PC_MAKING: Mutex<Option<std::collections::HashSet<PcKey>>> = Mutex::new(None);
+static PC_REFUSED: Mutex<Option<std::collections::HashSet<PcKey>>> = Mutex::new(None);
+static PC_TURNS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+pub static PC_MADE_ASYNC: AtomicU64 = AtomicU64::new(0);
+
+fn async_pso() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("BLACKBEBE_ASYNC_PSO").is_some_and(|v| v == "0"))
+}
+
+fn on_pso_thread(make: impl FnOnce() + Send + 'static) {
+    let spawned = std::thread::Builder::new().name("blackbebe pipeline".into()).spawn(move || {
+        crate::dxc::WAIT_FULLY.with(|w| w.set(true));
+        static MAX: OnceLock<usize> = OnceLock::new();
+        let max = *MAX.get_or_init(|| std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(12));
+        {
+            let mut running = PC_TURNS.1.wait_while(PC_TURNS.0.lock().unwrap(), |n| *n >= max).unwrap();
+            *running += 1;
+        }
+        make();
+        *PC_TURNS.0.lock().unwrap() -= 1;
+        PC_TURNS.1.notify_one();
+    });
+    if let Err(e) = spawned {
+        crate::warn(format_args!("no thread for a pipeline creation: {e}"));
+    }
+}
+
+fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32) -> Result<ID3D12PipelineState, &'static str> {
+    let key = (targets.to_vec(), (if topology == RECT_LIST { 1000 } else { topology_type(topology).0 as u32 }) | dsv_format << 16);
+    if let Some(pso) = p.by_targets.lock().unwrap().get(&key) {
+        return Ok(pso.clone());
+    }
+    if !async_pso() {
+        return p.pc(targets, topology, dsv_format).ok_or("the PC refused the pipeline");
+    }
+    let full: PcKey = (Arc::as_ptr(p) as usize, key.0, key.1);
+    if PC_REFUSED.lock().unwrap().as_ref().is_some_and(|s| s.contains(&full)) {
+        return Err("the PC refused the pipeline");
+    }
+    if PC_MAKING.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone()) {
+        let (p, targets) = (p.clone(), targets.to_vec());
+        on_pso_thread(move || {
+            let made = {
+                let _t = crate::timing::timed(crate::timing::DRIVER);
+                p.pc(&targets, topology, dsv_format)
+            };
+            match made {
+                Some(_) => {
+                    PC_MADE_ASYNC.fetch_add(1, Relaxed);
+                }
+                None => {
+                    PC_REFUSED.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone());
+                }
+            }
+            if let Some(s) = PC_MAKING.lock().unwrap().as_mut() {
+                s.remove(&full);
+            }
+        });
+    }
+    Err("its PC pipeline is being made on a helper thread (drawn from the frame it is there)")
+}
+
+struct BuildSpent(std::time::Instant, u64);
+
+impl Drop for BuildSpent {
+    fn drop(&mut self) {
+        build_spent(self.0, self.1);
+    }
+}
+
 fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
     static CACHE: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
     if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
@@ -960,13 +1078,46 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
             return r.clone();
         }
     }
+    if async_pso() {
+        if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
+            unsafe { crate::object::keep(pso as *mut Header) };
+            on_pso_thread(move || {
+                let r = {
+                    let _t = crate::timing::timed(crate::timing::BUILD);
+                    build(pso).map(Arc::new).map_err(pending_mark)
+                };
+                match &r {
+                    Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above)")),
+                    Err(e) => {
+                        crate::warn(format_args!("a pipeline {pso:#x} is not drawn: {e}"));
+                        crate::census::dump_refused(pso, e);
+                    }
+                }
+                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
+                if let Some(b) = BUILDING.lock().unwrap().as_mut() {
+                    b.remove(&pso);
+                }
+                unsafe { crate::object::unkeep(pso as *mut Header) };
+            });
+        }
+        return Err(BEING_BUILT.into());
+    }
+    if !build_budget_left() {
+        BUILDS_DEFERRED.fetch_add(1, Relaxed);
+        return Err(DEFERRED.into());
+    }
+    let (started, frame) = (std::time::Instant::now(), crate::present::PRESENTS.load(Relaxed));
     let r = {
         let _t = crate::timing::timed(crate::timing::BUILD);
         build(pso).map(Arc::new).map_err(pending_mark)
     };
+    build_spent(started, frame);
     match &r {
         Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above)")),
-        Err(e) => crate::warn(format_args!("a pipeline {pso:#x} is not drawn: {e}")),
+        Err(e) => {
+            crate::warn(format_args!("a pipeline {pso:#x} is not drawn: {e}"));
+            crate::census::dump_refused(pso, e);
+        }
     }
     CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
     r
@@ -1024,21 +1175,39 @@ fn build(pso: usize) -> Result<Pipeline, String> {
     };
     let fetch_inputs = if vs.starts_with(b"DXBC") { Some(vertex_inputs(&vs, &s.inputs)?) } else { None };
     let vs = unpack(vs, 4)?;
+    let ps_registers = ps.as_ref().filter(|b| b.starts_with(b"DXBC")).map(|b| bb_shader::xbox::pixel_registers(b));
     let ps = match ps {
         Some(ps) => Some(unpack(ps, 5)?),
         None => None,
     };
-    let exports = s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| {
-        let w: Vec<u32> = p.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        translate::packet_exports(&w)
-    });
-    let ps_wave32 = s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| {
-        let w: Vec<u32> = p.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        translate::packet_ps_wave32(&w)
-    });
+    let packet: Option<Vec<u32>> = s.meta.iter().find(|(n, _)| n == "packet").map(|(_, p)| p.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
+    if let Some(w) = packet.as_deref().filter(|w| translate::packet_legacy(w) && w[60] != u32::MAX) {
+        return Err(format!("a serialized pipeline's sample mask word (packet dword 60) is {:#x}: a sample mask other than all samples is not written yet", w[60]));
+    }
+    let container_exports = match &ps_registers {
+        Some(Ok(r)) => Some(translate::Exports { vs_out_cntl: 0, z_format: r.z_format, db_shader_control: r.db_shader_control }),
+        _ => None,
+    };
+    let exports = match &packet {
+        Some(w) => translate::packet_exports(w),
+        None => container_exports,
+    };
+    let ps_wave32 = match (&packet, &ps_registers) {
+        (Some(w), _) => translate::packet_ps_wave32(w),
+        (None, Some(Ok(r))) => Some(r.wave32),
+        _ => None,
+    };
+    let no_exports = match (&packet, &ps_registers) {
+        _ if exports.is_some() => String::new(),
+        (Some(w), _) => format!(" [its packet of {} dwords is not a measured layout: dword 1 {:#x}, 29 {:#x}, 60 {:#x}, 86 {:#x}]", w.len(), w.get(1).copied().unwrap_or(0), w.get(29).copied().unwrap_or(0), w.get(60).copied().unwrap_or(0), w.get(86).copied().unwrap_or(0)),
+        (None, Some(Err(e))) => format!(" [no packet; its DXIL pixel shader's registers are not read: {e}]"),
+        (None, Some(Ok(_))) => String::new(),
+        (None, None) => " [no packet and no DXIL pixel shader]".into(),
+    };
     let tr = |stage: Stage, code: &[u8], meta: &[u8]| -> Result<Translation, String> {
         let ins = bb_shader::decode::decode(code).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
-        translate::with_code(code, || translate::translate_exports_wave(stage, &ins, &translate::user_layout(meta), exports, if stage == Stage::Pixel { ps_wave32 } else { None })).map_err(|e| e.0)
+        translate::with_code(code, || translate::translate_exports_wave(stage, &ins, &translate::user_layout(meta), exports, if stage == Stage::Pixel { ps_wave32 } else { None }))
+            .map_err(|e| if e.0.contains("(not known for this pipeline)") { format!("{}{no_exports}", e.0) } else { e.0 })
     };
     let vs_t = match &fetch_inputs {
         Some(inputs) => {
@@ -1091,6 +1260,9 @@ fn build(pso: usize) -> Result<Pipeline, String> {
             decode_blend(packet)?
         }
     };
+    if ps_t.writes_depth_or_stencil() && depth.is_none() && s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| decode_depth(p)).is_none() {
+        return Err("a pixel shader that writes depth or the stencil reference in a pipeline whose depth-stencil state is not known".into());
+    }
     if ps.is_none() && depth.is_none() && s.meta.iter().find(|(n, _)| n == "packet").and_then(|(_, p)| decode_depth(p)).is_none() {
         return Err("a depth-only pipeline whose depth state is not known (packet layout not measured)".into());
     }
@@ -1287,8 +1459,7 @@ fn topology_type(t: u32) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
 impl Pipeline {
     fn pc(&self, targets: &[u32], topology: u32, dsv_format: u32) -> Option<ID3D12PipelineState> {
         let key = (targets.to_vec(), (if topology == RECT_LIST { 1000 } else { topology_type(topology).0 as u32 }) | dsv_format << 16);
-        let mut m = self.by_targets.lock().unwrap();
-        if let Some(p) = m.get(&key) {
+        if let Some(p) = self.by_targets.lock().unwrap().get(&key) {
             return Some(p.clone());
         }
         let device = crate::device::device()?;
@@ -1299,7 +1470,7 @@ impl Pipeline {
         }
         if self.mesh {
             let p = self.pc_mesh(device, pc, targets, formats, dsv_format)?;
-            m.insert(key, p.clone());
+            self.by_targets.lock().unwrap().insert(key, p.clone());
             return Some(p);
         }
         let blend = self.blend;
@@ -1308,10 +1479,22 @@ impl Pipeline {
             return None;
         }
         let gs = if topology == RECT_LIST {
-            match self.rect_gs.get_or_init(|| crate::dxc::compile(&rect_gs_source(self.count), "gs_6_6")) {
-                Ok(b) => Some(b.clone()),
+            let r = match self.rect_gs.get() {
+                Some(r) => r.clone(),
+                None => {
+                    let r = crate::dxc::compile(&rect_gs_source(self.count), "gs_6_6");
+                    if !matches!(&r, Err(e) if e.contains(crate::dxc::PENDING)) {
+                        let _ = self.rect_gs.set(r.clone());
+                    }
+                    r
+                }
+            };
+            match r {
+                Ok(b) => Some(b),
                 Err(e) => {
-                    crate::warn(format_args!("the rect list geometry shader did not compile: {e}"));
+                    if !e.contains(crate::dxc::PENDING) {
+                        crate::warn(format_args!("the rect list geometry shader did not compile: {e}"));
+                    }
                     return None;
                 }
             }
@@ -1355,7 +1538,7 @@ impl Pipeline {
         drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
         match r {
             Ok(p) => {
-                m.insert(key, p.clone());
+                self.by_targets.lock().unwrap().insert(key, p.clone());
                 Some(p)
             }
             Err(e) => {
@@ -1420,7 +1603,40 @@ impl Pipeline {
         match unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) } {
             Ok(p) => Some(p),
             Err(e) => {
-                crate::warn(format_args!("a translated mesh pipeline was refused by the PC: {e}"));
+                static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+                let r = stream.raster.inner;
+                let key = format!(
+                    "targets {targets:?} dsv {dsv_format} depth-only {} depth (enable {}, write {}, func {}, stencil {}) blend0 (enable {}, mask {:#x}) raster (fill {}, cull {}, clip {}) MS attributes {:?} PS attributes {:?} PS halves {:?}",
+                    self.ps_dxil.is_empty(),
+                    depth.DepthEnable.as_bool(),
+                    depth.DepthWriteMask.0,
+                    depth.DepthFunc.0,
+                    depth.StencilEnable.as_bool(),
+                    self.blend.RenderTarget[0].BlendEnable.as_bool(),
+                    self.blend.RenderTarget[0].RenderTargetWriteMask,
+                    r.FillMode.0,
+                    r.CullMode.0,
+                    r.DepthClipEnable.as_bool(),
+                    self.vs.attributes,
+                    self.ps.attributes,
+                    self.ps.halves()
+                );
+                let mut said = SAID.lock().unwrap();
+                if said.len() < 12 && !said.contains(&key) {
+                    let n = said.len();
+                    said.push(key.clone());
+                    crate::warn(format_args!("a translated mesh pipeline was refused by the PC: {e}; {key}"));
+                    let dir = crash_dir();
+                    let pair = if self.ps_dxil.is_empty() { self.vs.hlsl_mesh_depth().map(|m| (m, String::new())) } else { self.vs.hlsl_mesh(&self.ps) };
+                    if let Ok((ms, ps)) = pair {
+                        let _ = std::fs::create_dir_all(&dir);
+                        let _ = std::fs::write(dir.join(format!("refused-mesh-{n}-ms.hlsl")), ms);
+                        if !ps.is_empty() {
+                            let _ = std::fs::write(dir.join(format!("refused-mesh-{n}-ps.hlsl")), ps);
+                        }
+                        crate::warn(format_args!("its HLSL saved as {}\refused-mesh-{n}-ms.hlsl / -ps.hlsl", dir.display()));
+                    }
+                }
                 None
             }
         }
@@ -1449,6 +1665,7 @@ fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex:
                 if !matches!(r, Resource::TableTexture { .. } | Resource::TableImage { .. }) {
                     note_binding(format!("r{k} {r:?}: heap {}", v.0));
                 }
+                crate::diagnose::removed_at(|| format!("binding resource {k} of {} ({r:?}, stage {:?}) as heap index {} with word {:#x}; bindings so far: {}", t.resources.len(), t.stage, v.0, v.1, BIND_NOTES.with(|n| n.borrow().join("; "))));
                 v
             }
             Err(why) => {
@@ -1590,6 +1807,9 @@ fn bind_view(pc: &Pc, kind: u32, number: u64, wanted: Option<u32>, uav: bool) ->
     let device = crate::device::device().ok_or("no device")?;
     let dev = unsafe { &crate::device::state(device).pc };
     let note = |what: &str| {
+        if let Some(r) = made.as_ref().and_then(|m| m.resource.as_ref()).filter(|_| !what.starts_with("null")) {
+            crate::probe::bound(r, uav);
+        }
         note_binding(format!(
             "{} #{number} heap {i}: {what} (made {}, shader {})",
             if uav { "UAV" } else { "SRV" },
@@ -1718,6 +1938,7 @@ fn bind_uav_as_srv(pc: &Pc, number: u64, wanted: Option<u32>) -> Result<u32, Str
     let device = crate::device::device().ok_or("no device")?;
     unsafe { crate::device::state(device).pc.CreateShaderResourceView(res, Some(&desc), h) };
     UAV_READS.fetch_add(1, Relaxed);
+    crate::probe::bound(res, false);
     note_binding(format!("SRV of UAV #{number} heap {i}: made (made dim {}, resource {:#x}, format {})", m.dim, windows::core::Interface::as_raw(res) as usize, format.0));
     Ok(i)
 }
@@ -1748,7 +1969,8 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                 return Err(format!("vertex buffer {slot} not set"));
             }
             UP_KIND[0].fetch_add(size as u64, Relaxed);
-            Ok((pc.buffer_read(list, va, size as u64)?, stride))
+            let (i, rem) = pc.buffer_read(list, va, size as u64)?;
+            Ok((i, with_rem(stride, rem)?))
         }
         Resource::TableBuffer { user, offset, index } | Resource::TableTyped { user, offset, index } => {
             let typed = matches!(r, Resource::TableTyped { .. });
@@ -1762,6 +1984,9 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                         let what = match (crate::descriptors::srv_resource(number), crate::descriptors::made(crate::descriptors::KIND_SRV, number)) {
                             (None, _) if null_views_on(t) => {
                                 NULL_BUFFER_READS.fetch_add(1, Relaxed);
+                                if crate::framenotes::on() {
+                                    note_binding(format!("buffer (table {user} + {offset}): a NULL view, bound as a null raw view (reads zeros)"));
+                                }
                                 return Ok((pc.null_raw_view(false)?, if typed { 4 | 42 << 16 } else { 0 }));
                             }
                             (None, _) => "a null view".to_string(),
@@ -1781,8 +2006,25 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                 }
                 k => return Err(format!("a descriptor of kind {k} read as a buffer")),
             };
+            if crate::framenotes::on() {
+                let n = (size / 4).min(8) as usize;
+                let mut words = [0u32; 8];
+                if n > 0 && va != 0 && crate::gpupages::readable_until(va, n as u64 * 4) >= va + n as u64 * 4 {
+                    unsafe { std::ptr::copy_nonoverlapping(va as *const u32, words.as_mut_ptr(), n) };
+                    note_binding(format!("buffer (table {user} + {offset}): {size} bytes of the title's memory at {va:#x}, first words {:08x?}, as floats {:?}", &words[..n], words[..n].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>()));
+                } else {
+                    note_binding(format!("buffer (table {user} + {offset}): {size} bytes at {va:#x}, not readable now"));
+                }
+            }
             let word = if typed {
                 let (fmt, stride) = crate::descriptors::buffer_format(kind, number).ok_or("a typed buffer read through a view with no buffer format")?;
+                if fmt == 39 {
+                    let shape = match crate::descriptors::view_desc(kind, number) {
+                        Some((_, Some(crate::descriptors::ViewDesc::Srv(v)))) => { let b = unsafe { v.Anonymous.Buffer }; format!("flags {:#x}, stride {}, first {}, {} elements", b.Flags.0, b.StructureByteStride, b.FirstElement, b.NumElements) }
+                        _ => "an unordered access view".to_string(),
+                    };
+                    return Err(format!("a typed buffer read of DXGI format 39 (a raw view read by typed fetches: {shape}; the console's format word for a raw view is not known)"));
+                }
                 if !translate::typed_format_ok(fmt) {
                     return Err(format!("a typed buffer read of DXGI format {fmt} (not written yet)"));
                 }
@@ -1798,15 +2040,20 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                 let mut g = BIG_VIEWS.lock().unwrap();
                 *g.get_or_insert_with(HashMap::new).entry((va, size)).or_insert(0) += 1;
             }
-            Ok((pc.buffer_read(list, va, size.max(16))?, word))
+            let (i, rem) = pc.buffer_read(list, va, size.max(16))?;
+            Ok((i, with_rem(word, rem)?))
         }
-        Resource::TableTexture { user, offset, index, .. } => {
+        Resource::TableTexture { user, offset, index, d16, .. } => {
             let slot = table_slot(*user, at(*offset, index)?)?;
             let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
             if let Some(r) = crate::descriptors::srv_resource(number) {
                 pc.fill_texture(r, list);
             }
-            bind_view(pc, kind, number, wanted_dim(r), false).map(|i| (i, 0))
+            let i = bind_view(pc, kind, number, wanted_dim(r), false)?;
+            if *d16 {
+                d16_sample_view_ok(kind, number)?;
+            }
+            Ok((i, 0))
         }
         Resource::RootBuffer { user } => {
             let lo = user_data.get(*user as usize).copied().unwrap_or(0) as u64;
@@ -1829,22 +2076,25 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                 }
             };
             UP_KIND[2].fetch_add(size.max(16), Relaxed);
-            Ok((pc.buffer_read(list, va, size.max(16))?, 0))
+            let (i, rem) = pc.buffer_read(list, va, size.max(16))?;
+            Ok((i, with_rem(0, rem)?))
         }
         Resource::RootRwBuffer { user } => {
             let lo = user_data.get(*user as usize).copied().unwrap_or(0) as u64;
             let hi = user_data.get(*user as usize + 1).copied().unwrap_or(0) as u64 & 0xFFFF;
             let va = lo | hi << 32;
-            let (r, start, width) = crate::resource::buffer_object_containing(va).ok_or_else(|| format!("a root address written ({va:#x}) is in no buffer resource"))?;
+            let (r, start, width) = crate::resource::buffer_object_containing(va).ok_or_else(|| format!("a root address written ({va:#x}) is in no buffer resource ({})", crate::resource::describe_address(va)))?;
+            view_range_at(va - start, start + width - va, width.next_multiple_of(4), translate::view_offsets_on())?;
             let pc_res = pc.gpu_own(r, list)?;
             if unsafe { pc_res.GetDesc() }.Flags.0 & 0x4 == 0 {
                 return Err("the buffer written through a root address has no unordered access on the PC".into());
             }
             UAVS.with(|u| u.borrow_mut().push(pc_res.clone()));
-            Ok((pc.raw_view_of(&pc_res, va - start, start + width - va, true)?, 0))
+            let (i, rem) = pc.raw_view_of(&pc_res, va - start, start + width - va, true)?;
+            Ok((i, with_rem(0, rem)?))
         }
         Resource::TableRwTyped { user, offset, index, stores } => {
-            let (i, _) = resolve(pc, &Resource::TableRwBuffer { user: *user, offset: *offset, index: *index }, d, user_data, t, list)?;
+            let (i, raw_word) = resolve(pc, &Resource::TableRwBuffer { user: *user, offset: *offset, index: *index }, d, user_data, t, list)?;
             let slot = table_slot(*user, at(*offset, index)?)?;
             let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
             let (fmt, stride) = crate::descriptors::buffer_format(kind, number).ok_or("a typed buffer write through a view with no buffer format")?;
@@ -1854,7 +2104,7 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
             if stride > 0xFFFF {
                 return Err(format!("a typed buffer write with an element stride of {stride} bytes"));
             }
-            Ok((i, stride | fmt << 16))
+            Ok((i, stride | fmt << 16 | (raw_word & 0xFF00_0000)))
         }
         Resource::TableRwBuffer { user, offset, index } => {
             let slot = table_slot(*user, at(*offset, index)?)?;
@@ -1872,7 +2122,11 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
             };
             let r = r as *mut Header;
             let (off, bytes) = crate::descriptors::uav_buffer_view(number).ok_or("a written buffer's view is not a buffer view")?;
-            view_range(off, bytes, unsafe { crate::resource::state(r) }.desc.width)?;
+            let width = unsafe { crate::resource::state(r) }.desc.width;
+            if off.saturating_add(bytes) > width {
+                return Err(format!("a written buffer view of bytes {off}..{} past the end of its {width}-byte console buffer", off.saturating_add(bytes)));
+            }
+            view_range_at(off, bytes, width.next_multiple_of(4), translate::view_offsets_on())?;
             let pc_res = pc.gpu_own(r, list)?;
             if unsafe { pc_res.GetDesc() }.Flags.0 & 0x4 == 0 {
                 return Err("the buffer written has no unordered access on the PC".into());
@@ -1882,7 +2136,8 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
             if stride > 0xFFFF {
                 return Err(format!("a written buffer view with an element stride of {stride} bytes"));
             }
-            Ok((pc.raw_view_of(&pc_res, off, bytes, true)?, stride))
+            let (i, rem) = pc.raw_view_of(&pc_res, off, bytes, true)?;
+            Ok((i, with_rem(stride, rem)?))
         }
         Resource::StaticSampler(s) => Ok((pc.static_sampler(*s, false), 0)),
         Resource::StaticSamplerCmp(s) => Ok((pc.static_sampler(*s, true), 0)),
@@ -1928,7 +2183,11 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                     if let Some(pc_res) = unsafe { crate::resource::pc_resource(r as *mut Header) } {
                         let (pcf, d1) = unsafe { (pc_res.GetDesc(), crate::resource::state(r as *mut Header).desc) };
                         if pcf.Flags.0 & 0x4 == 0 {
-                            return Err(format!("the image written has no unordered access on the PC (console flags {:#x}, format {}, {}x{}x{}; PC format {})", d1.flags, d1.format, d1.width, d1.height, d1.depth_or_array_size, pcf.Format.0));
+                            let view_format = match crate::descriptors::view_desc(kind, number) {
+                                Some((_, Some(crate::descriptors::ViewDesc::Uav(v)))) => v.Format.0.to_string(),
+                                _ => "none given".to_string(),
+                            };
+                            return Err(format!("the image written has no unordered access on the PC (console flags {:#x}, format {}, {}x{}x{}; PC format {}; view format {view_format})", d1.flags, d1.format, d1.width, d1.height, d1.depth_or_array_size, pcf.Format.0));
                         }
                         if *d16 && dxgi_integer(d1.format) {
                             return Err(format!("a 16-bit image store into DXGI format {} (an integer format) is not written yet", d1.format));
@@ -1963,6 +2222,23 @@ fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
     match (title_format, pc_format) {
         (Some(a), Some(b)) if f16(a) && f16(b) => Ok(()),
         (a, b) => Err(format!("a 16-bit image load (D16) from DXGI format {a:?} (PC view {b:?}) is not written yet: only 16-bit float formats load exactly")),
+    }
+}
+
+fn d16_sample_view_ok(kind: u32, number: u64) -> Result<(), String> {
+    let Some(made) = crate::descriptors::made(kind, number) else { return Err("a D16 image sample's view is not made".into()) };
+    if made.null {
+        return Ok(());
+    }
+    let pc_format = made.srv.map(|v| v.Format.0 as u32).filter(|f| *f != 0).or_else(|| made.resource.as_ref().map(|r| unsafe { r.GetDesc() }.Format.0 as u32));
+    let title_format = match crate::descriptors::view_desc(kind, number) {
+        Some((_, Some(crate::descriptors::ViewDesc::Srv(v)))) if v.Format.0 != 0 => Some(v.Format.0 as u32),
+        Some((res, _)) if res != 0 => Some(unsafe { crate::resource::state(res as *mut Header) }.desc.format),
+        _ => None,
+    };
+    match (title_format, pc_format) {
+        (Some(a), Some(b)) if !dxgi_integer(a) && !dxgi_integer(b) => Ok(()),
+        (a, b) => Err(format!("a 16-bit image sample (D16) of DXGI format {a:?} (PC view {b:?}): an integer or unknown format is not written yet")),
     }
 }
 
@@ -2093,8 +2369,11 @@ fn launch(list: *mut Header, launch: Launch) {
         let pc = pc().ok_or("the PC heaps or ring could not be made")?;
         let targets: Vec<u32> = d.rtvs.iter().map(|n| crate::descriptors::rtv_format(*n).unwrap_or(28)).collect();
         let depth = d.dsv.and_then(|n| Some((crate::descriptors::handle(crate::descriptors::KIND_DSV, n)?, crate::descriptors::view_resource(crate::descriptors::KIND_DSV, n)?, crate::descriptors::dsv_format(n)?)));
+        if d.dsv.is_some() && depth.is_none() && p.depth.is_some() {
+            return Err("a depth stencil view has no PC resource");
+        }
         let dsv_format = if p.depth.is_some() { depth.as_ref().map(|x| x.2).unwrap_or(0) } else { 0 };
-        let pc_pso = p.pc(&targets, d.topology, dsv_format).ok_or("the PC refused the pipeline")?;
+        let pc_pso = pc_ready(&p, &targets, d.topology, dsv_format)?;
         let user = user_data(&d);
         let bv = if indexed { base_vertex as u32 } else { 0 };
         let vs_c = constants(pc, &p.vs, &d, &user, bv, s).ok_or("a vertex shader resource could not be resolved")?;
@@ -2272,6 +2551,9 @@ fn capture_frame() -> Option<u64> {
 fn capture_note(kind: &str, pso: usize, d: &DrawState, notes: &str) {
     if crate::framenotes::on() {
         crate::framenotes::note(format!("{kind} pipeline {pso:#x} {}: {notes}", note_targets(kind, d)));
+        let rtvs = d.rtvs.iter().filter_map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n));
+        let dsv = d.dsv.and_then(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_DSV, n));
+        crate::probe::made(if kind == "dispatch" { None } else { Some(rtvs.chain(dsv)) }.into_iter().flatten());
     }
     let Some(frame) = capture_frame() else { return };
     let targets: Vec<String> = d.rtvs.iter().filter_map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n)).map(|r| format!("{:#x}", windows::core::Interface::as_raw(&r) as usize)).collect();
@@ -2291,14 +2573,50 @@ fn note_targets(kind: &str, d: &DrawState) -> String {
         return "targets []".into();
     }
     let raw = |r: ID3D12Resource| format!("{:#x}", windows::core::Interface::as_raw(&r) as usize);
-    let targets: Vec<String> = d.rtvs.iter().map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n).map(raw).unwrap_or_else(|| format!("rtv#{n}"))).collect();
-    let depth = d.dsv.map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_DSV, n).map(raw).unwrap_or_else(|| format!("dsv#{n}"))).unwrap_or_default();
+    let unmade = |kind: u32, n: u64, what: &str| match crate::descriptors::target_resource(kind, n) {
+        Some(r) => note_resource(r),
+        None => format!("{what}#{n}"),
+    };
+    let targets: Vec<String> = d.rtvs.iter().map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n).map(raw).unwrap_or_else(|| unmade(crate::descriptors::KIND_RTV, *n, "rtv"))).collect();
+    let depth = d.dsv.map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_DSV, n).map(raw).unwrap_or_else(|| unmade(crate::descriptors::KIND_DSV, n, "dsv"))).unwrap_or_default();
     format!("targets [{}] depth [{depth}]", targets.join(", "))
 }
 
+fn note_resource(r: usize) -> String {
+    let st = unsafe { crate::resource::state(r as *mut Header) };
+    match st.pc.lock().unwrap().as_ref() {
+        Some(p) => format!("{:#x}", windows::core::Interface::as_raw(p) as usize),
+        None => format!("console{r:#x} {}x{}x{} format {}", st.desc.width, st.desc.height, st.desc.depth_or_array_size, st.desc.format),
+    }
+}
+
+fn note_table_uavs(d: &DrawState) -> String {
+    let mut out: Vec<String> = Vec::new();
+    for arg in &d.compute_root {
+        let RootArg::Table(h) = arg else { continue };
+        if *h == 0 {
+            continue;
+        }
+        for i in 0..48u64 {
+            let Some((kind, number)) = (unsafe { crate::descriptors::read_record(h + i * 32) }) else { continue };
+            if kind != crate::descriptors::KIND_UAV {
+                continue;
+            }
+            let Some(r) = crate::descriptors::uav_resource(number) else { continue };
+            let name = note_resource(r);
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out.join(", ")
+}
+
 fn note_skipped(kind: &str, pso: usize, d: &DrawState, why: &str) {
+    crate::probe::not_made();
     if crate::framenotes::on() {
-        crate::framenotes::note(format!("skipped {kind} pipeline {pso:#x} {}: {why}", note_targets(kind, d)));
+        let may = if kind == "dispatch" { format!(" may-write [{}]", note_table_uavs(d)) } else { String::new() };
+        crate::framenotes::note(format!("skipped {kind} pipeline {pso:#x} {}{may}: {why}", note_targets(kind, d)));
     }
 }
 
@@ -2392,7 +2710,17 @@ fn null_views_on(t: &Translation) -> bool {
     }
 }
 
+pub const RAW_SRV_END_MAX: u64 = (1 << 30) - 8;
+
+fn gpu_own_max() -> u64 {
+    static M: OnceLock<u64> = OnceLock::new();
+    *M.get_or_init(|| std::env::var("BLACKBEBE_GPU_OWN_MAX_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1024) << 20)
+}
+
 fn view_range(at: u64, bytes: u64, width: u64) -> Result<u32, String> {
+    if at % 16 != 0 {
+        return Err(format!("a raw view starting at byte {at} of its PC buffer: the PC needs a multiple of 16 (it removes the device for it; an offset into an aligned view is not written yet)"));
+    }
     let n = (bytes.next_multiple_of(4) / 4).max(1);
     if at >= width || at.saturating_add(bytes) > width {
         return Err(format!("a buffer view of bytes {at}..{} past the end of its {width}-byte PC buffer (the PC removes the device for it)", at.saturating_add(bytes)));
@@ -2405,6 +2733,33 @@ fn view_range(at: u64, bytes: u64, width: u64) -> Result<u32, String> {
     }
     Ok(n as u32)
 }
+
+fn view_range_at(at: u64, bytes: u64, width: u64, offsets: bool) -> Result<(u64, u32, u32), String> {
+    let rem = at % 16;
+    if rem == 0 || !offsets {
+        return view_range(at, bytes, width).map(|n| (at, n, 0));
+    }
+    if rem % 4 != 0 {
+        return Err(format!("a raw view starting at byte {at} of its PC buffer (not a multiple of 4: a byte offset inside a dword is not written)"));
+    }
+    if at >= width || at.saturating_add(bytes) > width {
+        return Err(format!("a buffer view of bytes {at}..{} past the end of its {width}-byte PC buffer (the PC removes the device for it)", at.saturating_add(bytes)));
+    }
+    let n = view_range(at - rem, bytes + rem, width)?;
+    Ok((at - rem, n, rem as u32))
+}
+
+fn with_rem(word: u32, rem: u32) -> Result<u32, String> {
+    if !translate::view_offsets_on() {
+        return Ok(word);
+    }
+    if word >> 24 != 0 {
+        return Err(format!("a buffer's stride word {word:#x} uses the bits of its view's byte offset"));
+    }
+    Ok(word | rem << 24)
+}
+
+pub static VIEW_OFFSETS: AtomicU64 = AtomicU64::new(0);
 
 pub static UNCOMMITTED_READS: AtomicU64 = AtomicU64::new(0);
 
@@ -2451,7 +2806,58 @@ pub fn refresh(items: &[(u64, u64, usize)]) {
 
 struct ComputePipeline {
     t: Translation,
-    pso: Option<ID3D12PipelineState>,
+    dxil: Vec<u8>,
+    pso: Mutex<Option<ID3D12PipelineState>>,
+    making: std::sync::atomic::AtomicU8,
+}
+
+impl ComputePipeline {
+    fn create(&self) -> Result<ID3D12PipelineState, String> {
+        let device = crate::device::device().ok_or("no device")?;
+        let root = compute_root().ok_or("no compute root signature")?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.dxil.as_ptr() as *const _, BytecodeLength: self.dxil.len() },
+            ..Default::default()
+        };
+        let r: windows::core::Result<ID3D12PipelineState> = {
+            let _t = crate::timing::timed(crate::timing::DRIVER);
+            unsafe { crate::device::state(device).pc.CreateComputePipelineState(&desc) }
+        };
+        drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+        r.map_err(|e| format!("the PC refused the compute pipeline: {e}"))
+    }
+
+    fn ready(p: &Arc<ComputePipeline>) -> Result<ID3D12PipelineState, String> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if let Some(pso) = p.pso.lock().unwrap().as_ref() {
+            return Ok(pso.clone());
+        }
+        if !async_pso() {
+            let pso = p.create()?;
+            *p.pso.lock().unwrap() = Some(pso.clone());
+            return Ok(pso);
+        }
+        match p.making.compare_exchange(0, 1, SeqCst, SeqCst) {
+            Ok(_) => {
+                let p = p.clone();
+                on_pso_thread(move || match p.create() {
+                    Ok(pso) => {
+                        *p.pso.lock().unwrap() = Some(pso);
+                        PC_MADE_ASYNC.fetch_add(1, Relaxed);
+                        p.making.store(0, SeqCst);
+                    }
+                    Err(e) => {
+                        crate::warn(format_args!("a compute pipeline is not run: {e}"));
+                        p.making.store(2, SeqCst);
+                    }
+                });
+                Err("its PC pipeline is being made on a helper thread (run from the frame it is there)".into())
+            }
+            Err(2) => Err("the PC refused the compute pipeline".into()),
+            Err(_) => Err("its PC pipeline is being made on a helper thread (run from the frame it is there)".into()),
+        }
+    }
 }
 
 unsafe impl Send for ComputePipeline {}
@@ -2485,10 +2891,38 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
             return r.clone();
         }
     }
+    if async_pso() {
+        if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
+            unsafe { crate::object::keep(pso as *mut Header) };
+            on_pso_thread(move || {
+                let r = {
+                    let _t = crate::timing::timed(crate::timing::BUILD);
+                    build_compute(pso).map(Arc::new).map_err(pending_mark)
+                };
+                let h = cs_code(pso).map(|c| code_hash(&c)).unwrap_or(0);
+                match &r {
+                    Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
+                    Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
+                }
+                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
+                if let Some(b) = BUILDING.lock().unwrap().as_mut() {
+                    b.remove(&pso);
+                }
+                unsafe { crate::object::unkeep(pso as *mut Header) };
+            });
+        }
+        return Err(BEING_BUILT.into());
+    }
+    if !build_budget_left() {
+        BUILDS_DEFERRED.fetch_add(1, Relaxed);
+        return Err(DEFERRED.into());
+    }
+    let (started, frame) = (std::time::Instant::now(), crate::present::PRESENTS.load(Relaxed));
     let r = {
         let _t = crate::timing::timed(crate::timing::BUILD);
         build_compute(pso).map(Arc::new).map_err(pending_mark)
     };
+    build_spent(started, frame);
     let h = cs_code(pso).map(|c| code_hash(&c)).unwrap_or(0);
     match &r {
         Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
@@ -2512,7 +2946,7 @@ fn build_compute(pso: usize) -> Result<ComputePipeline, String> {
         }
         let ins = bb_shader::decode::decode(&isa).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
         let t = translate::with_code(&isa, || translate::translate_compute_wave(&ins, rsrc2, numthreads, wave32, true)).map_err(|e| e.0)?;
-        return finish_compute(t);
+        return finish_compute(t, code_hash(&code), numthreads);
     }
     let packet = s.meta.iter().find(|(n, _)| n == "packet").map(|(_, b)| b.clone()).unwrap_or_default();
     let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -2526,28 +2960,26 @@ fn build_compute(pso: usize) -> Result<ComputePipeline, String> {
     let ins = bb_shader::decode::decode(&code).map_err(|e| format!("decode at +{:#x}: {}", e.at, e.what))?;
     let wave32 = w[4] & 0x10_0000 != 0;
     let t = translate::with_code(&code, || translate::translate_compute_wave(&ins, w[6], numthreads, wave32, false)).map_err(|e| e.0)?;
-    finish_compute(t)
+    finish_compute(t, code_hash(&code), numthreads)
 }
 
-fn finish_compute(t: Translation) -> Result<ComputePipeline, String> {
-    let dxil = crate::dxc::compile(&t.hlsl(0), "cs_6_6")?;
-    let device = crate::device::device().ok_or("no device")?;
-    let root = compute_root().ok_or("no compute root signature")?;
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
-        ..Default::default()
-    };
-    let r: windows::core::Result<ID3D12PipelineState> = {
-        let _t = crate::timing::timed(crate::timing::DRIVER);
-        unsafe { crate::device::state(device).pc.CreateComputePipelineState(&desc) }
-    };
-    drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
-    let pso = r.map_err(|e| format!("the PC refused the compute pipeline: {e}"))?;
-    Ok(ComputePipeline { t, pso: Some(pso) })
+fn wave2d_held(hlsl: &str, hash: u64, numthreads: [u32; 3]) -> bool {
+    static ONLY: std::sync::OnceLock<Option<Vec<u64>>> = std::sync::OnceLock::new();
+    let Some(only) = ONLY.get_or_init(|| std::env::var("BLACKBEBE_WAVE2D_ONLY").ok().map(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect())) else { return false };
+    (numthreads[1] > 1 || numthreads[2] > 1) && hlsl.contains("[WaveSize(32)]") && !only.contains(&hash)
+}
+
+fn finish_compute(t: Translation, hash: u64, numthreads: [u32; 3]) -> Result<ComputePipeline, String> {
+    let hlsl = t.hlsl(0);
+    if wave2d_held(&hlsl, hash, numthreads) {
+        return Err("a wave-level compute shader of a 2D group, held back by BLACKBEBE_WAVE2D_ONLY (it wrote nothing on this card before the lane-order change)".into());
+    }
+    let dxil = crate::dxc::compile(&hlsl, "cs_6_6")?;
+    Ok(ComputePipeline { t, dxil, pso: Mutex::new(None), making: std::sync::atomic::AtomicU8::new(0) })
 }
 
 pub static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+pub static NOT_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
     let _t = crate::timing::timed(crate::timing::DISPATCH);
@@ -2588,7 +3020,7 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
         let mut seen = std::collections::HashSet::new();
         uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));
         let root = compute_root().ok_or("no compute root signature")?;
-        let pc_pso = p.pso.clone().ok_or("no PC pipeline")?;
+        let pc_pso = ComputePipeline::ready(&p)?;
         crate::list::with_current(s, |l| {
             unsafe {
                 l.SetDescriptorHeaps(&[Some(pc.views.clone()), Some(pc.samplers.clone())]);
@@ -2616,6 +3048,7 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
             DISPATCHED.fetch_add(1, Relaxed);
         }
         Err(why) => {
+            NOT_DISPATCHED.fetch_add(1, Relaxed);
             note_skip(&format!("dispatch: {why}"));
             let unbound = if why.ends_with("could not be resolved") { LAST_BIND_FAILURE.with(|l| l.borrow().clone()) } else { String::new() };
             note_skipped("dispatch", pso, &d, &format!("{why} {unbound}"));
@@ -2747,6 +3180,77 @@ fn copy_said(what: &str, why: &str) {
     }
 }
 
+pub fn copy_flag_names(flags: u32) -> String {
+    if flags == 0 {
+        return "NONE".into();
+    }
+    let mut n: Vec<String> = Vec::new();
+    if flags & 0x10 != 0 {
+        n.push("RESUMMARIZE_HTILE".into());
+    }
+    match flags & 0x60 {
+        0x20 => n.push("FORCE_DECOMPRESS_EXPAND_COLOR/DEPTH".into()),
+        0x40 => n.push("FORCE_DECOMPRESS_EXPAND_STENCIL".into()),
+        0x60 => n.push("FORCE_DECOMPRESS".into()),
+        _ => {}
+    }
+    match flags & COPY_SAMPLE_FIELD {
+        0 => {}
+        COPY_DEPTH_TO_RED => n.push("COPY_DEPTH_SAMPLE_TO_RED".into()),
+        0x100 => n.push("COPY_STENCIL_SAMPLE_TO_RED".into()),
+        0x180 => n.push("COPY_STENCIL_SAMPLE_TO_GREEN".into()),
+        0x200 => n.push("COPY_DEPTH_STENCIL_SAMPLES_TO_RED_GREEN".into()),
+        other => n.push(format!("sample-copy field {other:#x} (no name)")),
+    }
+    if flags & 0x400 != 0 {
+        n.push("FORCE_PROPAGATE_COLOR_CLEAR/INVALIDATE_HTILE".into());
+    }
+    if flags & 0x800 != 0 {
+        n.push("FORCE_GATHER_COLOR_FMASK/USE_CP_DMA".into());
+    }
+    if flags & 0x1000 != 0 {
+        n.push("FORCE_ELIMINATE_DCC".into());
+    }
+    if flags & !0x1FF0 != 0 {
+        n.push(format!("bits {:#x} (no name)", flags & !0x1FF0));
+    }
+    n.join(" | ")
+}
+
+pub const COPY_SAMPLE_FIELD: u32 = 0x380;
+pub const COPY_DEPTH_TO_RED: u32 = 0x80;
+
+fn copy_kind(call: &'static str, flags: u32, a: u32, b: u32, made: bool) {
+    static KINDS: Mutex<Vec<((&'static str, u32, u32, u32), [u64; 2])>> = Mutex::new(Vec::new());
+    let mut kinds = KINDS.lock().unwrap();
+    let key = (call, flags, a, b);
+    let k = match kinds.iter().position(|(k, _)| *k == key) {
+        Some(k) => k,
+        None if kinds.len() < 256 => {
+            kinds.push((key, [0, 0]));
+            kinds.len() - 1
+        }
+        None => return,
+    };
+    kinds[k].1[!made as usize] += 1;
+    let [m, r] = kinds[k].1;
+    if matches!(m + r, 1 | 1_000 | 100_000) {
+        crate::warn(format_args!("copy kind: {call} flags {flags:#x} ({}) source format {a} -> destination format {b}: {m} made, {r} refused so far (frame {})", copy_flag_names(flags), crate::present::PRESENTS.load(Relaxed)));
+    }
+}
+
+fn copy_side(loc: &CopyLocation) -> String {
+    match loc.ty {
+        0 => format!("subresource {}", loc.offset as u32),
+        1 => format!("footprint format {} {}x{}x{} pitch {} at byte {}", loc.format, loc.width, loc.height, loc.depth, loc.row_pitch, loc.offset),
+        t => format!("location type {t}"),
+    }
+}
+
+fn copy_name(r: *mut Header) -> String {
+    if r.is_null() { "null".into() } else { note_resource(r as usize) }
+}
+
 pub static COPIES: AtomicU64 = AtomicU64::new(0);
 pub static COPIES_REFUSED: AtomicU64 = AtomicU64::new(0);
 
@@ -2776,17 +3280,164 @@ fn copy_formats(a: u32, b: u32) -> Option<u32> {
     None
 }
 
-pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32, z: u32, src: &CopyLocation, src_box: Option<&D3D12_BOX>) {
+pub enum CopyWay {
+    Direct,
+    ThroughBuffer(ThroughBuffer),
+}
+
+#[derive(Clone, Copy)]
+pub struct ThroughBuffer {
+    pub first: D3D12_SUBRESOURCE_FOOTPRINT,
+    pub second: D3D12_SUBRESOURCE_FOOTPRINT,
+    pub scale: u32,
+    pub bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn copy_way(dev: &ID3D12Device, src: &D3D12_RESOURCE_DESC, src_sub: u32, dst: &D3D12_RESOURCE_DESC, dst_sub: u32, flags: u32, at: (u32, u32, u32), src_box: Option<&D3D12_BOX>) -> Result<CopyWay, String> {
+    let (a, b) = (src.Format.0 as u32, dst.Format.0 as u32);
+    let field = flags & COPY_SAMPLE_FIELD;
+    if !matches!(field, 0 | COPY_DEPTH_TO_RED) {
+        return Err(format!("texture copy with flags {flags:#x} ({}) between PC formats {a} and {b}: a stencil sample into one colour channel is not a D3D12 copy (it needs a shader pass: not written)", copy_flag_names(flags)));
+    }
+    if src.SampleDesc.Count.max(1) != dst.SampleDesc.Count.max(1) {
+        return Err(format!("texture copy from a {}-sample texture to a {}-sample one (PC formats {a} -> {b}): the PC fails the whole list for it; sample 0 of a multisampled buffer needs a resolve or a shader pass (not written)", src.SampleDesc.Count, dst.SampleDesc.Count));
+    }
+    let Some(scale) = copy_pair_new(a, b) else {
+        return match copy_formats(a, b) {
+            Some(_) => Ok(CopyWay::Direct),
+            None => Err(format!("texture copy between PC formats {a} and {b} (not a D3D12 copy pair)")),
+        };
+    };
+    let subresources = |d: &D3D12_RESOURCE_DESC| d.MipLevels.max(1) as u32 * if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { d.DepthOrArraySize.max(1) as u32 };
+    if matches!(a, 19 | 20) {
+        if src.SampleDesc.Count > 1 {
+            return Err(format!("texture copy of the depth of a {}-sample buffer (PC formats {a} -> {b}): sample 0 of a multisampled depth buffer needs a resolve or a shader pass, a D3D12 copy cannot take one sample (not written)", src.SampleDesc.Count));
+        }
+        if src_sub >= subresources(src) {
+            return Err(format!("texture copy from subresource {src_sub} of a depth + stencil buffer with {} depth subresources (the PC's stencil plane) into PC format {b}", subresources(src)));
+        }
+    }
+    static THROUGH: OnceLock<bool> = OnceLock::new();
+    if *THROUGH.get_or_init(|| std::env::var("BLACKBEBE_COPIES_THROUGH_BUFFER").is_ok_and(|v| v == "1")) {
+        return through_buffer_plan(dev, src, src_sub, dst, dst_sub, scale, at, src_box).map(CopyWay::ThroughBuffer);
+    }
+    Ok(CopyWay::Direct)
+}
+
+pub fn copy_pair_new(a: u32, b: u32) -> Option<u32> {
+    match (a, b) {
+        (19 | 20, 39 | 41) => Some(1),
+        (3 | 4, 95 | 97..=99) => Some(4),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn through_buffer_plan(dev: &ID3D12Device, src: &D3D12_RESOURCE_DESC, src_sub: u32, dst: &D3D12_RESOURCE_DESC, dst_sub: u32, scale: u32, at: (u32, u32, u32), src_box: Option<&D3D12_BOX>) -> Result<ThroughBuffer, String> {
+    let (a, b) = (src.Format.0 as u32, dst.Format.0 as u32);
+    let footprint = |d: &D3D12_RESOURCE_DESC, sub: u32| {
+        let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut total = 0u64;
+        unsafe { dev.GetCopyableFootprints(d, sub, 1, 0, Some(&mut fp), None, None, Some(&mut total)) };
+        (fp.Footprint, total)
+    };
+    let (first, bytes) = footprint(src, src_sub);
+    let (dfp, dbytes) = footprint(dst, dst_sub);
+    if bytes == 0 || bytes == u64::MAX || dbytes == 0 || dbytes == u64::MAX {
+        return Err(format!("texture copy between PC formats {a} and {b}: the PC gives no footprint for subresource {src_sub} or {dst_sub}"));
+    }
+    let mip = dst_sub % dst.MipLevels.max(1) as u32;
+    let (dw, dh) = (((dst.Width >> mip).max(1)) as u32, (dst.Height >> mip).max(1));
+    let dd = if dst.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { (dst.DepthOrArraySize as u32 >> mip).max(1) } else { 1 };
+    let whole = D3D12_BOX { left: 0, top: 0, front: 0, right: first.Width, bottom: first.Height, back: first.Depth };
+    let bx = src_box.unwrap_or(&whole);
+    if bx.left >= bx.right || bx.top >= bx.bottom || bx.front >= bx.back || bx.right > first.Width || bx.bottom > first.Height || bx.back > first.Depth {
+        return Err(format!("texture copy of box {},{},{} to {},{},{} out of a {}x{}x{} subresource (PC formats {a} -> {b})", bx.left, bx.top, bx.front, bx.right, bx.bottom, bx.back, first.Width, first.Height, first.Depth));
+    }
+    let (w, h, d) = ((bx.right - bx.left) as u64 * scale as u64, (bx.bottom - bx.top) as u64 * scale as u64, (bx.back - bx.front) as u64);
+    if at.0 as u64 + w > dw as u64 || at.1 as u64 + h > dh as u64 || at.2 as u64 + d > dd as u64 {
+        return Err(format!("texture copy of {w}x{h}x{d} texels to {},{},{} of a {dw}x{dh}x{dd} subresource (PC formats {a} -> {b}): past its edge", at.0, at.1, at.2));
+    }
+    if scale == 4 && (at.0 % 4 != 0 || at.1 % 4 != 0) {
+        return Err(format!("texture copy of blocks to {},{} (not a block corner; PC formats {a} -> {b})", at.0, at.1));
+    }
+    let second = D3D12_SUBRESOURCE_FOOTPRINT { Format: dfp.Format, Width: first.Width * scale, Height: first.Height * scale, Depth: first.Depth, RowPitch: first.RowPitch };
+    Ok(ThroughBuffer { first, second, scale, bytes })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn record_through_buffer(l: &ID3D12GraphicsCommandList, src: &ID3D12Resource, src_sub: u32, dst: &ID3D12Resource, dst_sub: u32, at: (u32, u32, u32), src_box: Option<&D3D12_BOX>, mid: &ID3D12Resource, plan: &ThroughBuffer) {
+    unsafe {
+        let texture = |r: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
+        let buffer = |f: D3D12_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(mid), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: f } } };
+        l.ResourceBarrier(&[crate::present::barrier(mid, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        l.CopyTextureRegion(&buffer(plan.first), 0, 0, 0, &texture(src, src_sub), None);
+        l.ResourceBarrier(&[crate::present::barrier(mid, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        let k = plan.scale;
+        let b = src_box.map(|b| D3D12_BOX { left: b.left * k, top: b.top * k, front: b.front, right: b.right * k, bottom: b.bottom * k, back: b.back });
+        l.CopyTextureRegion(&texture(dst, dst_sub), at.0, at.1, at.2, &buffer(plan.second), b.as_ref().map(|b| b as *const _));
+        l.ResourceBarrier(&[crate::present::barrier(mid, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+    }
+}
+
+fn copy_mid(bytes: u64) -> Result<ID3D12Resource, String> {
+    static MID: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
+    let want = bytes.next_multiple_of(65536);
+    let mut mid = MID.lock().unwrap();
+    if let Some((_, r)) = mid.iter().find(|(n, _)| *n == want) {
+        return Ok(r.clone());
+    }
+    let device = crate::device::device().ok_or("no device")?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: want, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut r: Option<ID3D12Resource> = None;
+    unsafe { crate::device::state(device).pc.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) }.map_err(|e| format!("an intermediate copy buffer of {want} bytes: {e}"))?;
+    let r = r.ok_or("an intermediate copy buffer was not made")?;
+    crate::warn(format_args!("copies: an intermediate buffer of {want} bytes made ({} so far)", mid.len() + 1));
+    mid.push((want, r.clone()));
+    Ok(r)
+}
+
+pub static COPIES_THROUGH_BUFFER: AtomicU64 = AtomicU64::new(0);
+pub static COPY_BUFFER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32, z: u32, src: &CopyLocation, src_box: Option<&D3D12_BOX>, flags: u32) {
     let s = unsafe { crate::list::state(list) };
+    let mut back_to_title: Option<(ID3D12Resource, u64, u64, u64)> = None;
+    let mut formats = (0u32, 0u32);
+    let mut through_bytes = 0u64;
     let ok = (|| -> Result<(), String> {
         let pc = pc().ok_or("no PC heaps")?;
         let (sl, sb) = copy_location(pc, s, src, false)?;
         let (dl, db) = copy_location(pc, s, dst, true)?;
-        if let (Some(a), Some(b)) = (&sb, &db) {
-            let (fa, fb) = unsafe { (a.GetDesc().Format.0, b.GetDesc().Format.0) };
-            if src.ty == 0 && dst.ty == 0 && copy_formats(fa as u32, fb as u32).is_none() {
-                return Err(format!("texture copy between PC formats {fa} and {fb} (not a D3D12 copy pair)"));
+        let side = |l: &D3D12_TEXTURE_COPY_LOCATION, r: &Option<ID3D12Resource>| unsafe {
+            match (l.Type, r) {
+                (D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Some(r)) => r.GetDesc().Format.0 as u32,
+                (D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, _) => l.Anonymous.PlacedFootprint.Footprint.Format.0 as u32,
+                _ => 0,
             }
+        };
+        formats = (side(&sl, &sb), side(&dl, &db));
+        if let (1, Some(b)) = (dst.ty, &db) {
+            let block = matches!(dst.format, 70..=84 | 94..=99);
+            let rows = if block { dst.height.div_ceil(4) } else { dst.height } as u64;
+            let bytes = dst.row_pitch as u64 * rows * dst.depth.max(1) as u64;
+            let va = unsafe { crate::resource::state(dst.resource) }.va;
+            if bytes > 0 && bytes <= READ_BACK_MAX {
+                back_to_title = Some((b.clone(), dst.offset, bytes, va + dst.offset));
+            }
+        }
+        let mut through: Option<(ThroughBuffer, ID3D12Resource)> = None;
+        if let (Some(a), Some(b), 0, 0) = (&sb, &db, src.ty, dst.ty) {
+            let device = crate::device::device().ok_or("no device")?;
+            let way = unsafe { copy_way(&crate::device::state(device).pc, &a.GetDesc(), src.offset as u32, &b.GetDesc(), dst.offset as u32, flags, (x, y, z), src_box) }?;
+            if let CopyWay::ThroughBuffer(plan) = way {
+                through = Some((plan, copy_mid(plan.bytes)?));
+            }
+        }
+        if let Some((plan, _)) = &through {
+            through_bytes = plan.bytes;
         }
         crate::list::with_current(s, |l| {
             unsafe {
@@ -2803,7 +3454,10 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
                 if !to.is_empty() {
                     l.ResourceBarrier(&to);
                 }
-                l.CopyTextureRegion(&dl, x, y, z, &sl, src_box.map(|b| b as *const _));
+                match (&through, &sb, &db) {
+                    (Some((plan, mid)), Some(a), Some(b)) => record_through_buffer(l, a, src.offset as u32, b, dst.offset as u32, (x, y, z), src_box, mid, plan),
+                    _ => l.CopyTextureRegion(&dl, x, y, z, &sl, src_box.map(|b| b as *const _)),
+                }
                 if !back.is_empty() {
                     l.ResourceBarrier(&back);
                 }
@@ -2811,9 +3465,50 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
         })
         .ok_or_else(|| "the list has no PC piece recording".to_string())
     })();
+    copy_kind("CopyTextureRegionX", flags, formats.0, formats.1, ok.is_ok());
+    if ok.is_ok() && through_bytes != 0 {
+        COPIES_THROUGH_BUFFER.fetch_add(1, Relaxed);
+        COPY_BUFFER_BYTES.fetch_add(through_bytes, Relaxed);
+    }
+    if crate::framenotes::on() {
+        let by = if through_bytes != 0 { format!(", through a buffer ({through_bytes} bytes)") } else { String::new() };
+        let what = format!("{} -> {} at {x},{y},{z}, box {}, flags {flags:#x} ({}){by}", copy_side(src), copy_side(dst), src_box.map(|b| format!("{},{},{} to {},{},{}", b.left, b.top, b.front, b.right, b.bottom, b.back)).unwrap_or_else(|| "whole".into()), copy_flag_names(flags));
+        let (a, b) = (copy_name(src.resource), copy_name(dst.resource));
+        match &ok {
+            Ok(()) => crate::framenotes::note(format!("copy from {a} to {b}: {what}")),
+            Err(why) => crate::framenotes::note(format!("skipped copy from {a} to {b}: {why}; {what}")),
+        }
+    }
     match ok {
         Ok(()) => {
             COPIES.fetch_add(1, Relaxed);
+            crate::diagnose::removed_at(|| format!("recording CopyTextureRegion (destination type {} format {} {}x{}x{} at {x},{y},{z}; source type {} format {} {}x{}x{}; box {:?})", dst.ty, dst.format, dst.width, dst.height, dst.depth, src.ty, src.format, src.width, src.height, src.depth, src_box.map(|b| (b.left, b.top, b.front, b.right, b.bottom, b.back))));
+            if let Some((pc_buffer, offset, bytes, title)) = back_to_title {
+                if let Some(rb) = crate::query::read_back_buffer(bytes) {
+                    let recorded = crate::list::with_current(s, |l| unsafe {
+                        l.ResourceBarrier(&[crate::present::barrier(&pc_buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        l.CopyBufferRegion(&rb, 0, &pc_buffer, offset, bytes);
+                        l.ResourceBarrier(&[crate::present::barrier(&pc_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                    });
+                    if recorded.is_some() {
+                        {
+                            static SEEN: Mutex<Vec<(u32, u32, u32, u64)>> = Mutex::new(Vec::new());
+                            let sd = unsafe { crate::resource::state(src.resource).desc };
+                            let key = (sd.format, sd.width as u32, sd.height, bytes);
+                            let mut seen = SEEN.lock().unwrap();
+                            if !seen.contains(&key) && seen.len() < 64 {
+                                seen.push(key);
+                                crate::warn(format_args!("a texture copy handed back to the title: source {} ({}x{}x{} format {}, subresource {}), footprint format {} {}x{}, {bytes} bytes to title address {title:#x}, frame {}", note_resource(src.resource as usize), sd.width, sd.height, sd.depth_or_array_size, sd.format, src.offset as u32, dst.format, dst.width, dst.height, crate::present::PRESENTS.load(Relaxed)));
+                            }
+                        }
+                        if crate::framenotes::on() {
+                            crate::framenotes::note(format!("copy-back from {} -> {bytes} bytes of the title's memory at {title:#x}", note_resource(src.resource as usize)));
+                        }
+                        READ_BACKS.fetch_add(1, Relaxed);
+                        crate::list::push(list, crate::sched::Op::ReadBack { from: rb, bytes, dst: title });
+                    }
+                }
+            }
         }
         Err(why) => {
             COPIES_REFUSED.fetch_add(1, Relaxed);
@@ -2822,32 +3517,78 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
     }
 }
 
-pub fn copy_resource(list: *mut Header, dst: *mut Header, src: *mut Header) {
+pub static READ_BACKS: AtomicU64 = AtomicU64::new(0);
+const READ_BACK_MAX: u64 = 64 << 20;
+
+pub fn copy_resource(list: *mut Header, dst: *mut Header, src: *mut Header, flags: u32) {
     let s = unsafe { crate::list::state(list) };
+    let mut formats = (0u32, 0u32);
+    let mut through_bytes = 0u64;
     let ok = (|| -> Result<(), String> {
         let pc = pc().ok_or("no PC heaps")?;
         let (a, b) = unsafe { (crate::resource::pc_resource(src), crate::resource::pc_resource(dst)) };
         let (a, b) = (a.ok_or("a copied resource with no PC resource")?, b.ok_or("a copy target with no PC resource")?);
         let (da, db) = unsafe { (a.GetDesc(), b.GetDesc()) };
+        formats = (da.Format.0 as u32, db.Format.0 as u32);
         let same_shape = |k: u64| da.Width * k == db.Width && da.Height as u64 * k == db.Height as u64 || da.Width == db.Width * k && da.Height as u64 == db.Height as u64 * k;
         let ok = match copy_formats(da.Format.0 as u32, db.Format.0 as u32) {
             Some(k) => same_shape(k as u64) && (da.DepthOrArraySize, da.MipLevels, da.Dimension.0) == (db.DepthOrArraySize, db.MipLevels, db.Dimension.0),
             None => false,
         };
+        let mut each: Vec<(u32, Option<(ThroughBuffer, ID3D12Resource)>)> = Vec::new();
         if !ok {
-            return Err(format!("resources of different PC shapes ({}x{}x{} format {} -> {}x{}x{} format {})", da.Width, da.Height, da.DepthOrArraySize, da.Format.0, db.Width, db.Height, db.DepthOrArraySize, db.Format.0));
+            let shapes = format!("{}x{}x{} mips {} format {} -> {}x{}x{} mips {} format {}", da.Width, da.Height, da.DepthOrArraySize, da.MipLevels, da.Format.0, db.Width, db.Height, db.DepthOrArraySize, db.MipLevels, db.Format.0);
+            let k = copy_pair_new(da.Format.0 as u32, db.Format.0 as u32).unwrap_or(1) as u64;
+            if (da.DepthOrArraySize, da.MipLevels, da.Dimension.0) != (db.DepthOrArraySize, db.MipLevels, db.Dimension.0) || da.Width * k != db.Width || da.Height as u64 * k != db.Height as u64 {
+                return Err(format!("resources of different PC shapes ({shapes})"));
+            }
+            let device = crate::device::device().ok_or("no device")?;
+            let subresources = da.MipLevels.max(1) as u32 * if da.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { da.DepthOrArraySize.max(1) as u32 };
+            for i in 0..subresources {
+                match copy_way(unsafe { &crate::device::state(device).pc }, &da, i, &db, i, flags, (0, 0, 0), None) {
+                    Ok(CopyWay::ThroughBuffer(plan)) => each.push((i, Some((plan, copy_mid(plan.bytes)?)))),
+                    Ok(CopyWay::Direct) if copy_pair_new(da.Format.0 as u32, db.Format.0 as u32).is_some() => each.push((i, None)),
+                    Ok(CopyWay::Direct) => return Err(format!("resources of different PC shapes ({shapes})")),
+                    Err(why) => return Err(format!("{why} (resource copy {shapes}, subresource {i})")),
+                }
+            }
+            through_bytes = each.iter().filter_map(|(_, t)| t.as_ref().map(|(p, _)| p.bytes)).sum();
         }
         pc.fill_texture(src as usize, s);
         GPU_TEXTURES.lock().unwrap().get_or_insert_with(Default::default).insert(dst as usize);
         crate::list::with_current(s, |l| {
             unsafe {
                 l.ResourceBarrier(&[crate::present::barrier(&a, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), crate::present::barrier(&b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                l.CopyResource(&b, &a);
+                if each.is_empty() {
+                    l.CopyResource(&b, &a);
+                }
+                for (i, way) in &each {
+                    match way {
+                        Some((plan, mid)) => record_through_buffer(l, &a, *i, &b, *i, (0, 0, 0), None, mid, plan),
+                        None => {
+                            let side = |r: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *i } };
+                            l.CopyTextureRegion(&side(&b), 0, 0, 0, &side(&a), None);
+                        }
+                    }
+                }
                 l.ResourceBarrier(&[crate::present::barrier(&a, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), crate::present::barrier(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
             }
         })
         .ok_or_else(|| "the list has no PC piece recording".to_string())
     })();
+    copy_kind("CopyResourceX", flags, formats.0, formats.1, ok.is_ok());
+    if ok.is_ok() && through_bytes != 0 {
+        COPIES_THROUGH_BUFFER.fetch_add(1, Relaxed);
+        COPY_BUFFER_BYTES.fetch_add(through_bytes, Relaxed);
+    }
+    if crate::framenotes::on() {
+        let (a, b) = (copy_name(src), copy_name(dst));
+        let by = if through_bytes != 0 { format!(", through a buffer ({through_bytes} bytes)") } else { String::new() };
+        match &ok {
+            Ok(()) => crate::framenotes::note(format!("copy from {a} to {b}: whole resource, flags {flags:#x} ({}){by}", copy_flag_names(flags))),
+            Err(why) => crate::framenotes::note(format!("skipped copy from {a} to {b}: {why}; whole resource, flags {flags:#x} ({})", copy_flag_names(flags))),
+        }
+    }
     match ok {
         Ok(()) => {
             COPIES.fetch_add(1, Relaxed);
@@ -2887,6 +3628,13 @@ pub fn copy_buffer_gpu(list: *mut Header, dst: *mut Header, src: *mut Header) {
         })
         .ok_or_else(|| "the list has no PC piece recording".to_string())
     })();
+    if crate::framenotes::on() {
+        let (a, b) = (copy_name(src), copy_name(dst));
+        match &ok {
+            Ok(()) => crate::framenotes::note(format!("copy from {a} to {b}: whole buffer on the PC")),
+            Err(why) => crate::framenotes::note(format!("skipped copy from {a} to {b}: {why}; whole buffer on the PC")),
+        }
+    }
     match ok {
         Ok(()) => {
             COPIES.fetch_add(1, Relaxed);
@@ -3175,7 +3923,7 @@ fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::
                 k => return Err(format!("a draw-time index read from a descriptor of kind {k}")),
             };
             if offset as u64 + 4 > size {
-                return Err(format!("a draw-time index at byte {offset} of a {size}-byte buffer"));
+                return Err(format!("a draw-time index at byte {offset} of a {size}-byte buffer (a scalar buffer load out of range is not performed: guide 7.5; the register's earlier value is not tracked)"));
             }
             let p = crate::gpupages::translate(va + offset as u64).ok_or("a draw-time index in a null page")?;
             Ok(unsafe { (p as *const u32).read_unaligned() })
@@ -3243,6 +3991,13 @@ mod copy_format_tests {
         assert_eq!(copy_formats(78, 3), Some(4));
         assert_eq!(copy_formats(3, 99), None);
         assert_eq!(copy_formats(3, 95), None);
+        assert_eq!(super::copy_pair_new(3, 99), Some(4));
+        assert_eq!(super::copy_pair_new(3, 98), Some(4));
+        assert_eq!(super::copy_pair_new(19, 39), Some(1));
+        assert_eq!(super::copy_pair_new(20, 41), Some(1));
+        assert_eq!(super::copy_pair_new(19, 60), None);
+        assert_eq!(super::copy_flag_names(0x80), "COPY_DEPTH_SAMPLE_TO_RED");
+        assert_eq!(super::copy_flag_names(0x190), "RESUMMARIZE_HTILE | COPY_STENCIL_SAMPLE_TO_GREEN");
         assert_eq!(copy_formats(2, 3), Some(1));
         assert_eq!(copy_formats(28, 29), Some(1));
         assert_eq!(copy_formats(28, 87), None);
@@ -3299,13 +4054,46 @@ mod view_range_tests {
     #[test]
     fn raw_views_stay_inside_their_buffer() {
         assert_eq!(view_range(0, 1000, 1001), Ok(250));
+        for at in [4, 8, 12, 20] {
+            assert!(view_range(at, 64, 1000).unwrap_err().contains("multiple of 16"), "{at}");
+        }
         assert_eq!(view_range(16, 984, 1000), Ok(246));
         assert_eq!(view_range(0, 1, 16), Ok(1));
         assert_eq!(view_range(0, 0, 16), Ok(1));
         assert!(view_range(0, 1001, 1001).unwrap_err().contains("last partial dword"));
+        assert_eq!(view_range(0, 1001, 1001u64.next_multiple_of(4)), Ok(251));
+        assert_eq!(view_range(992, 9, 1004), Ok(3));
         assert!(view_range(1600, 64, 1000).unwrap_err().contains("past the end"));
         assert!(view_range(512, 1000, 1000).unwrap_err().contains("past the end"));
-        assert!(view_range(1000, 0, 1000).unwrap_err().contains("past the end"));
+        assert!(view_range(1008, 0, 1000).unwrap_err().contains("past the end"));
         assert!(view_range(u64::MAX - 3, 64, 1000).is_err());
+    }
+
+    #[test]
+    fn views_off_16_bytes_start_at_the_boundary_below() {
+        use super::view_range_at;
+        for on in [false, true] {
+            assert_eq!(view_range_at(0, 1000, 1001, on), Ok((0, 250, 0)));
+            assert_eq!(view_range_at(16, 984, 1000, on), Ok((16, 246, 0)));
+            assert!(view_range_at(1600, 64, 1000, on).unwrap_err().contains("past the end"));
+        }
+        assert_eq!(view_range_at(4, 5760, 5764, true), Ok((0, 1441, 4)));
+        assert_eq!(view_range_at(12, 64, 65536, true), Ok((0, 19, 12)));
+        assert_eq!(view_range_at(28, 64, 65536, true), Ok((16, 19, 12)));
+        assert_eq!(view_range_at(8, 4, 65536, true), Ok((0, 3, 8)));
+        assert_eq!(view_range_at(65532, 4, 65536, true), Ok((65520, 4, 12)));
+        assert_eq!(view_range_at(20, 9, 1004, true), Ok((16, 4, 4)));
+        assert_eq!(view_range_at(20, 0, 1000, true), Ok((16, 1, 4)));
+        assert!(view_range_at(1004, 4, 1000, true).unwrap_err().contains("past the end"));
+        assert!(view_range_at(996, 8, 1000, true).unwrap_err().contains("past the end"));
+        assert!(view_range_at(996, 0, 996, true).unwrap_err().contains("past the end"));
+        assert!(view_range_at(996, 5, 1001, true).unwrap_err().contains("last partial dword"));
+        for at in [1, 2, 3, 5, 18, 31] {
+            assert!(view_range_at(at, 64, 1000, true).unwrap_err().contains("not a multiple of 4"), "{at}");
+        }
+        for at in [4, 8, 12, 20, 1, 2] {
+            assert!(view_range_at(at, 64, 1000, false).unwrap_err().contains("multiple of 16"), "{at}");
+        }
+        assert!(view_range_at(u64::MAX - 3, 64, 1000, true).is_err());
     }
 }

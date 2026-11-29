@@ -287,6 +287,14 @@ impl Tx {
                     j = self.def_of(j, r)?;
                     continue;
                 }
+                if c.format == Format::Mubuf && c.bits(54, 54) == 0 {
+                    let cnt = match c.name { "BUFFER_LOAD_DWORD" => 1, "BUFFER_LOAD_DWORDX2" => 2, "BUFFER_LOAD_DWORDX3" => 3, "BUFFER_LOAD_DWORDX4" => 4, _ => 0 };
+                    let d = c.bits(47, 40);
+                    if cnt != 0 && !(d <= n && n < d + cnt) {
+                        j = self.def_of(j, r)?;
+                        continue;
+                    }
+                }
                 let vop = matches!(c.format, Format::Vop1 | Format::Vop2) || (c.format == Format::Vop3a && c.op >= 256);
                 let dst = if c.format == Format::Vop3a { c.bits(7, 0) } else { c.bits(24, 17) };
                 if odd(c) {
@@ -557,11 +565,12 @@ impl Tx {
         if inst % 4 != 0 || num % 4 != 0 {
             return err(format!("{} through a code-address V# with offset {inst} and num_records {num} (not whole dwords) is not written yet", i.name));
         }
+        let with_inst = std::env::var_os("BLACKBEBE_H23_OFF").is_none();
         let (voff, max, checked) = if offen == 1 {
             let k = self.here(i).ok_or_else(|| Error(format!("{}: no index", i.name)))?;
             match self.bound(k, Reg::V(vaddr), 0) {
                 Some((m, z)) if z >= 2 && inst as u64 + m + 4 * n as u64 <= num as u64 => (Some(self.vgpr(vaddr)), m, false),
-                Some((_, z)) if z >= 2 && inst == 0 => (Some(self.vgpr(vaddr)), (num as u64).saturating_sub(4 * n as u64), true),
+                Some((_, z)) if z >= 2 && (inst == 0 || with_inst) => (Some(self.vgpr(vaddr)), (num as u64).saturating_sub(inst as u64 + 4 * n as u64), true),
                 Some((m, z)) if z >= 2 => return err(format!("{} through a code-address V# may read past num_records {num} (offset {inst} + up to {m}): not written yet", i.name)),
                 _ => return err(format!("{} through a code-address V# with a VGPR offset not proved dword-aligned by the code before it is not written yet", i.name)),
             }
@@ -572,19 +581,19 @@ impl Tx {
             return err(format!("{} through a code-address V# reads past num_records {num}: not written yet", i.name));
         }
         let first = a as u64 + inst as u64;
-        let end = if checked { first + num as u64 } else { first + max + 4 * n as u64 };
+        let end = if checked { a as u64 + num as u64 } else { first + max + 4 * n as u64 };
         if a % 4 != 0 || end > self.h4.len() as u64 {
             return err(format!("{} reads outside the shader's code bytes: not written yet", i.name));
         }
-        if end == first {
-            return err(format!("{} through a code-address V# with num_records 0 is not written yet", i.name));
+        if end <= first {
+            return err(format!("{} through a code-address V# with num_records {num} and offset {inst} (nothing in range) is not written yet", i.name));
         }
         self.h4.use_range(first as u32, end as u32);
         for k in 0..n {
             let v = self.vgpr(vdata + k);
             match &voff {
                 Some(o) if checked => {
-                    let lim = (num as i64) - 4 * (k as i64 + 1);
+                    let lim = (num as i64) - inst as i64 - 4 * (k as i64 + 1);
                     let ok = if lim < 0 { "false".to_string() } else { format!("({o} <= {lim}u)") };
                     let t = format!("o{}_{k}", i.at);
                     self.line(format!("bool {t} = {ok};"));

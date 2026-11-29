@@ -111,7 +111,11 @@ pub(super) struct NggOut {
 type Iface = Vec<(u32, bool, bool, bool)>;
 
 pub fn translate_mesh(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Translation, Error> {
-    super::h6::retry(mesh_tx(code, user, info), || mesh_tx(code, user, info))
+    let h6 = || super::h6::retry(mesh_tx(code, user, info), || mesh_tx(code, user, info));
+    if super::h18::off() {
+        return h6();
+    }
+    super::h9::retry(h6(), h6)
 }
 
 fn mesh_tx(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Translation, Error> {
@@ -745,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn ds_opcodes_follow_the_kits_disassembly() {
+    fn ds_opcodes_follow_the_reference_disassembly() {
         let code: Vec<u8> = [0xD834_1100u32, 0x0000_0A0A, 0xD8DC_0302, 0x1500_0008, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
         let ins = crate::decode::decode(&code).unwrap();
         assert_eq!(ins.iter().map(|i| i.name).collect::<Vec<_>>(), ["DS_WRITE_B32", "DS_READ2_B32", "S_ENDPGM"]);

@@ -61,6 +61,28 @@ fn dump_used(pso: usize, kind: usize) {
     crate::warn(format_args!("pipeline {n} first used ({}, {}): {}", if s.compute { "compute" } else { "graphics" }, ["none", "DXIL", "RDNA 2"][kind], names.join(" ")));
 }
 
+pub fn dump_refused(pso: usize, why: &str) {
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if !(why.contains("MRTZ") || why.contains("DB_SHADER_CONTROL") || why.contains("no packet")) {
+        return;
+    }
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n >= 48 {
+        return;
+    }
+    let Some(dir) = std::env::var_os("BLACKBEBE_RUNS_DIR").map(std::path::PathBuf::from) else { return };
+    let _ = std::fs::create_dir_all(&dir);
+    let s = unsafe { crate::pso::state(pso as *const crate::object::Header) };
+    for (stage, b) in &s.shaders {
+        let _ = std::fs::write(dir.join(format!("refused-{n:02}_{stage}.bin")), b);
+    }
+    for (what, b) in &s.meta {
+        let _ = std::fs::write(dir.join(format!("refused-{n:02}_{what}.bin")), b);
+    }
+    let _ = std::fs::write(dir.join(format!("refused-{n:02}_why.txt")), format!("pipeline {pso:#x}: {why}
+"));
+}
+
 pub fn presented(n: u64) {
     let f = FRAME.lock().unwrap().take().unwrap_or_default();
     let in_window = std::env::var("BLACKBEBE_CENSUS_FRAMES").ok().and_then(|v| v.split_once('-').map(|(a, b)| (a.parse::<u64>().unwrap_or(0), b.parse::<u64>().unwrap_or(0)))).is_some_and(|(a, b)| n >= a && n <= b);

@@ -174,6 +174,19 @@ pub fn piece_record(list: usize, compute: bool, pso: usize, bindings: String) {
     }
 }
 
+pub fn removed_at(what: impl FnOnce() -> String) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.load(Relaxed) {
+        return;
+    }
+    let Some(d) = crate::device::device() else { return };
+    let reason = unsafe { crate::device::state(d).pc.GetDeviceRemovedReason() };
+    if reason.is_err() && !SAID.swap(true, Relaxed) {
+        let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        crate::warn(format_args!("the PC device was first seen removed right after {} (thread {thread}, frame {}): {reason:?}", what(), crate::present::PRESENTS.load(Relaxed) + 1));
+    }
+}
+
 fn removed_in_operation(compute: bool, pso: usize, bindings: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);
     if SAID.load(Relaxed) {
