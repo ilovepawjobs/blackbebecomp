@@ -78,7 +78,7 @@ impl Layout {
             let bytes = match a[0] {
                 0 => 16,
                 1 => 20,
-                2 | 105 => 12,
+                2 | 10 | 105 => 12,
                 104 => 16,
                 3 if a[1] < 16 => 16,
                 4 => 16,
@@ -90,7 +90,7 @@ impl Layout {
                 t => return Err(format!("indirect argument type {t} or its parameters are not supported")),
             };
             size = size.checked_add(bytes).ok_or("indirect signature size overflow")?;
-            if matches!(a[0], 0..=2 | 104 | 105 | 107) {
+            if matches!(a[0], 0..=2 | 10 | 104 | 105 | 107) {
                 if terminal.is_some() || k + 1 != arguments.len() {
                     return Err("an indirect launch must be the last and only launch argument".into());
                 }
@@ -172,6 +172,10 @@ impl Layout {
                             let address = word() as u64 | (word() as u64) << 32;
                             *slot = if a[0] == 102 { RootArg::Table(address) } else { RootArg::Address(address) };
                         }
+                    }
+                    10 => {
+                        let (x, y, z) = (word(), word(), word());
+                        crate::draw::dispatch_mesh(list, x, y, z, 0, 0);
                     }
                     100 => cursor += a[1] as usize,
                     101 => unsafe { crate::list::state(list) }.rec.lock().unwrap().draw.topology = word(),

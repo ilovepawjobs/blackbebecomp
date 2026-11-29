@@ -34,23 +34,55 @@ pub fn place(address: usize) -> String {
     format!("{address:#x}")
 }
 
+fn stack_readable(addr: u64, bytes: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    if addr == 0 || ((addr as i64) << 16) >> 16 != addr as i64 {
+        return false;
+    }
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let ret = unsafe {
+        VirtualQuery(
+            addr as *const std::ffi::c_void,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if ret == 0 || mbi.State != MEM_COMMIT || mbi.Protect == 0 || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+        return false;
+    }
+    let base = mbi.BaseAddress as usize;
+    let Some(end) = base.checked_add(mbi.RegionSize) else {
+        return false;
+    };
+    let a = addr as usize;
+    a >= base && a.checked_add(bytes).is_some_and(|e| e <= end)
+}
+
 fn stack(context: &CONTEXT) -> Vec<usize> {
     let mut c = *context;
     let mut out = Vec::new();
     for _ in 0..16 {
+        if c.Rip == 0 || !stack_readable(c.Rsp, 8) {
+            break;
+        }
+        let (prev_rip, prev_rsp) = (c.Rip, c.Rsp);
         let mut base = 0u64;
         unsafe {
             let entry = RtlLookupFunctionEntry(c.Rip, &mut base, std::ptr::null_mut());
             if entry.is_null() {
                 c.Rip = (c.Rsp as *const u64).read();
-                c.Rsp += 8;
-            } else {
+                c.Rsp = c.Rsp.wrapping_add(8);
+            } else if base != 0 && c.Rip >= base && stack_readable(c.Rsp, 64) {
                 let mut handler_data = std::ptr::null_mut();
                 let mut frame = 0u64;
                 RtlVirtualUnwind(0, base, c.Rip, entry, &mut c, &mut handler_data, &mut frame, std::ptr::null_mut());
+            } else {
+                break;
             }
         }
-        if c.Rip == 0 {
+        if c.Rip == 0 || (c.Rip == prev_rip && c.Rsp == prev_rsp) {
             break;
         }
         out.push(c.Rip as usize);
