@@ -584,11 +584,23 @@ pub fn texture_words(width: u64, height: u32, depth_or_array: u32, mips: u32, sa
     }
     w.set(3, 28, 4, ty);
     match ty {
-        10 => w.set(4, 0, 13, depth_or_array.max(1) - 1),
+        10 => {
+            let n = if size == u32::MAX { depth_or_array.saturating_sub(first) } else { size };
+            w.set(4, 0, 13, first + n.max(1) - 1);
+            w.set(4, 16, 14, first);
+        }
         12 | 13 | 15 => {
             let n = if size == u32::MAX { depth_or_array.saturating_sub(first) } else { size };
             w.set(4, 0, 13, first + n.max(1) - 1);
-            w.set(4, 16, 13, first);
+            w.set(4, 16, 14, first);
+        }
+        8 | 9 | 14 => {
+            w.set(4, 0, 13, 0);
+            w.set(4, 16, 14, 0);
+        }
+        11 => {
+            w.set(4, 0, 13, depth_or_array.max(6) - 1);
+            w.set(4, 16, 14, 0);
         }
         _ => {}
     }
@@ -722,7 +734,7 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                         5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(w, h, da, mips, samples, 13, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
                         6 => Ok(texture_words(w, h, da, mips, samples, 14, 0, 1, 0, 1)),
                         7 => { let t = v.Anonymous.Texture2DMSArray; Ok(texture_words(w, h, da, mips, samples, 15, 0, 1, t.FirstArraySlice, t.ArraySize)) }
-                        8 => { let t = v.Anonymous.Texture3D; Ok(texture_words(w, h, da, mips, samples, 10, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                        8 => { let t = v.Anonymous.Texture3D; Ok(texture_words(w, h, da, mips, samples, 10, t.MostDetailedMip, t.MipLevels, 0, da)) }
                         9 => { let t = v.Anonymous.TextureCube; Ok(texture_words(w, h, da, mips, samples, 11, t.MostDetailedMip, t.MipLevels, 0, 1)) }
                         d => Err(format!("the console words of a shader resource view of dimension {d} are not written yet")),
                     },
@@ -737,9 +749,8 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                         5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(w, h, da, mips, samples, 13, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
                         8 => {
                             let t = v.Anonymous.Texture3D;
-                            let mut x = texture_words(w, h, da, mips, samples, 10, t.MipSlice, 1, 0, 1);
-                            x.known[4] = 0;
-                            Ok(x)
+                            let mip_depth = (da >> t.MipSlice.min(31)).max(1);
+                            Ok(texture_words(w, h, mip_depth, mips, samples, 10, t.MipSlice, 1, t.FirstWSlice, t.WSize))
                         }
                         d => Err(format!("the console words of an unordered access view of dimension {d} are not written yet")),
                     },

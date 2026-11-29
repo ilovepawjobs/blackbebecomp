@@ -1573,7 +1573,7 @@ impl Tx {
                 ("S_BFE_U32", S::Const(c)) if matches!(sa, S::TgSize) && (c & 31) >= 20 && (c & 31) + ((c >> 16) & 0x7F) <= 25 => format!("bb_bfe(((bb_gidx / {w}u) & 31u), {}u, {}u)", (c & 31) - 20, (c >> 16) & 0x7F),
                 _ => return err(format!("{} on TG_SIZE with {other:?} (only bits [11:0] are written)", i.name)),
             };
-            if d >= 106 {
+            if d >= 108 {
                 return err(format!("{} into special register {d} is not written yet", i.name));
             }
             self.line(format!("s{d} = {e};"));
@@ -1586,7 +1586,7 @@ impl Tx {
             return Ok(());
         }
         if let ("S_OR_B32", S::User(k), S::Const(c)) | ("S_OR_B32", S::Const(c), S::User(k)) = (i.name, &sa, &sb) {
-            if c & 0xFFFF == 0 && d < 106 {
+            if c & 0xFFFF == 0 && d < 108 {
                 let v = format!("bb_user({k}) | {c}u");
                 self.user_dwords = self.user_dwords.max(*k as u32 + 1);
                 self.line(format!("scc = ({v}) != 0u ? 1u : 0u;"));
@@ -1596,7 +1596,7 @@ impl Tx {
         }
         if let (S::Const(x), S::Const(y)) = (&sa, &sb) {
             if let Some((v, scc)) = const_sop2(i.name, *x, *y) {
-                if d >= 106 {
+                if d >= 108 {
                     return err(format!("{} into special register {d} is not written yet", i.name));
                 }
                 self.sset(d, S::Const(v));
@@ -1643,7 +1643,7 @@ impl Tx {
             "S_LSHL3_ADD_U32" => format!("({x} << 3u) + {y}"),
             _ => format!("({x} << 4u) + {y}"),
         };
-        if d >= 106 {
+        if d >= 108 {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
         let t = format!("t{}", i.at);
@@ -1723,6 +1723,9 @@ impl Tx {
     fn sop1(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(22, 16);
         let a = i.src(7, 0);
+        if matches!(i.name, "S_BCNT1_I32_B32" | "S_FF1_I32_B32" | "S_FLBIT_I32_B32") && self.is_mask(a) {
+            return self.mask_count(i);
+        }
         let sa = self.sval(a);
         if matches!(sa, S::DescDerived) || matches!(&sa, S::Desc { index, table, .. } if is_run(index) || !matches!(**table, S::Table(_))) {
             self.sset(d, S::DescDerived);
@@ -1736,7 +1739,7 @@ impl Tx {
                 if self.h37_brev_const(i.name, d, v) {
                     return Ok(());
                 }
-                if d >= 106 {
+                if d >= 108 {
                     return err(format!("{} into special register {d} is not written yet", i.name));
                 }
                 self.sset(d, S::Const(v));
@@ -1757,7 +1760,7 @@ impl Tx {
             "S_SEXT_I32_I16" => format!("uint(int({x} << 16u) >> 16)"),
             _ => format!("uint(abs(int({x})))"),
         };
-        if d >= 106 {
+        if d >= 108 {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
         self.line(format!("s{d} = {e};"));
@@ -1928,7 +1931,8 @@ impl Tx {
                 if dmask >> ch & 1 == 1 {
                     comps.push(if d16 {
                         let v = self.vgpr(vdata + k / 2);
-                        if k % 2 == 0 { format!("f16tof32({v} & 0xFFFFu)") } else { format!("f16tof32({v} >> 16)") }
+                        let lane = if k % 2 == 0 { format!("({v} & 0xFFFFu)") } else { format!("({v} >> 16)") };
+                        format!("(bb_stride({r}) == 0u ? f16tof32({lane}) : (bb_stride({r}) == 1u ? asfloat({lane}) : asfloat(uint(int({lane} << 16u) >> 16u))))")
                     } else {
                         format!("asfloat({})", self.vgpr(vdata + k))
                     });
@@ -2093,6 +2097,29 @@ impl Tx {
         r
     }
 
+    fn mask_id_of(&self, o: Operand) -> Option<u32> {
+        match o {
+            Operand::VccLo => if let S::Mask(id) = self.s[106] { Some(id) } else { None },
+            Operand::Sgpr(n) => if let S::Mask(id) = self.s[n as usize] { Some(id) } else { None },
+            Operand::ExecLo => if self.masked { self.ex_id } else { None },
+            _ => None,
+        }
+    }
+
+    fn cndmask_within(&self, i: &Instr, g: u32) -> bool {
+        if i.name != "V_CNDMASK_B32" {
+            return false;
+        }
+        let (a, d, mask, a_mod) = match i.format {
+            Format::Vop2 => (i.src(8, 0), i.bits(24, 17), Operand::VccLo, false),
+            _ => (i.src(40, 32), i.bits(7, 0), i.src(58, 50), i.bits(8, 8) != 0 || i.bits(61, 61) != 0),
+        };
+        if a_mod || a != Operand::Vgpr(d as u8) {
+            return false;
+        }
+        self.mask_id_of(mask).is_some_and(|id| id == g || self.mask_within(id, g) || self.mfacts[id as usize].lies_within(g))
+    }
+
     fn lane_checks(&mut self, i: &Instr) -> Result<(), Error> {
         let gated = self.lane_op(i) || i.format == Format::Exp;
         if gated {
@@ -2101,11 +2128,11 @@ impl Tx {
             }
             let f = self.exec_facts();
             let masked = self.masked;
-            if let Some(g) = self.guards.iter().find(|g| !(masked && (f.lies_within(**g) || self.ex_within(**g)))) {
+            if let Some(g) = self.guards.iter().find(|g| !(masked && (f.lies_within(**g) || self.ex_within(**g))) && !self.cndmask_within(i, **g)) {
                 let ex = if masked { self.ex_id.map(|e| format!("lm{e}")).unwrap_or("?".into()) } else { "every lane".into() };
                 return err(format!("{} runs in lanes outside lm{g}, which a branch on some lane of it may have left (EXEC {ex}): not written yet", i.name));
             }
-            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a)))) {
+            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a))) && !self.cndmask_within(i, *a)) {
                 return err(format!("{} runs in lanes outside lm{a} after a jump forward taken when no lane of it is on: not written yet", i.name));
             }
             if !(masked && f.none) {
@@ -3151,6 +3178,10 @@ impl Tx {
             Some(r) => r.starts_with("F32_"),
             None => sign == Some(31),
         };
+        let dest_f16 = match i.name.strip_prefix("V_CVT_") {
+            Some(r) => r.starts_with("F16_"),
+            None => sign == Some(15),
+        };
         let mods = |x: String, abs: bool, neg: bool| -> Result<String, Error> {
             if !abs && !neg {
                 return Ok(x);
@@ -3178,7 +3209,7 @@ impl Tx {
             self.line(format!("uint sb{at} = {b};"));
         }
         if !vopc {
-            if i.bits(47, 46) != 0 && !dest_f32 {
+            if i.bits(47, 46) != 0 && !dest_f32 && !dest_f16 {
                 return err(format!("{} SDWA with an output modifier is not written yet", i.name));
             }
             self.line(format!("uint sd{at} = 0u;"));
@@ -3218,17 +3249,29 @@ impl Tx {
         }
         let d = i.bits(24, 17);
         let clamp = i.bits(45, 45) == 1;
-        let scaled = match i.bits(47, 46) {
-            1 => format!("asuint(2.0f * asfloat(sd{at}))"),
-            2 => format!("asuint(4.0f * asfloat(sd{at}))"),
-            3 => format!("asuint(0.5f * asfloat(sd{at}))"),
-            _ => format!("sd{at}"),
+        let scaled = if dest_f16 {
+            match i.bits(47, 46) {
+                1 => format!("f32tof16(2.0f * f16tof32(sd{at} & 0xFFFFu))"),
+                2 => format!("f32tof16(4.0f * f16tof32(sd{at} & 0xFFFFu))"),
+                3 => format!("f32tof16(0.5f * f16tof32(sd{at} & 0xFFFFu))"),
+                _ => format!("sd{at}"),
+            }
+        } else {
+            match i.bits(47, 46) {
+                1 => format!("asuint(2.0f * asfloat(sd{at}))"),
+                2 => format!("asuint(4.0f * asfloat(sd{at}))"),
+                3 => format!("asuint(0.5f * asfloat(sd{at}))"),
+                _ => format!("sd{at}"),
+            }
         };
         let r = if clamp {
-            if !dest_f32 {
+            if dest_f32 {
+                format!("asuint(saturate(asfloat({scaled})))")
+            } else if dest_f16 {
+                format!("f32tof16(saturate(f16tof32({scaled} & 0xFFFFu)))")
+            } else {
                 return err(format!("{} SDWA with clamp is not written yet", i.name));
             }
-            format!("asuint(saturate(asfloat({scaled})))")
         } else {
             scaled
         };
@@ -4878,9 +4921,12 @@ impl Tx {
         let body = match dim {
             0 => 1,
             1 | 4 => 2,
-            2 | 5 => 3,
+            2 | 3 | 5 => 3,
             d => return err(format!("{} of dimension {d} is not written yet", i.name)),
         };
+        if dim == 3 && (grad || gather) {
+            return err(format!("{} of dimension {dim} is not written yet", i.name));
+        }
         let gdims = if matches!(dim, 4 | 5) { body - 1 } else { body };
         if gather && !matches!(dim, 1 | 5) {
             return err(format!("{} of dimension {dim} is not written yet", i.name));
@@ -4903,6 +4949,7 @@ impl Tx {
         let vecn = |n: u32, parts: Vec<String>| format!("{}({})", ["float", "float2", "float3"][n as usize - 1], parts.join(", "));
         let coords: Vec<String> = (before..before + body).map(|k| comp(self, k)).collect();
         let c = vecn(body, coords);
+        let c = if dim == 3 { format!("bb_cube_dir({c})") } else { c };
         let t = self.table_texture(srsrc, dim, d16)?;
         let samp: Vec<S> = (0..4).map(|k| self.s[(ssamp + k) as usize].clone()).collect();
         let sm = self.sampler_kind(&samp, cmp)?;
@@ -5025,7 +5072,7 @@ impl Tx {
 }
 
 const C_OPS: &[&str] = &[
-    "V_MAD_F32", "V_MAC_F32", "V_MADAK_F32", "V_PACK_B32_F16", "S_BARRIER", "V_BFM_B32", "V_FFBL_B32", "V_FFBH_U32", "V_CUBEID_F32", "V_CUBESC_F32", "V_CUBETC_F32", "V_CUBEMA_F32", "V_LDEXP_F32",
+    "V_MAD_F32", "V_MAC_F32", "V_MADAK_F32", "V_PACK_B32_F16", "S_BARRIER", "V_BFM_B32", "V_FFBL_B32", "V_FFBH_U32", "V_FFBH_I32", "V_CUBEID_F32", "V_CUBESC_F32", "V_CUBETC_F32", "V_CUBEMA_F32", "V_LDEXP_F32",
     "V_ADD_F16", "V_SUB_F16", "V_SUBREV_F16", "V_MUL_F16", "V_MAX_F16", "V_MIN_F16", "V_RCP_F16", "V_PK_MUL_F16", "V_PK_ADD_F16", "V_PK_MAX_F16", "V_PK_MIN_F16",
     "S_SETREG_IMM32_B32", "S_LSHL_B64", "S_LSHR_B64", "S_ASHR_I64", "S_BCNT1_I32_B64", "S_FF1_I32_B64", "S_FLBIT_I32_B64",
     "V_BCNT_U32_B32", "S_BITSET0_B32", "IMAGE_LOAD_MIP", "V_XAD_U32", "V_ALIGNBIT_B32", "S_CMOVK_I32", "S_ABSDIFF_I32",
@@ -5042,7 +5089,7 @@ impl Tx {
 
     fn step_c(&mut self, i: &Instr) -> Result<(), Error> {
         match i.name {
-            "V_BFM_B32" | "V_FFBL_B32" | "V_FFBH_U32" => {
+            "V_BFM_B32" | "V_FFBL_B32" | "V_FFBH_U32" | "V_FFBH_I32" => {
                 let (a, b, _, d) = self.vop_srcs(i);
                 let x = self.u(a)?;
                 let e = match i.name {
@@ -5051,6 +5098,11 @@ impl Tx {
                         format!("((1u << ({x} & 31u)) - 1u) << ({y} & 31u)")
                     }
                     "V_FFBL_B32" => format!("firstbitlow({x})"),
+                    "V_FFBH_I32" => {
+                        let t = format!("f{}", i.at);
+                        self.line(format!("uint {t} = int({x}) < 0 ? ~({x}) : ({x});"));
+                        format!("({t} == 0u ? 0xFFFFFFFFu : 31u - firstbithigh({t}))")
+                    }
                     _ => format!("({x} == 0u ? 0xFFFFFFFFu : 31u - firstbithigh({x}))"),
                 };
                 let v = self.vgpr(d);
@@ -5285,7 +5337,7 @@ impl Tx {
             "S_LSHL_B64" | "S_LSHR_B64" | "S_ASHR_I64" | "S_BCNT1_I32_B64" | "S_FF1_I32_B64" | "S_FLBIT_I32_B64" => {
                 let src = i.src(7, 0);
                 if self.is_mask(src) {
-                    if matches!(i.name, "S_BCNT1_I32_B64" | "S_FF1_I32_B64") {
+                    if matches!(i.name, "S_BCNT1_I32_B64" | "S_FF1_I32_B64" | "S_FLBIT_I32_B64") {
                         return self.mask_count(i);
                     }
                     return err(format!("{} on a lane mask is not written yet", i.name));
@@ -5569,12 +5621,52 @@ impl Tx {
                 }
             })
             .collect();
-        self.line(format!("bb_typed_store(r{r}, {a}, bb_stride({r}) >> 16, uint4({}), {n}u);", comps.join(", ")));
+        self.line(format!("bb_typed_store(r{r}, {a}, bb_stride({r}) >> 16, uint4({}), {n}u, {});", comps.join(", "), if d16 { "true" } else { "false" }));
         Ok(())
     }
 
     fn ds(&mut self, i: &Instr) -> Result<(), Error> {
-        if matches!(i.name, "DS_SWIZZLE_B32" | "DS_PERMUTE_B32" | "DS_BPERMUTE_B32" | "DS_APPEND" | "DS_CONSUME" | "DS_ORDERED_COUNT") || i.name.starts_with("DS_GWS_") {
+        let (off0, off1) = (i.bits(7, 0), i.bits(15, 8));
+        let off = off1 << 8 | off0;
+        let (addr, d0, d1, vdst) = (i.bits(39, 32), i.bits(47, 40), i.bits(55, 48), i.bits(63, 56));
+        if i.name == "DS_SWIZZLE_B32" {
+            self.pc_lanes("DS_SWIZZLE_B32")?;
+            let src = self.vgpr(addr);
+            let vd = self.vgpr(vdst);
+            let t = format!("sw{}", i.at);
+            let sl = if off & 0x8000 != 0 {
+                format!("bb_pcl(((bb_gidx & 31u) & ~3u) | (({off}u >> ((bb_gidx & 3u) * 2u)) & 3u))")
+            } else {
+                let (and_m, or_m, xor_m) = (off & 0x1F, (off >> 5) & 0x1F, (off >> 10) & 0x1F);
+                format!("bb_pcl((((bb_gidx & 31u) & {and_m}u) | {or_m}u) ^ {xor_m}u)")
+            };
+            let ex = if self.masked { "bb_ex" } else { "true" };
+            self.line(format!("uint {t}l = {sl};"));
+            self.line(format!("uint {t}e = WaveReadLaneAt({ex} ? 1u : 0u, {t}l);"));
+            self.line(format!("uint {t}v = WaveReadLaneAt({src}, {t}l);"));
+            self.line(format!("{vd} = {t}e != 0u ? {t}v : 0u;"));
+            if let Some(u) = self.uniform.get_mut(vdst as usize) {
+                *u = false;
+            }
+            return Ok(());
+        }
+        if i.name == "DS_BPERMUTE_B32" {
+            self.pc_lanes("DS_BPERMUTE_B32")?;
+            let a = self.vgpr(addr);
+            let src = self.vgpr(d0);
+            let vd = self.vgpr(vdst);
+            let ex = if self.masked { "bb_ex" } else { "true" };
+            let t = format!("bp{}", i.at);
+            self.line(format!("uint {t}l = bb_pcl((({a} + {off}u) >> 2u) & 31u);"));
+            self.line(format!("uint {t}e = WaveReadLaneAt({ex} ? 1u : 0u, {t}l);"));
+            self.line(format!("uint {t}v = WaveReadLaneAt({src}, {t}l);"));
+            self.line(format!("{vd} = {t}e != 0u ? {t}v : 0u;"));
+            if let Some(u) = self.uniform.get_mut(vdst as usize) {
+                *u = false;
+            }
+            return Ok(());
+        }
+        if matches!(i.name, "DS_PERMUTE_B32" | "DS_APPEND" | "DS_CONSUME" | "DS_ORDERED_COUNT") || i.name.starts_with("DS_GWS_") {
             return err(format!("{} (a cross-lane or wave counter operation) is not written yet", i.name));
         }
         if self.stage != Stage::Compute {
@@ -5587,9 +5679,6 @@ impl Tx {
             return err(format!("{} in a shader with no LDS (COMPUTE_PGM_RSRC2.LDS_SIZE 0)", i.name));
         }
         self.lds_used = true;
-        let (off0, off1) = (i.bits(7, 0), i.bits(15, 8));
-        let off = off1 << 8 | off0;
-        let (addr, d0, d1, vdst) = (i.bits(39, 32), i.bits(47, 40), i.bits(55, 48), i.bits(63, 56));
         let a = self.vgpr(addr);
         let t = format!("l{}", i.at);
         let non_uniform = |tx: &mut Tx, first: u32, n: u32| {
@@ -5969,13 +6058,20 @@ pub fn translate_exports(stage: Stage, code: &[Instr], user: &[(u8, u8)], export
 }
 
 pub fn translate_exports_wave(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Option<Exports>, ps_wave32: Option<bool>) -> Result<Translation, Error> {
+    let ps32 = stage == Stage::Pixel && ps_wave32 == Some(true);
     let chain = || {
         let first = exports_tx(stage, code, user, exports, false);
         let r = match first {
-            Err(e) if stage == Stage::Pixel && ps_wave32 == Some(true) => exports_tx(stage, code, user, exports, true).map_err(|e2| if e2.0 == e.0 { e } else { e2 }),
+            Err(e) if ps32 => exports_tx(stage, code, user, exports, true).map_err(|e2| if e2.0 == e.0 { e } else { e2 }),
             r => r,
         };
-        h4::aon_retry(r, stage == Stage::Pixel && ps_wave32 == Some(true), || exports_tx_opts(stage, code, user, exports, true, true))
+        let r = h4::aon_retry(r, ps32, || exports_tx_opts(stage, code, user, exports, true, true, false));
+        match r {
+            Err(e) if ps32 => exports_tx_opts(stage, code, user, exports, true, false, true)
+                .or_else(|_| exports_tx_opts(stage, code, user, exports, true, true, true))
+                .map_err(|e2| if e2.0 == e.0 { e } else { e2 }),
+            r => r,
+        }
     };
     let h6 = || h6::retry(chain(), chain);
     let h9 = || h9::retry(h6(), h6);
@@ -5983,10 +6079,10 @@ pub fn translate_exports_wave(stage: Stage, code: &[Instr], user: &[(u8, u8)], e
 }
 
 fn exports_tx(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Option<Exports>, wave32: bool) -> Result<Translation, Error> {
-    exports_tx_opts(stage, code, user, exports, wave32, false)
+    exports_tx_opts(stage, code, user, exports, wave32, false, false)
 }
 
-fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Option<Exports>, wave32: bool, aon: bool) -> Result<Translation, Error> {
+fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Option<Exports>, wave32: bool, aon: bool, wave_branches: bool) -> Result<Translation, Error> {
     let mut s = vec![S::Unknown; 128];
     if stage == Stage::Vertex {
         s[0] = S::VbTable(false);
@@ -6022,6 +6118,7 @@ fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Opt
     tx.h4.aon = aon;
     tx.vgprs = entry.loads.iter().map(|(v, _)| v + 1).max().unwrap_or(0);
     tx.h30 = entry;
+    tx.wave_branches = wave_branches;
     run(tx, code)
 }
 
@@ -6139,46 +6236,67 @@ fn typed_hlsl() -> String {
 fn typed_rw_hlsl() -> String {
     let mut h = typed_hlsl().replace("bb_typed(ByteAddressBuffer b", "bb_typed(RWByteAddressBuffer b");
     h.push_str("void bb_store16(RWByteAddressBuffer b, uint a, uint v) { uint s = (a & 2u) * 8u, m = 0xFFFFu << s, o = b.Load(a & ~3u); [loop] for (;;) { uint p; b.InterlockedCompareExchange(a & ~3u, o, (o & ~m) | ((v << s) & m), p); if (p == o) break; o = p; } }\n");
-    let mut wide: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let mut half: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    h.push_str("void bb_store8(RWByteAddressBuffer b, uint a, uint v) { uint s = (a & 3u) * 8u, m = 0xFFu << s, o = b.Load(a & ~3u); [loop] for (;;) { uint p; b.InterlockedCompareExchange(a & ~3u, o, (o & ~m) | ((v << s) & m), p); if (p == o) break; o = p; } }
-");
+    let mut wide_f: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut wide_u: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut wide_s: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut half_f: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut half_u: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut half_s: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    h.push_str("void bb_store8(RWByteAddressBuffer b, uint a, uint v) { uint s = (a & 3u) * 8u, m = 0xFFu << s, o = b.Load(a & ~3u); [loop] for (;;) { uint p; b.InterlockedCompareExchange(a & ~3u, o, (o & ~m) | ((v << s) & m), p); if (p == o) break; o = p; } }\n");
     let mut byte: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for f in 0..=132u32 {
         let Some((comps, false)) = vertex_format(f) else { continue };
-        if comps.iter().all(|c| c.1 == 32 && matches!(c.2, 'f' | 'U' | 'S')) {
-            wide.entry(comps.len()).or_default().push(format!("case {f}u:"));
-        } else if comps.iter().all(|c| c.1 == 16 && matches!(c.2, 'h' | 'U' | 'S')) {
-            half.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        if comps.iter().all(|c| c.1 == 32 && c.2 == 'f') {
+            wide_f.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        } else if comps.iter().all(|c| c.1 == 32 && c.2 == 'U') {
+            wide_u.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        } else if comps.iter().all(|c| c.1 == 32 && c.2 == 'S') {
+            wide_s.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        } else if comps.iter().all(|c| c.1 == 16 && c.2 == 'h') {
+            half_f.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        } else if comps.iter().all(|c| c.1 == 16 && c.2 == 'U') {
+            half_u.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        } else if comps.iter().all(|c| c.1 == 16 && c.2 == 'S') {
+            half_s.entry(comps.len()).or_default().push(format!("case {f}u:"));
         } else if comps.iter().all(|c| c.1 == 8 && c.2 == 'U') {
             byte.entry(comps.len()).or_default().push(format!("case {f}u:"));
         }
     }
     let mut cases = String::new();
-    for (m, fs) in &wide {
-        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) b.Store(a + 4u * k, v[k]); return; }}\n", fs.join(" ")));
+    for (m, fs) in &wide_f {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? v[k] : (k == 3u ? 0x3F800000u : 0u); b.Store(a + 4u * k, x); }} return; }}\n", fs.join(" ")));
     }
-    for (m, fs) in &half {
-        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) bb_store16(b, a + 2u * k, min(v[k], 0xFFFFu)); return; }}\n", fs.join(" ")));
+    for (m, fs) in &wide_u {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? v[k] : (k == 3u ? 1u : 0u); b.Store(a + 4u * k, x); }} return; }}\n", fs.join(" ")));
+    }
+    for (m, fs) in &wide_s {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? (d16 ? uint(int(v[k] << 16u) >> 16u) : v[k]) : (k == 3u ? 1u : 0u); b.Store(a + 4u * k, x); }} return; }}\n", fs.join(" ")));
+    }
+    for (m, fs) in &half_f {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? (d16 ? v[k] : f32tof16(asfloat(v[k]))) : (k == 3u ? 0x3C00u : 0u); bb_store16(b, a + 2u * k, x); }} return; }}\n", fs.join(" ")));
+    }
+    for (m, fs) in &half_u {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? min(v[k], 0xFFFFu) : (k == 3u ? 1u : 0u); bb_store16(b, a + 2u * k, x); }} return; }}\n", fs.join(" ")));
+    }
+    for (m, fs) in &half_s {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? (d16 ? v[k] : uint(clamp(int(v[k]), -32768, 32767)) & 0xFFFFu) : (k == 3u ? 1u : 0u); bb_store16(b, a + 2u * k, x); }} return; }}\n", fs.join(" ")));
     }
     for (m, fs) in &byte {
-        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) bb_store8(b, a + k, v[k]); return; }}
-", fs.join(" ")));
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < {m}u; k++) {{ uint x = k < n ? min(v[k], 0xFFu) : (k == 3u ? 1u : 0u); bb_store8(b, a + k, x); }} return; }}\n", fs.join(" ")));
     }
-    h.push_str(&format!("void bb_typed_store(RWByteAddressBuffer b, uint a, uint f, uint4 v, uint n) {{\n    switch (f) {{\n{cases}    default: return;\n    }}\n}}\n"));
+    h.push_str(&format!("void bb_typed_store(RWByteAddressBuffer b, uint a, uint f, uint4 v, uint n, bool d16) {{\n    switch (f) {{\n{cases}    default: return;\n    }}\n}}\n"));
     h
 }
 
 pub fn typed_store_ok(f: u32, stores: u16) -> bool {
     let Some((comps, bgra)) = vertex_format(f) else { return false };
-    let m = comps.len() as u32;
     let narrow_ok = stores & 0x100 == 0 || narrow_stores_saturate();
-    let byte_ok = stores & 0x300 == 0;
+    let byte_ok = stores & 0x300 == 0 || narrow_stores_saturate();
     (0..8u32).filter(|b| stores >> b & 1 == 1).all(|b| {
-        let (n, d16) = (b % 4 + 1, b >= 4);
+        let d16 = b >= 4;
         let same = |bits: u32, kinds: &[char]| comps.iter().all(|c| c.1 == bits && kinds.contains(&c.2));
-        let fits = (byte_ok && same(8, &['U'])) || if d16 { same(16, &['h', 'U', 'S']) || same(32, &['U']) } else { same(32, &['f', 'U', 'S']) || (narrow_ok && same(16, &['U'])) };
-        !bgra && m <= n && fits
+        let fits = (byte_ok && same(8, &['U'])) || if d16 { same(16, &['h', 'U', 'S']) || same(32, &['U', 'S']) } else { same(32, &['f', 'U', 'S']) || same(16, &['h']) || (narrow_ok && same(16, &['U', 'S'])) };
+        !bgra && fits
     })
 }
 
@@ -6466,7 +6584,7 @@ fn emit(tx: Tx) -> Translation {
             Resource::TableTyped { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableBuffer { .. } | Resource::VertexBuffer { .. } | Resource::RootBuffer { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableTexture { dim, .. } => {
-                let shape = match dim { 0 => "1D", 2 => "3D", 4 => "1DArray", 5 => "2DArray", _ => "2D" };
+                let shape = match dim { 0 => "1D", 2 => "3D", 3 => "Cube", 4 => "1DArray", 5 => "2DArray", _ => "2D" };
                 writeln!(decl, "    Texture{shape}<float4> r{k} = ResourceDescriptorHeap[{idx}];")
             }
             Resource::StaticSampler(_) | Resource::TableSampler { .. } => writeln!(decl, "    SamplerState r{k} = SamplerDescriptorHeap[{idx}];"),
@@ -6550,7 +6668,7 @@ fn hlsl_type(r: &Resource) -> String {
     match r {
         Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::RootRwBuffer { .. } => "RWByteAddressBuffer".into(),
         Resource::TableTyped { .. } | Resource::TableBuffer { .. } | Resource::VertexBuffer { .. } | Resource::RootBuffer { .. } | Resource::TableWords { .. } => "ByteAddressBuffer".into(),
-        Resource::TableTexture { dim, .. } => format!("Texture{}<float4>", if *dim == 3 { "2D" } else { tex(*dim) }),
+        Resource::TableTexture { dim, .. } => format!("Texture{}<float4>", tex(*dim)),
         Resource::StaticSampler(_) | Resource::TableSampler { .. } => "SamplerState".into(),
         Resource::StaticSamplerCmp(_) | Resource::TableSamplerCmp { .. } => "SamplerComparisonState".into(),
         Resource::TableImage { dim, uav, .. } => format!("{}Texture{}<float4>", if *uav { "RW" } else { "" }, tex(*dim)),
@@ -6689,6 +6807,9 @@ impl Translation {
         }
         let _ = writeln!(h, "uint bb_f16_rtz(float x) {{ uint h = f32tof16(x) & 0xFFFFu; float r = f16tof32(h); if (!isnan(x) && abs(r) > abs(x)) h -= 1u; return h; }}");
         let _ = writeln!(h, "uint bb_pkrtz(float a, float b) {{ return bb_f16_rtz(a) | (bb_f16_rtz(b) << 16); }}");
+        if self.body.contains("bb_cube_dir(") {
+            let _ = writeln!(h, "float3 bb_cube_dir(float3 stf) {{ float a = 2.0f * (stf.x - 1.5f), b = 2.0f * (stf.y - 1.5f); uint f = uint(floor(stf.z)) % 6u; if (f == 0u) return float3(1.0f, -b, -a); if (f == 1u) return float3(-1.0f, -b, a); if (f == 2u) return float3(a, 1.0f, b); if (f == 3u) return float3(a, -1.0f, -b); if (f == 4u) return float3(a, -b, 1.0f); return float3(-a, -b, -1.0f); }}");
+        }
         if self.body.contains("bb_fma16(") {
             let _ = writeln!(h, "{}", h10::FMA16_HLSL);
         }
@@ -6745,14 +6866,19 @@ impl Translation {
                 }
                 let [x, y, z] = self.numthreads;
                 let threads = x * y * z;
-                let pairs = self.wave_lanes && self.body.contains("bb_x2(");
+                let perm64 = self.wave_lanes && self.body.contains("bb_p64(");
+                let pairs = (self.wave_lanes && self.body.contains("bb_x2(")) || perm64;
                 if pairs {
                     let _ = writeln!(h, "groupshared uint bb_xw[{}];\ngroupshared uint bb_xbad;", 2 * threads.div_ceil(32));
                     let _ = writeln!(h, "uint4 bb_x2(uint g, uint a, uint b) {{ GroupMemoryBarrierWithGroupSync(); uint w = g >> 5; if (WaveIsFirstLane()) {{ bb_xw[2u * w] = a; bb_xw[2u * w + 1u] = b; }} GroupMemoryBarrierWithGroupSync(); uint p = (w & ~1u) * 2u; return uint4(bb_xw[p], bb_xw[p + 1u], bb_xw[p + 2u], bb_xw[p + 3u]); }}");
                 }
-                let (lmap, lballot) = (self.wave_lanes && self.body.contains("bb_pcl("), self.wave_lanes && self.body.contains("bb_ballot("));
+                let (lmap, lballot) = (self.wave_lanes && self.body.contains("bb_pcl("), (self.wave_lanes && self.body.contains("bb_ballot(")) || perm64);
                 if self.wave_lanes {
                     h.push_str(&wave::lane_decls(lmap, lballot));
+                    if perm64 {
+                        let _ = writeln!(h, "groupshared uint bb_pm[{threads}];\ngroupshared uint bb_pe[{}];", threads.div_ceil(32));
+                        let _ = writeln!(h, "uint bb_p64(uint g, uint v, bool ex, uint lane) {{ GroupMemoryBarrierWithGroupSync(); bb_pm[g] = v; if (WaveIsFirstLane()) bb_pe[g >> 5] = bb_ballot(ex); GroupMemoryBarrierWithGroupSync(); uint sl = lane & 63u; uint b = g & ~63u; uint r = ((bb_pe[(b + sl) >> 5] >> (sl & 31u)) & 1u) != 0u ? bb_pm[b + sl] : 0u; GroupMemoryBarrierWithGroupSync(); return r; }}");
+                    }
                     h.push_str("[WaveSize(32)]\n");
                 }
                 let _ = writeln!(h, "[numthreads({x}, {y}, {z})]\nvoid main(uint3 bb_gid : SV_GroupID, uint3 bb_tid : SV_GroupThreadID, uint bb_gidx : SV_GroupIndex) {{\n{}{}    uint m0 = 0u;", self.decl, self.regs);
@@ -7422,10 +7548,10 @@ mod h3_tests {
         for (f, s) in [(62, 0x10), (62, 0x80), (62, 0x08), (62, 0x01), (50, 0x20), (30, 0x08), (30, 0x80), (57, 0x208), (12, 0x208), (42, 0x308), (42, 0x210)] {
             assert!(typed_store_ok(f, s), "{f} {s:#x}");
         }
-        for (f, s) in [(62, 0x210), (62, 0x280), (62, 0x308), (62, 0x208), (30, 0x201), (30, 0x04), (50, 0x10), (61, 0x10), (63, 0x10), (64, 0x10), (28, 0x08)] {
-            assert!(!typed_store_ok(f, s), "{f} {s:#x}");
+        for (f, s) in [(62, 0x210), (62, 0x280), (62, 0x308), (62, 0x208), (30, 0x201), (30, 0x04), (50, 0x10), (43, 0x10), (43, 0x80), (10, 0x04), (10, 0x304), (10, 0x08), (14, 0x08)] {
+            assert!(typed_store_ok(f, s), "{f} {s:#x}");
         }
-        for (f, s) in [(41, 0x10), (43, 0x10), (62, 0x108), (10, 0x04), (12, 0x10), (12, 0x04), (10, 0x08), (14, 0x08), (2, 0x104)] {
+        for (f, s) in [(61, 0x10), (63, 0x10), (64, 0x10), (28, 0x08), (41, 0x10)] {
             assert!(!typed_store_ok(f, s), "{f} {s:#x}");
         }
         for (f, s) in [(12, 0x108), (57, 0x108), (12, 0x308)] {
@@ -7528,7 +7654,7 @@ mod h1_tests {
         t.runs = 1;
         t.resources = vec![
             Resource::TableBuffer { user: 0, offset: 96, index },
-            Resource::TableTexture { user: 0, offset: 96, index, dim: 1 },
+            Resource::TableTexture { user: 0, offset: 96, index, dim: 1, d16: false },
             Resource::TableImage { user: 0, offset: 96, index, dim: 1, uav: true, d16: false },
             Resource::TableSampler { user: 0, offset: 96, index },
             Resource::TableSamplerCmp { user: 0, offset: 96, index },
@@ -7539,11 +7665,12 @@ mod h1_tests {
             Resource::TableWords { user: 0, offset: 96, index },
         ];
         let h = t.dynamic_hlsl();
-        assert_eq!(h.matches("uint a = bb_dyn0 + 96u;").count(), t.resources.len(), "{h}");
-        assert_eq!(h.matches("bb_dynh0 + (a < bb_dyn0 ? 1u : 0u)").count(), t.resources.len());
-        for k in 0..t.resources.len() {
+        assert_eq!(h.matches("uint a = bb_dyn0 + 96u;").count(), 9, "{h}");
+        assert_eq!(h.matches("bb_dynh0 + (a < bb_dyn0 ? 1u : 0u)").count(), 9);
+        for k in 0..9 {
             assert!(h.contains(&format!("#define r{k} bb_rf{k}()")));
         }
+        assert!(h.contains("uint bb_rw9(uint i)"));
     }
 
     #[test]

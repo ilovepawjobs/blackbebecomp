@@ -1413,6 +1413,10 @@ fn dxgi_integer(f: u32) -> bool {
     matches!(f, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
 }
 
+fn dxgi_signed_integer(f: u32) -> bool {
+    matches!(f, 4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64)
+}
+
 fn topology_type(t: u32) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
     match t {
         1 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
@@ -1740,7 +1744,7 @@ pub fn gpu_written(r: *mut Header) -> bool {
 
 fn wanted_dim(r: &Resource) -> Option<u32> {
     match r {
-        Resource::TableTexture { dim, .. } => Some(match dim { 0 => 2, 2 => 8, 4 => 3, 5 => 5, _ => 4 }),
+        Resource::TableTexture { dim, .. } => Some(match dim { 0 => 2, 2 => 8, 3 => 9, 4 => 3, 5 => 5, _ => 4 }),
         Resource::TableImage { dim, .. } => Some(match dim { 0 => 2, 1 => 4, 2 => 8, 3 => 9, 4 => 3, _ => 5 }),
         _ => None,
     }
@@ -2144,6 +2148,7 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
             if kind != want {
                 return Err(format!("an image used as {} holds a descriptor of kind {kind}", if *uav { "unordered access" } else { "a shader resource" }));
             }
+            let mut d16_mode = 0u32;
             if *uav {
                 if let Some(r) = crate::descriptors::uav_resource(number) {
                     pc.note_gpu_write(r);
@@ -2157,7 +2162,7 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                             return Err(format!("the image written has no unordered access on the PC (console flags {:#x}, format {}, {}x{}x{}; PC format {}; view format {view_format})", d1.flags, d1.format, d1.width, d1.height, d1.depth_or_array_size, pcf.Format.0));
                         }
                         if *d16 && dxgi_integer(d1.format) {
-                            return Err(format!("a 16-bit image store into DXGI format {} (an integer format) is not written yet", d1.format));
+                            d16_mode = if dxgi_signed_integer(d1.format) { 2 } else { 1 };
                         }
                         UAVS.with(|u| u.borrow_mut().push(pc_res));
                     }
@@ -2169,7 +2174,7 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
             if *d16 && !*uav {
                 d16_view_ok(kind, number)?;
             }
-            Ok((i, 0))
+            Ok((i, d16_mode))
         }
     }
 }
@@ -2682,11 +2687,11 @@ pub static BIG_VIEWS: Mutex<Option<HashMap<(u64, u64), u64>>> = Mutex::new(None)
 pub static NULL_BUFFER_READS: AtomicU64 = AtomicU64::new(0);
 pub static NULL_BUFFER_WRITES: AtomicU64 = AtomicU64::new(0);
 
-fn null_views_on(t: &Translation) -> bool {
+fn null_views_on(_t: &Translation) -> bool {
     static MODE: OnceLock<Option<bool>> = OnceLock::new();
     match *MODE.get_or_init(|| std::env::var("BLACKBEBE_NULL_VIEWS").ok().map(|v| v.trim() != "0")) {
         Some(on) => on,
-        None => t.stage != translate::Stage::Compute,
+        None => true,
     }
 }
 

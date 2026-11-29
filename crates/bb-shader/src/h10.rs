@@ -58,6 +58,29 @@ impl Tx {
                 self.line(format!("{v} = ({v} & 0xFFFF0000u) | {h};"));
                 Ok(true)
             }
+            "V_PK_FMAC_F16" => {
+                let d = i.bits(24, 17);
+                let src0 = i.src(8, 0);
+                let src1 = Operand::Vgpr(i.bits(16, 9) as u8);
+                let v = self.vgpr(d);
+                let half_of = |tx: &mut Tx, o: Operand, hi: bool| -> Result<String, Error> {
+                    match o {
+                        Operand::Float(f) => Ok(format!("float({f:?})")),
+                        Operand::Int(0) => Ok("0.0f".into()),
+                        Operand::Vgpr(_) | Operand::Sgpr(_) | Operand::Literal(_) => {
+                            let u = tx.u(o)?;
+                            Ok(if hi { format!("f16tof32({u} >> 16)") } else { format!("f16tof32({u} & 0xFFFFu)") })
+                        }
+                        _ => err(format!("V_PK_FMAC_F16 with operand {o:?} is not written yet")),
+                    }
+                };
+                let (a0, a1) = (half_of(self, src0, false)?, half_of(self, src0, true)?);
+                let (b0, b1) = (half_of(self, src1, false)?, half_of(self, src1, true)?);
+                let lo = self.to_f16(&format!("bb_fma16({a0}, {b0}, f16tof32({v} & 0xFFFFu))"))?;
+                let hi = self.to_f16(&format!("bb_fma16({a1}, {b1}, f16tof32({v} >> 16))"))?;
+                self.line(format!("{v} = {lo} | ({hi} << 16);"));
+                Ok(true)
+            }
             "V_PK_FMA_F16" => {
                 let srcs = [i.src(40, 32), i.src(49, 41), i.src(58, 50)];
                 for o in srcs {

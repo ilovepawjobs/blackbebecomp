@@ -297,7 +297,7 @@ mod tests {
         };
         let s = stores(&sample);
         assert_eq!(s, 0x208, "XYZW, every component limited to 16 bits");
-        assert!(!typed_store_ok(62, s) && !typed_store_ok(30, s));
+        assert_eq!(typed_store_ok(62, s) && typed_store_ok(30, s), super::translate::narrow_stores_saturate());
         assert!(typed_store_ok(12, s) && typed_store_ok(57, s) && typed_store_ok(42, s));
         let mut plain: Vec<u32> = sample[..8].to_vec();
         plain.push(0x7E000304);

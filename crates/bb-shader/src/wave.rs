@@ -18,7 +18,7 @@ impl Tx {
         format!("(bb_gidx % {}u)", self.wave_width())
     }
 
-    fn pc_lanes(&mut self, what: &str) -> Result<(), Error> {
+    pub(super) fn pc_lanes(&mut self, what: &str) -> Result<(), Error> {
         if self.stage != Stage::Compute {
             return err(format!("{what} outside a compute shader is not written yet"));
         }
@@ -222,6 +222,8 @@ impl Tx {
             if i.name.starts_with("S_BCNT1") {
                 self.line(format!("s{d} = countbits({r}.x) + countbits({r}.z);"));
                 self.line(format!("scc = s{d} != 0u ? 1u : 0u;"));
+            } else if i.name.starts_with("S_FLBIT") {
+                self.line(format!("s{d} = {r}.z != 0u ? 31u - firstbithigh({r}.z) : ({r}.x != 0u ? 63u - firstbithigh({r}.x) : 0xFFFFFFFFu);"));
             } else {
                 self.line(format!("s{d} = {r}.x != 0u ? firstbitlow({r}.x) : ({r}.z != 0u ? 32u + firstbitlow({r}.z) : 0xFFFFFFFFu);"));
             }
@@ -232,6 +234,10 @@ impl Tx {
         if i.name.starts_with("S_BCNT1") {
             self.line(format!("s{d} = WaveActiveCountBits({e});"));
             self.line(format!("scc = s{d} != 0u ? 1u : 0u;"));
+        } else if i.name.starts_with("S_FLBIT") {
+            let t = format!("t{}", i.at);
+            self.line(format!("uint {t} = bb_ballot({e});"));
+            self.line(format!("s{d} = {t} != 0u ? 31u - firstbithigh({t}) : 0xFFFFFFFFu;"));
         } else {
             let t = format!("t{}", i.at);
             self.line(format!("uint {t} = bb_ballot({e});"));
@@ -512,6 +518,8 @@ impl Tx {
             let Some(slot) = self.slot(v, k, true) else { return err("V_WRITELANE_B32: more spill slots than written".into()) };
             let val = match src {
                 Operand::Sgpr(n) => self.s[n as usize].clone(),
+                Operand::VccLo => self.s[106].clone(),
+                Operand::VccHi => self.s[107].clone(),
                 Operand::Int(c) => S::Const(c as u32),
                 Operand::Literal(l) => S::Const(l),
                 Operand::Float(f) => S::Const(f.to_bits()),
@@ -523,7 +531,6 @@ impl Tx {
                     self.line(format!("s{slot} = {e};"));
                     self.declare_s(slot);
                 }
-                S::Mask(_) | S::MaskHi(_) => self.sset(slot, S::Unknown),
                 other => self.sset(slot, other),
             }
         } else {
@@ -557,7 +564,7 @@ impl Tx {
 
     pub(super) fn readlane(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(7, 0);
-        if d >= 106 {
+        if d >= 106 && !matches!(d, 106 | 107) {
             return err(format!("V_READLANE_B32 into special register {d} is not written yet"));
         }
         let Operand::Vgpr(v) = i.src(40, 32) else { return err(format!("V_READLANE_B32 from {:?} is not written yet", i.src(40, 32))) };
@@ -572,12 +579,20 @@ impl Tx {
                     self.declare_s(d);
                     return Ok(());
                 }
-                S::Unknown | S::Diverged | S::Mask(_) | S::MaskHi(_) => {}
+                S::Mask(_) | S::MaskHi(_) => {
+                    let m = self.s[slot as usize].clone();
+                    self.sset(d, m);
+                    return Ok(());
+                }
+                S::Unknown | S::Diverged => {}
                 other => {
                     self.sset(d, other);
                     return Ok(());
                 }
             }
+        }
+        if d >= 108 {
+            return err(format!("V_READLANE_B32 into special register {d} is not written yet"));
         }
         if self.lanes_differ(v) {
             return err(format!("V_READLANE_B32 of v{v} lane {k:?}, whose lanes hold SGPR spills the PC keeps apart, is not written yet"));
@@ -778,7 +793,9 @@ fn brace_depth(h: &str) -> usize {
 
 impl Tx {
     pub(super) fn wave_any(&mut self, id: u32) -> String {
-        self.wave_lanes = true;
+        if self.stage == Stage::Compute {
+            self.wave_lanes = true;
+        }
         if !self.wave32 {
             let r = self.pair_post(&format!("(WaveActiveAnyTrue(lm{id}) ? 1u : 0u)"), "0u");
             return format!("(({r}.x | {r}.z) != 0u)");
@@ -865,13 +882,28 @@ fn vgpr_fields(i: &Instr) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
                     all.push((i.bits(47, 40), 5));
                 }
                 Format::Mimg => {
-                    all.push((i.bits(39, 32), mimg_addr_count(i)));
-                    all.push((i.bits(47, 40), 5));
-                    for x in i.words.iter().skip(2) {
-                        for b in 0..4 {
-                            all.push(((x >> (8 * b)) & 0xFF, 1));
+                    if i.words.len() > 2 {
+                        r.push((i.bits(39, 32), 1));
+                        for x in i.words.iter().skip(2) {
+                            for b in 0..4 {
+                                r.push(((x >> (8 * b)) & 0xFF, 1));
+                            }
                         }
+                    } else {
+                        r.push((i.bits(39, 32), mimg_addr_count(i)));
                     }
+                    let comps = if i.name.starts_with("IMAGE_GATHER4") { 4 } else { i.bits(11, 8).count_ones().max(1) };
+                    let dwords = (if i.bits(63, 63) == 1 { comps.div_ceil(2) } else { comps }) + i.bits(16, 16);
+                    let vdata = (i.bits(47, 40), dwords);
+                    if i.name.starts_with("IMAGE_STORE") {
+                        r.push(vdata);
+                    } else if i.name.starts_with("IMAGE_ATOMIC") {
+                        r.push(vdata);
+                        w.push(vdata);
+                    } else {
+                        w.push(vdata);
+                    }
+                    return (r, w);
                 }
                 Format::Ds => {
                     all.push((i.bits(39, 32), 1));
