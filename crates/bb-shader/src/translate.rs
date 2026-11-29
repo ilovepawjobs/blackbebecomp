@@ -4466,7 +4466,12 @@ impl Tx {
             let Some((comps, bgra)) = vertex_format(inp.format) else { return err(format!("vertex input format {} is not written yet", inp.format)) };
             let r = self.res(Resource::VertexBuffer { slot: inp.slot });
             let a = format!("ia{}_{k}", i.at);
-            self.line(format!("uint {a} = (vertex + bb_base_vertex) * bb_stride({r}) + {}u;", inp.offset));
+            let index = match inp.instance_step {
+                None => "(vertex + bb_base_vertex)".to_string(),
+                Some(0) => "bb_base_instance".to_string(),
+                Some(step) => format!("(bb_base_instance + instance / {step}u)"),
+            };
+            self.line(format!("uint {a} = {index} * bb_stride({r}) + {}u;", inp.offset));
             let float = comps.iter().any(|(_, _, kind)| matches!(kind, 'f' | 'h' | 'u' | 's'));
             for c in 0..4u32 {
                 if inp.mask >> c & 1 == 0 {
@@ -5812,6 +5817,7 @@ pub struct VertexInput {
     pub format: u32,
     pub slot: u32,
     pub offset: u32,
+    pub instance_step: Option<u32>,
 }
 
 pub fn translate_with_inputs(code: &[Instr], inputs: &[VertexInput]) -> Result<Translation, Error> {
@@ -6311,10 +6317,20 @@ impl Translation {
         }
         let _ = writeln!(h, "uint bb_slot(uint lo, uint hi, uint t, uint none) {{ uint4 m = bb_heap[t]; uint o = lo - m.x; uint sh = t == 0u ? 5u : 4u; if (hi != 0u || lo < m.x || (o >> sh) >= m.y) return none; if (t != 0u) return m.z + (o >> 4); ByteAddressBuffer pt = ResourceDescriptorHeap[m.w]; uint b = pt.Load((o >> 16) << 2); return b == 0xFFFFFFFFu ? none : b + ((o & 0xFFFFu) >> 5); }}");
         for (k, r) in self.resources.iter().enumerate() {
-            let (Some(Some((Src::Run(n), _))), off) = (r.table_index(), match r {
-                Resource::TableBuffer { offset, .. } | Resource::TableTexture { offset, .. } | Resource::TableImage { offset, .. } | Resource::TableSampler { offset, .. } | Resource::TableSamplerCmp { offset, .. } => *offset,
-                _ => 0,
-            }) else { continue };
+            let Some(Some((Src::Run(n), _))) = r.table_index() else { continue };
+            let off = match r {
+                Resource::TableBuffer { offset, .. }
+                | Resource::TableTexture { offset, .. }
+                | Resource::TableImage { offset, .. }
+                | Resource::TableSampler { offset, .. }
+                | Resource::TableSamplerCmp { offset, .. }
+                | Resource::TableRwBuffer { offset, .. }
+                | Resource::TableTyped { offset, .. }
+                | Resource::TableRwTyped { offset, .. }
+                | Resource::TableImageAtomic { offset, .. }
+                | Resource::TableWords { offset, .. } => *offset,
+                _ => continue,
+            };
             let (heap, t) = if r.is_sampler() { ("SamplerDescriptorHeap", 1) } else { ("ResourceDescriptorHeap", 0) };
             let none = format!("bb_index[{}][{}]", k / 4, k % 4);
             let _ = writeln!(h, "{} bb_rf{k}() {{ uint a = bb_dyn{n} + {off}u; return {heap}[NonUniformResourceIndex(bb_slot(a, bb_dynh{n} + (a < bb_dyn{n} ? 1u : 0u), {t}u, {none}))]; }}", hlsl_type(r));
@@ -6399,7 +6415,7 @@ impl Translation {
         let reg = if self.stage == Stage::Pixel { 1 } else { 0 };
         let (rr, ur) = self.table_rows();
         let heap_rows = if self.dynamic() { " uint4 bb_heap[2];" } else { "" };
-        let _ = writeln!(h, "cbuffer BbDraw : register(b{reg}, space99) {{ uint4 bb_index[{rr}]; uint4 bb_strides[{rr}]; uint4 bb_user_data[{ur}]; uint bb_base_vertex;{heap_rows} }};");
+        let _ = writeln!(h, "cbuffer BbDraw : register(b{reg}, space99) {{ uint4 bb_index[{rr}]; uint4 bb_strides[{rr}]; uint4 bb_user_data[{ur}]; uint bb_base_vertex; uint bb_base_instance;{heap_rows} }};");
         let _ = writeln!(h, "uint bb_user(uint k) {{ return bb_user_data[k >> 2][k & 3]; }}");
         let _ = writeln!(h, "uint bb_stride(uint r) {{ return bb_strides[r >> 2][r & 3]; }}");
         let _ = writeln!(h, "uint bb_bfe(uint x, uint o, uint w) {{ return w == 0u ? 0u : (w >= 32u ? x >> o : (x >> o) & ((1u << w) - 1u)); }}");
@@ -6495,7 +6511,7 @@ impl Translation {
                     let cut = h.rfind("};").unwrap_or(h.len());
                     h.insert_str(cut, &extra);
                 }
-                let _ = writeln!(h, "VsOut main(uint vertex : SV_VertexID) {{
+                let _ = writeln!(h, "VsOut main(uint vertex : SV_VertexID, uint instance : SV_InstanceID) {{
 {}{}    s2 = bb_base_vertex;
     v0 = vertex;
     uint m0 = 0u;", self.decl, self.regs);
@@ -6616,6 +6632,26 @@ mod export_tests {
         std::fs::write(&file, hlsl).unwrap();
         let out = std::process::Command::new(dxc).args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"]).arg(&file).arg("-Fo").arg(file.with_extension("dxil")).output().unwrap();
         assert!(out.status.success(), "{name}: {}\n{hlsl}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn vertex_fetch_uses_instance_rates() {
+        use super::{VertexInput, Resource, translate_with_inputs};
+        let c = code(&[0xBE84_2104, 0xF800_08CF, 0x0706_0504, 0xBF81_0000]);
+        for step in [None, Some(0), Some(1), Some(3)] {
+            let input = VertexInput { vgpr: 4, mask: 15, format: 2, slot: 2, offset: 16, instance_step: step };
+            let t = translate_with_inputs(&c, &[input]).unwrap();
+            assert_eq!(t.resources, vec![Resource::VertexBuffer { slot: 2 }]);
+            let h = t.hlsl(0);
+            let index = match step {
+                None => "(vertex + bb_base_vertex)".to_string(),
+                Some(0) => "bb_base_instance".to_string(),
+                Some(n) => format!("(bb_base_instance + instance / {n}u)"),
+            };
+            assert!(h.contains(&format!("= {index} * bb_stride(0) + 16u;")), "{h}");
+            assert!(h.contains("instance : SV_InstanceID"));
+            compiles(&h, "vs_6_6", &format!("instance_{step:?}"));
+        }
     }
 
     #[test]
@@ -7185,6 +7221,31 @@ mod h1_tests {
         let h = t.hlsl(0);
         assert!(h.contains("bb_rf0()") && h.contains("#define r0 bb_rf0()") && h.contains("uint4 bb_heap[2];") && h.contains("bb_dyn0 = "), "{h}");
         compiles(&h, "dynamic");
+    }
+
+    #[test]
+    fn dynamic_views_preserve_descriptor_offsets() {
+        let index = Some((Src::Run(0), 1));
+        let mut t = translate_compute(&code(&[0xBF81_0000]), 8 << 1, [1, 1, 1]).unwrap();
+        t.runs = 1;
+        t.resources = vec![
+            Resource::TableBuffer { user: 0, offset: 96, index },
+            Resource::TableTexture { user: 0, offset: 96, index, dim: 1 },
+            Resource::TableImage { user: 0, offset: 96, index, dim: 1, uav: true, d16: false },
+            Resource::TableSampler { user: 0, offset: 96, index },
+            Resource::TableSamplerCmp { user: 0, offset: 96, index },
+            Resource::TableRwBuffer { user: 0, offset: 96, index },
+            Resource::TableTyped { user: 0, offset: 96, index },
+            Resource::TableRwTyped { user: 0, offset: 96, index, stores: 1 },
+            Resource::TableImageAtomic { user: 0, offset: 96, index, dim: 1, wide: false },
+            Resource::TableWords { user: 0, offset: 96, index },
+        ];
+        let h = t.dynamic_hlsl();
+        assert_eq!(h.matches("uint a = bb_dyn0 + 96u;").count(), t.resources.len(), "{h}");
+        assert_eq!(h.matches("bb_dynh0 + (a < bb_dyn0 ? 1u : 0u)").count(), t.resources.len());
+        for k in 0..t.resources.len() {
+            assert!(h.contains(&format!("#define r{k} bb_rf{k}()")));
+        }
     }
 
     #[test]

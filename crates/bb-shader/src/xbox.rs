@@ -112,7 +112,7 @@ mod tests {
         assert_eq!(got, vec![("POSITION", 0, 0, 3), ("COLOR", 1, 1, 1)]);
         let (code, _) = super::isa(&b).unwrap();
         let ins = crate::decode::decode(&code).unwrap();
-        let inputs = [VertexInput { vgpr: 4, mask: 3, format: 16, slot: 0, offset: 0 }, VertexInput { vgpr: 8, mask: 1, format: 30, slot: 0, offset: 8 }];
+        let inputs = [VertexInput { vgpr: 4, mask: 3, format: 16, slot: 0, offset: 0, instance_step: None }, VertexInput { vgpr: 8, mask: 1, format: 30, slot: 0, offset: 8, instance_step: None }];
         let t = translate_with_inputs(&ins, &inputs).unwrap_or_else(|e| panic!("{}", e.0));
         let file = std::env::temp_dir().join("bb_fetch_vs.hlsl");
         std::fs::write(&file, t.hlsl(t.attributes.iter().map(|a| a + 1).max().unwrap_or(0))).unwrap();

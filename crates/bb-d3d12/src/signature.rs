@@ -59,6 +59,9 @@ fn table() -> *const usize {
 
 pub unsafe extern "system" fn create_command_signature(device: *mut Header, desc: *const SignatureDesc, root_signature: *mut Header, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     let Some(d) = (unsafe { desc.as_ref() }) else { return crate::E_INVALIDARG };
+    if d.count == 0 || d.arguments.is_null() || d.byte_stride == 0 || d.byte_stride % 4 != 0 {
+        return crate::E_INVALIDARG;
+    }
     let arguments: Vec<[u32; 4]> = if d.arguments.is_null() { Vec::new() } else { unsafe { std::slice::from_raw_parts(d.arguments, d.count as usize) }.to_vec() };
     let pc_only = arguments.iter().all(|a| a[0] < 100);
     let pc = if pc_only {
@@ -68,7 +71,8 @@ pub unsafe extern "system" fn create_command_signature(device: *mut Header, desc
             pArgumentDescs: arguments.as_ptr() as *const D3D12_INDIRECT_ARGUMENT_DESC,
             NodeMask: 0,
         };
-        let rs = if root_signature.is_null() { None } else { Some(unsafe { crate::rootsig::state(root_signature) }.pc.clone()) };
+        let needs_root = arguments.iter().any(|a| matches!(a[0], 5..=8));
+        let rs = if !needs_root || root_signature.is_null() { None } else { Some(unsafe { crate::rootsig::state(root_signature) }.pc.clone()) };
         let mut s: Option<ID3D12CommandSignature> = None;
         let r = unsafe { crate::device::state(device).pc.CreateCommandSignature(&pc_desc, rs.as_ref(), &mut s) };
         if let Err(e) = r {

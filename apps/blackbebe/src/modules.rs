@@ -169,7 +169,12 @@ pub unsafe extern "system" fn get_proc_address(handle: *mut c_void, name: *const
         ImportName::Ordinal(o) => format!("#{o}"),
     };
     let found = if let Some(i) = with(|r| r.images.iter().position(|i| i.base == h)) {
-        with(|r| r.export_of(i, &import))
+        let exported = with(|r| r.export_of(i, &import));
+        let runtime = with(|r| r.images[i].name.eq_ignore_ascii_case("xgameruntime.dll"));
+        match (&import, exported) {
+            (ImportName::Name { name, .. }, Some(real)) if runtime && name == "QueryApiImpl" => Some(crate::xuser::hook(real)),
+            _ => exported,
+        }
     } else if let Some(dll) = console_name(h) {
         crate::imports::hle_lookup(&dll, &import)
     } else {
@@ -200,6 +205,17 @@ fn load(name: &str) -> Option<usize> {
     }
     if Resolver::console(name) {
         return Some(console_handle(name));
+    }
+    if name.rsplit(['\\', '/']).next().is_some_and(|n| n.eq_ignore_ascii_case("xgameruntime.dll") || n.eq_ignore_ascii_case("xgameruntime")) {
+        if let Some(path) = std::env::var_os("BLACKBEBE_GAME_RUNTIME_DLL") {
+            use std::os::windows::ffi::OsStrExt;
+            let wide: Vec<u16> = path.encode_wide().chain([0]).collect();
+            let module = unsafe { ll::LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), ll::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | ll::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+            if !module.is_null() {
+                return Some(module as usize);
+            }
+            trace(format_args!("configured game runtime {path:?} could not be loaded: {}", unsafe { windows_sys::Win32::Foundation::GetLastError() }));
+        }
     }
     if let Some(path) = with(|r| r.shipped(name)) {
         let (base, new) = with(|r| {

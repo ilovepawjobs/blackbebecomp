@@ -2,6 +2,7 @@
 #![allow(non_snake_case)]
 
 pub mod allocator;
+mod barriers;
 pub mod census;
 pub mod common;
 pub mod descriptors;
@@ -16,6 +17,7 @@ pub mod framenotes;
 pub mod frames;
 pub mod gpupages;
 pub mod heap;
+mod indirect;
 pub mod list;
 pub mod object;
 pub mod pages;

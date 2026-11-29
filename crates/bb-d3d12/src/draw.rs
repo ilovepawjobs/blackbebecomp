@@ -991,10 +991,7 @@ fn vertex_inputs(container: &[u8], layout: &[crate::pso::InputElement]) -> Resul
             .position(|e| e.name.eq_ignore_ascii_case(&sig.name) && e.index == sig.index)
             .ok_or_else(|| format!("vertex input {}{} is not in the pipeline's input layout ({} elements)", sig.name, sig.index, layout.len()))?;
         let e = &layout[k];
-        if e.per_instance {
-            return Err(format!("per-instance vertex input {}{} is not written yet", sig.name, sig.index));
-        }
-        out.push(translate::VertexInput { vgpr: 4 + 4 * sig.register, mask: sig.mask, format: e.format, slot: e.slot, offset: offsets[k] });
+        out.push(translate::VertexInput { vgpr: 4 + 4 * sig.register, mask: sig.mask, format: e.format, slot: e.slot, offset: offsets[k], instance_step: e.per_instance.then_some(e.step) });
     }
     Ok(out)
 }
@@ -1430,7 +1427,7 @@ impl Pipeline {
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 pub static NOT_DRAWN: AtomicU64 = AtomicU64::new(0);
 
-fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, list: &crate::list::State) -> Option<u64> {
+fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, base_instance: u32, list: &crate::list::State) -> Option<u64> {
     let (rr, ur) = t.table_rows();
     let (res_n, user_n) = (rr as usize * 4, ur as usize * 4);
     let total = 2 * res_n + user_n + 4 + if t.dynamic() { 8 } else { 0 };
@@ -1471,6 +1468,7 @@ fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex:
         c[2 * res_n + k] = *u;
     }
     c[2 * res_n + user_n] = base_vertex;
+    c[2 * res_n + user_n + 1] = base_instance;
     if t.dynamic() {
         match mirror::heap_rows(pc, d, t, list) {
             Ok(rows) => c[2 * res_n + user_n + 4..].copy_from_slice(&rows),
@@ -2096,14 +2094,14 @@ fn launch(list: *mut Header, launch: Launch) {
         let dsv_format = if p.depth.is_some() { depth.as_ref().map(|x| x.2).unwrap_or(0) } else { 0 };
         let pc_pso = p.pc(&targets, d.topology, dsv_format).ok_or("the PC refused the pipeline")?;
         let user = user_data(&d);
-        let bv = if indexed { base_vertex as u32 } else { 0 };
-        let vs_c = constants(pc, &p.vs, &d, &user, bv, s).ok_or("a vertex shader resource could not be resolved")?;
-        let ps_c = constants(pc, &p.ps, &d, &user, bv, s).ok_or("a pixel shader resource could not be resolved")?;
+        let bv = if indexed { base_vertex as u32 } else { start };
+        let vs_c = constants(pc, &p.vs, &d, &user, bv, start_instance, s).ok_or("a vertex shader resource could not be resolved")?;
+        let ps_c = constants(pc, &p.ps, &d, &user, bv, start_instance, s).ok_or("a pixel shader resource could not be resolved")?;
         let mut parts: Vec<(u64, u32)> = Vec::new();
         if mesh {
             let mut first = 0;
             while first < count {
-                let c = if first == 0 { vs_c } else { constants(pc, &p.vs, &d, &user, first, s).ok_or("a mesh shader resource could not be resolved")? };
+                let c = if first == 0 { vs_c } else { constants(pc, &p.vs, &d, &user, first, 0, s).ok_or("a mesh shader resource could not be resolved")? };
                 parts.push((c, (count - first).min(MESH_GROUPS_MAX)));
                 first += MESH_GROUPS_MAX;
             }
@@ -2583,7 +2581,7 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
             }
         }
         UAVS.with(|u| u.borrow_mut().clear());
-        let c = constants(pc, &p.t, &view, &user, 0, s).ok_or("a compute resource could not be resolved")?;
+        let c = constants(pc, &p.t, &view, &user, 0, 0, s).ok_or("a compute resource could not be resolved")?;
         let mut uavs: Vec<ID3D12Resource> = UAVS.with(|u| std::mem::take(&mut *u.borrow_mut()));
         let mut seen = std::collections::HashSet::new();
         uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));

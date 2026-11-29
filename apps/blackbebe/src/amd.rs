@@ -104,8 +104,14 @@ fn note_wait(address: u64, target: u64) {
 }
 
 pub fn report(frames: u64) {
-    static LAST: std::sync::Mutex<[u64; 4]> = std::sync::Mutex::new([0; 4]);
-    let now = [CLZERO.load(Relaxed), SSE4A.load(Relaxed), MONITORX.load(Relaxed), MWAITX.load(Relaxed)];
+    static LAST: std::sync::Mutex<[u64; 5]> = std::sync::Mutex::new([0; 5]);
+    let now = [
+        CLZERO.load(Relaxed),
+        SSE4A.load(Relaxed),
+        MONITORX.load(Relaxed),
+        MWAITX.load(Relaxed),
+        crate::clwb::CLWB.load(Relaxed),
+    ];
     let d: Vec<u64> = {
         let mut last = LAST.lock().unwrap();
         let d = now.iter().zip(last.iter()).map(|(a, b)| a - b).collect();
@@ -113,11 +119,12 @@ pub fn report(frames: u64) {
         d
     };
     eprintln!(
-        "Blackbebe: AMD instruction faults over the last {frames} frames: CLZERO {}, SSE4a {}, MONITORX {}, MWAITX {} ({} sites rewritten at load)",
+        "Blackbebe: AMD instruction faults over the last {frames} frames: CLZERO {}, SSE4a {}, MONITORX {}, MWAITX {}, CLWB {} ({} sites rewritten at load)",
         d[0],
         d[1],
         d[2],
         d[3],
+        d[4],
         crate::amd_patch::PATCHED.load(Relaxed)
     );
     let mut list: Vec<(u64, Waited)> = {
@@ -149,8 +156,15 @@ pub fn report(frames: u64) {
 
 unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    if record.ExceptionCode as u32 != 0xC000_001D {
+    let code = record.ExceptionCode as u32;
+    if crate::clwb::recover_probe_fault(code, context) {
+        return CONTINUE_EXECUTION;
+    }
+    if code != 0xC000_001D {
         return CONTINUE_SEARCH;
+    }
+    if crate::clwb::handle(context) {
+        return CONTINUE_EXECUTION;
     }
     let rip = context.Rip as *const u8;
     if let Some(n) = unsafe { sse4a(rip, &mut context.Anonymous.FltSave.XmmRegisters) } {

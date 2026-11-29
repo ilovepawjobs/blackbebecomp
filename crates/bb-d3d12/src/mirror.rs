@@ -158,6 +158,7 @@ pub(super) struct SyncState {
     samplers: Vec<[u64; 2]>,
     frame: Option<u64>,
     unfilled: Vec<usize>,
+    buffer_slots: HashMap<u64, D3D12_CPU_DESCRIPTOR_HANDLE>,
     pub cpu_buffers: u64,
     pub uav_textures: u64,
     pub other: u64,
@@ -223,6 +224,7 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     let dev = unsafe { &crate::device::state(device).pc };
     let heaps = crate::heap::HEAPS.lock().unwrap();
     let alive = |base: u64, bytes: usize| heaps.iter().any(|h| h.0 == base && h.1 >= bytes);
+    let buffer_slots = std::mem::take(&mut st.buffer_slots);
     let view_bytes = m.view_slots as usize * 32;
     if alive(m.view_base, view_bytes) {
         let mem = unsafe { std::slice::from_raw_parts(m.view_base as *const u8, view_bytes) };
@@ -233,7 +235,7 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
         let start = unsafe { pc.views.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let write = |st: &mut SyncState, k: u32, base: u32| {
             let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((base + k % PAGE_SLOTS) * pc.view_size) as usize };
-            mirror_view(dev, m.view_base + k as u64 * 32, dst, st);
+            mirror_view(pc, list, dev, m.view_base + k as u64 * 32, dst, st);
         };
         for k in changed {
             let page = (k / PAGE_SLOTS) as usize;
@@ -259,6 +261,13 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
                 }
                 Some(base) => write(&mut st, k, base),
                 None => {}
+            }
+        }
+    }
+    if alive(m.view_base, view_bytes) {
+        for (slot, dst) in buffer_slots {
+            if !st.buffer_slots.contains_key(&slot) {
+                mirror_view(pc, list, dev, slot, dst, &mut st);
             }
         }
     }
@@ -298,22 +307,35 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     }
 }
 
-fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, st: &mut SyncState) {
+fn mirror_view(pc: &Pc, list: &crate::list::State, dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, st: &mut SyncState) {
     use crate::descriptors::*;
     let null = |k: u32| write_null(dev, dst, k);
     let rec = unsafe { read_record(slot) };
-    let raw = |va: u64, bytes: u64| -> bool {
-        let Some((r, start, width)) = crate::resource::buffer_object_containing(va) else { return false };
-        if !is_gpu_written(r) || (va - start) % 4 != 0 {
-            return false;
-        }
-        let Some(res) = (unsafe { crate::resource::pc_resource(r) }) else { return false };
-        let n = (bytes.min(start + width - va).next_multiple_of(4) / 4).max(1) as u32;
+    let raw = |va: u64, bytes: u64, upload: bool| -> bool {
+        let gpu = crate::resource::buffer_object_containing(va).filter(|(r, _, _)| is_gpu_written(*r));
+        let (res, offset, bytes) = match gpu {
+            Some((r, start, width)) => {
+                if (va - start) % 4 != 0 { return false; }
+                let Some(res) = (unsafe { crate::resource::pc_resource(r) }) else { return false };
+                let bytes = bytes.min(width - (va - start));
+                if bytes == 0 || bytes % 4 != 0 { return false; }
+                (res, va - start, bytes)
+            }
+            None if upload => {
+                if bytes == 0 { return false; }
+                let Some(at) = pc.upload_for(list, va, bytes) else { return false };
+                let padded = bytes.next_multiple_of(4);
+                unsafe { std::ptr::write_bytes((pc.ring_cpu as *mut u8).add((at + bytes) as usize), 0, (padded - bytes) as usize) };
+                (pc.ring.clone(), at, padded)
+            }
+            None => return false,
+        };
+        let Ok(elements) = u32::try_from(bytes / 4) else { return false };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: (va - start) / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: offset / 4, NumElements: elements, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
         };
         unsafe { dev.CreateShaderResourceView(&res, Some(&desc), dst) };
         true
@@ -322,7 +344,8 @@ fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, 
     match rec {
         Some((KIND_SRV, n)) => match buffer_view(n) {
             Some((va, bytes)) => {
-                if !raw(va, bytes) {
+                st.buffer_slots.insert(slot, dst);
+                if !raw(va, bytes, true) {
                     st.cpu_buffers += 1;
                     null(0);
                 }
@@ -343,7 +366,7 @@ fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, 
         Some((KIND_UAV, n)) => match (uav_buffer_view(n), uav_resource(n)) {
             (Some((off, bytes)), Some(r)) => {
                 let va = unsafe { crate::resource::state(r as *mut Header) }.va + off;
-                if !raw(va, bytes) {
+                if !raw(va, bytes, false) {
                     st.cpu_buffers += 1;
                     null(0);
                 }
@@ -354,7 +377,8 @@ fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, 
             }
         },
         Some((KIND_CBV, n)) => {
-            let ok = cbv(n).is_some_and(|(va, size)| raw(va, size as u64));
+            st.buffer_slots.insert(slot, dst);
+            let ok = cbv(n).is_some_and(|(va, size)| raw(va, size as u64, true));
             if !ok {
                 st.cpu_buffers += 1;
                 null(0);
@@ -608,6 +632,83 @@ pub(super) fn draw_desc_word(slot: u64, word: u8) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn cpu_buffer_mirror_reads_unaligned_views_and_zeroes_padding() {
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, crate::S_OK);
+        let device = crate::device::device().unwrap();
+        let dev = unsafe { &crate::device::state(device).pc };
+        let pc = pc().unwrap();
+        let mut memory = vec![0u8; 65536];
+        memory[3..10].copy_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]);
+        let desc = crate::resource::ResourceDesc { dimension: 1, width: 65536, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1, layout: 1, ..Default::default() };
+        let mut resource = std::ptr::null_mut::<std::ffi::c_void>();
+        assert_eq!(unsafe { crate::resource::create_placed_resource_x(device, memory.as_ptr() as u64, &desc, 0, std::ptr::null(), &crate::slots::IID_D3D12_RESOURCE, &mut resource) }, crate::S_OK);
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8_UINT, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 3, NumElements: 7, ..Default::default() } },
+        };
+        let mut record = [0u64; 4];
+        let slot = record.as_mut_ptr() as u64;
+        unsafe { crate::descriptors::create_shader_resource_view(device, resource.cast(), &srv, slot) };
+        let original = record;
+        let (source_index, _) = pc.view();
+        let (output_index, output_handle) = pc.view();
+        let buffer_desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default() };
+        let mut output: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut output) }.unwrap();
+        let output = output.unwrap();
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R32_TYPELESS, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: 64, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } } };
+        unsafe { dev.CreateUnorderedAccessView(&output, None, Some(&uav), output_handle) };
+        let root_desc = D3D12_ROOT_SIGNATURE_DESC { Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() };
+        let mut blob = None;
+        unsafe { D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None) }.unwrap();
+        let blob = blob.unwrap();
+        let root: ID3D12RootSignature = unsafe { dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())) }.unwrap();
+        let hlsl = format!("[numthreads(1,1,1)] void main() {{ ByteAddressBuffer source = ResourceDescriptorHeap[{source_index}]; RWByteAddressBuffer output = ResourceDescriptorHeap[{output_index}]; output.Store2(0, uint2(source.Load(0), source.Load(4))); }}");
+        let dxil = crate::dxc::compile(&hlsl, "cs_6_6").unwrap();
+        let pipeline_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() }, ..Default::default() };
+        let pipeline: ID3D12PipelineState = unsafe { dev.CreateComputePipelineState(&pipeline_desc) }.unwrap();
+        drop(std::mem::ManuallyDrop::into_inner(pipeline_desc.pRootSignature));
+        let queue: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        let list_desc = crate::list::ListDesc { list_type: 0, flags: 0, node_mask: 0, resource_barrier_batch_size: 0 };
+        let layout = Layout { view_base: slot, view_slots: 1, pool_first: source_index, pool_pages: 1, sampler_base: 0, sampler_slots: 0, sampler_first: 0, nulls: 0, page_table: 0, null_sampler: 0 };
+        crate::heap::HEAPS.lock().unwrap().push((slot, 32, 0));
+        let saved = std::mem::take(&mut *pc.mirror_state.lock().unwrap());
+        pc.mirror_state.lock().unwrap().page_of = vec![source_index];
+        for first_byte in [0x11, 0xAA] {
+            crate::present::PRESENTS.fetch_add(1, Relaxed);
+            memory[3] = first_byte;
+            let (ops, _allocator) = crate::list::record_indirect(list_desc, 0, DrawState::default(), |list| {
+                let list_state = unsafe { crate::list::state(list) };
+                sync(pc, &layout, list_state);
+                crate::list::with_current(list_state, |list| unsafe {
+                    list.SetDescriptorHeaps(&[Some(pc.views.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pipeline);
+                    list.ResourceBarrier(&[crate::present::barrier(&output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    list.Dispatch(1, 1, 1);
+                    list.ResourceBarrier(&[crate::present::barrier(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+                });
+            }).unwrap();
+            for op in ops {
+                match op {
+                    crate::sched::Op::Pc(list) => crate::indirect::submit(&queue, &list).unwrap(),
+                    crate::sched::Op::Refresh(items) => crate::draw::refresh(&items),
+                    _ => panic!("unexpected mirror operation"),
+                }
+            }
+            let bytes = crate::indirect::read_gpu(&queue, &output, 0, 8).unwrap();
+            assert_eq!(bytes, [first_byte, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0]);
+            assert_eq!(record, original);
+            let state = pc.mirror_state.lock().unwrap();
+            assert!(state.buffer_slots.contains_key(&slot));
+            assert_eq!(state.cpu_buffers, 0);
+        }
+        *pc.mirror_state.lock().unwrap() = saved;
+        crate::heap::HEAPS.lock().unwrap().retain(|h| h.0 != slot);
+    }
 
     #[test]
     fn console_addresses_map_to_mirror_indices_by_arithmetic() {

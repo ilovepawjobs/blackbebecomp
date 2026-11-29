@@ -37,7 +37,7 @@ mod tests {
                         let (rsrc2, nt, w32) = super::xbox::compute_info(b)?;
                         super::translate::translate_compute_wave(&ins, rsrc2, nt, w32, true).map_err(|e| e.0)
                     } else if kind == "vs" && ins.iter().any(|i| i.name == "S_SWAPPC_B64") {
-                        let inputs = [super::translate::VertexInput { vgpr: 4, mask: 3, format: 16, slot: 0, offset: 0 }, super::translate::VertexInput { vgpr: 8, mask: 1, format: 42, slot: 0, offset: 8 }];
+                        let inputs = [super::translate::VertexInput { vgpr: 4, mask: 3, format: 16, slot: 0, offset: 0, instance_step: None }, super::translate::VertexInput { vgpr: 8, mask: 1, format: 42, slot: 0, offset: 8, instance_step: None }];
                         super::translate::translate_with_inputs(&ins, &inputs).map_err(|e| e.0)
                     } else {
                         translate(st, &ins, &[]).map_err(|e| e.0)

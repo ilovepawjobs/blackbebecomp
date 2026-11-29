@@ -300,6 +300,7 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
         map_view(at, len, v)?;
         r.pieces.insert(at, Piece { len, view: Some(v) });
     }
+    let coalesce = located.len() >= 256;
     let mut i = 0;
     let mut placeholder_start = va;
     while i < located.len() {
@@ -307,7 +308,7 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
         while j < located.len()
             && match (located[i], located[j - 1], located[j]) {
                 (None, _, None) => true,
-                (Some(_), _, Some(_)) => false,
+                (Some(_), Some((s1, o1)), Some((s2, o2))) if coalesce && s1 == s2 && o2 == o1 + KB64 as u64 => true,
                 _ => false,
             }
         {

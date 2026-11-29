@@ -12,7 +12,11 @@ fn load() -> Result<(), String> {
             let dir = std::env::var("BLACKBEBE_DXC_DIR").unwrap_or_else(|_| SDK.to_owned());
             for dll in ["dxil.dll", "dxcompiler.dll"] {
                 let path = HSTRING::from(format!("{dir}\\{dll}"));
-                if unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(&path) }.is_err() {
+                if unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(&path) }.is_ok() {
+                    continue;
+                }
+                let bare = HSTRING::from(dll);
+                if unsafe { windows::Win32::System::LibraryLoader::LoadLibraryW(&bare) }.is_err() {
                     return Err(format!("{dll} not found in {dir} (the Windows SDK's shader compiler)"));
                 }
             }

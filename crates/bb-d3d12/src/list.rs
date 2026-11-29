@@ -216,10 +216,10 @@ unsafe extern "system" fn resource_barrier(_this: *mut Header, _count: u32, _bar
     0
 }
 
-unsafe extern "system" fn resource_barrier_x(_this: *mut Header, _count: u32, _barriers: *const c_void, _flags: u32, actions: *mut u64) {
+unsafe extern "system" fn resource_barrier_x(_this: *mut Header, _count: u32, _barriers: *const c_void, _flags: u32, actions: *mut crate::barriers::SummaryActions) {
     BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !actions.is_null() {
-        unsafe { actions.write(0) };
+        unsafe { actions.write(crate::barriers::SummaryActions::default()) };
     }
 }
 
@@ -231,7 +231,7 @@ pub fn push(this: *mut Header, op: Op) {
     if let Some(c) = r.current.take() {
         let mut open = std::mem::take(&mut r.open_queries);
         if close_piece_with(&c, &mut open).is_ok() {
-            r.ops.push(Op::Pc(c));
+            r.push_piece(c);
         }
     }
     r.ops.push(op);
@@ -436,8 +436,17 @@ unsafe extern "system" fn dispatch_mesh_x(this: *mut Header, x: u32, flags: u64,
     census_draw(this, false);
     crate::draw::dispatch_mesh(this, x, 1, 1, flags, payload);
 }
-unsafe extern "system" fn execute_indirect(this: *mut Header, _sig: *mut Header, _max: u32, _args: *mut Header, _ao: u64, _count: *mut Header, _co: u64) {
-    census_draw(this, false);
+unsafe extern "system" fn execute_indirect(this: *mut Header, sig: *mut Header, max: u32, args: *mut Header, ao: u64, count: *mut Header, co: u64) {
+    if max == 0 {
+        return;
+    }
+    match unsafe { crate::indirect::Call::capture(this, sig, max, args, ao, count, co) } {
+        Ok(call) => {
+            census_draw(this, call.compute());
+            push(this, Op::Indirect(std::sync::Arc::new(call)));
+        }
+        Err(why) => crate::warn(format_args!("ExecuteIndirect: {why}")),
+    }
 }
 
 fn graphics_table() -> *const usize {
@@ -600,3 +609,42 @@ pub unsafe extern "system" fn execute_command_lists_2x(queue: *mut Header, count
 }
 
 pub static SUBMITTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+
+pub(crate) fn record_indirect(desc: ListDesc, pso: usize, draw: crate::draw::DrawState, record: impl FnOnce(*mut Header)) -> Result<(Vec<Op>, ID3D12CommandAllocator), String> {
+    let device = crate::device::device().ok_or("no device")?;
+    let allocator: ID3D12CommandAllocator = unsafe { crate::device::state(device).pc.CreateCommandAllocator(crate::queue::pc_type(desc.list_type)) }.map_err(|e| e.to_string())?;
+    let piece = new_piece(desc.list_type, &allocator).ok_or("no indirect recording piece")?;
+    let object = object::new_object(graphics_table(), SIZE);
+    let s = State { desc, rec: Mutex::new(Recording { allocator: allocator.clone(), console_allocator: 0, current: Some(piece), ops: Vec::new(), pso, draw, refresh: Vec::new(), open_queries: Vec::new() }) };
+    unsafe {
+        ((object as *mut u8).add(TYPE_AT) as *mut u32).write(desc.list_type);
+        ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s)));
+    }
+    record(object);
+    let hr = unsafe { close(object) };
+    let ops = std::mem::take(&mut unsafe { state(object) }.rec.lock().unwrap().ops);
+    unsafe { destroy(object) };
+    if hr != S_OK {
+        return Err(format!("closing indirect commands failed: {hr:#x}"));
+    }
+    Ok((ops, allocator))
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    #[test]
+    fn barrier_summary_initializes_all_output_fields() {
+        use crate::barriers::{SummaryActions, SyncParams};
+        #[repr(C)]
+        struct Output {
+            summary: SummaryActions,
+            guard: u64,
+        }
+        let sync = SyncParams { flags: u32::MAX, control: u32::MAX, address: u64::MAX, bytes: u64::MAX };
+        let mut output = Output { summary: SummaryActions { bottom: sync, top: sync, supplemental: u32::MAX }, guard: 0x1234_5678_9ABC_DEF0 };
+        unsafe { super::resource_barrier_x(std::ptr::null_mut(), 0, std::ptr::null(), 0, &mut output.summary) };
+        assert_eq!(output.summary, SummaryActions::default());
+        assert_eq!(output.guard, 0x1234_5678_9ABC_DEF0);
+    }
+}

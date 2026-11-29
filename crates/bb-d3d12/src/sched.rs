@@ -12,6 +12,7 @@ pub enum Value {
 #[derive(Clone)]
 pub enum Op {
     Pc(ID3D12GraphicsCommandList),
+    Indirect(std::sync::Arc<crate::indirect::Call>),
     Write { address: u64, value: Value, bytes: u8 },
     Wait { address: u64, func: u32, reference: u64, mask: u64, bytes: u8 },
     Refresh(Vec<(u64, u64, usize)>),
@@ -189,6 +190,13 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
                 for op in ops {
                     match op {
                         Op::Pc(l) => pending.push(Some(windows::core::Interface::cast(&l).expect("a PC command list"))),
+                        Op::Indirect(call) => {
+                            flush(&mut pending);
+                            drain(&mut submitted);
+                            if let Err(why) = call.execute(&queue) {
+                                crate::warn(format_args!("ExecuteIndirect: {why}"));
+                            }
+                        }
                         Op::Refresh(items) => crate::draw::refresh(&items),
                         Op::Copy { dst, src, bytes } => {
                             flush(&mut pending);

@@ -2,6 +2,7 @@
 mod amd;
 mod amd_patch;
 mod apitrace;
+mod clwb;
 mod sampler;
 mod crash;
 mod files;

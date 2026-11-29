@@ -100,7 +100,14 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         crate::apitrace::dump();
         bb_xmem::physical::report_aliases();
-        eprintln!("Blackbebe:   AMD instructions carried out so far: CLZERO {}, SSE4a {}, MONITORX {}, MWAITX {}", crate::amd::CLZERO.load(Relaxed), crate::amd::SSE4A.load(Relaxed), crate::amd::MONITORX.load(Relaxed), crate::amd::MWAITX.load(Relaxed));
+        eprintln!(
+            "Blackbebe:   AMD instructions carried out so far: CLZERO {}, SSE4a {}, MONITORX {}, MWAITX {}, CLWB {}",
+            crate::amd::CLZERO.load(Relaxed),
+            crate::amd::SSE4A.load(Relaxed),
+            crate::amd::MONITORX.load(Relaxed),
+            crate::amd::MWAITX.load(Relaxed),
+            crate::clwb::CLWB.load(Relaxed),
+        );
         eprintln!(
             "Blackbebe:   rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} r8 {:#x} r9 {:#x} r12 {:#x}",
             context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.R8, context.R9, context.R12
