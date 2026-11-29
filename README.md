@@ -99,4 +99,5 @@ Keyboard controls and the first window-close handling were contributed by @aiden
 
 ## License
 
-MIT. See `LICENSE`.
+GPL-3.0-only (GNU General Public License, version 3). See `LICENSE`. Earlier snapshots and the first outside
+contributions were under the MIT license; see `NOTICE`.
