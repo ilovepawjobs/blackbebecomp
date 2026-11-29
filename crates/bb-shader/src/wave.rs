@@ -948,7 +948,7 @@ mod tests {
     fn pixel(words: &[u32]) -> Result<String, String> {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let ins = crate::decode::decode(&bytes).map_err(|e| e.what)?;
-        translate(Stage::Pixel, &ins, &[]).map(|t| t.hlsl(0)).map_err(|e| e.0)
+        crate::translate::translate_exports(Stage::Pixel, &ins, &[], Some(crate::translate::Exports { vs_out_cntl: 0, z_format: 0, db_shader_control: 0x10, ps_input_ena: Some(0) })).map(|t| t.hlsl(0)).map_err(|e| e.0)
     }
 
     fn compiles(name: &str, hlsl: &str, profile: &str) {

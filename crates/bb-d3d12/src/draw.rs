@@ -470,6 +470,9 @@ impl Pc {
     fn upload_aligned(&self, va: u64, bytes: u64, align: u64) -> Option<u64> {
         let _t = crate::timing::timed(crate::timing::UPLOAD);
         crate::timing::UPLOAD_BYTES.fetch_add(bytes, Relaxed);
+        if bb_xmem::watch::enabled() {
+            crate::watched::RING[usize::from(bb_xmem::watch::covers(va as usize))].fetch_add(bytes, Relaxed);
+        }
         let len = bytes.next_multiple_of(256).max(256);
         if len > RING / 4 {
             return None;
@@ -824,56 +827,22 @@ impl Pc {
                 }
                 v
             };
-            map.insert((va, bytes), Arc::new(Mutex::new(Resident { copies, page_hash: Vec::new(), page_ver: Vec::new(), hashed: u64::MAX })));
+            map.insert((va, bytes), Arc::new(Mutex::new(Resident { copies, versions: Default::default(), hashed: u64::MAX })));
             RESIDENT_BYTES.fetch_add(bytes * RESIDENT_COPIES as u64, Relaxed);
         }
         let view = map.get(&(va, bytes)).unwrap().clone();
         drop(g);
         let mut rg = view.lock().unwrap();
         let r = &mut *rg;
-        let page = crate::gpupages::PAGE;
-        let first = va - va % page;
-        let chunks = ((va + bytes - first).div_ceil(page)) as usize;
-        let chunk = |k: usize| {
-            let a = (first + k as u64 * page).max(va);
-            let b = (first + (k as u64 + 1) * page).min(va + bytes);
-            (a, b - a)
-        };
-        let source = |a: u64, n: u64| -> Option<u64> { crate::gpupages::translate(a).filter(|&c| c + n <= crate::gpupages::readable_until(c, n)) };
         if r.hashed != frame {
             let t = std::time::Instant::now();
-            r.page_hash.resize(chunks, u64::MAX);
-            r.page_ver.resize(chunks, 0);
-            for k in 0..chunks {
-                let (a, n) = chunk(k);
-                let h = match source(a, n) {
-                    Some(c) => unsafe { fingerprint(c as *const u8, n as usize) },
-                    None => 0x5A5A_5A5A_5A5A_5A5A,
-                };
-                if h != r.page_hash[k] {
-                    r.page_hash[k] = h;
-                    r.page_ver[k] += 1;
-                }
-            }
+            r.versions.update(va, bytes);
             r.hashed = frame;
             RESIDENT_HASH_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         }
         let (res, cpu, held) = &mut r.copies[copy];
-        held.resize(chunks, 0);
-        for k in 0..chunks {
-            if held[k] != r.page_ver[k] {
-                let (a, n) = chunk(k);
-                let dst = (*cpu as u64 + (a - va)) as *mut u8;
-                unsafe {
-                    match source(a, n) {
-                        Some(c) => std::ptr::copy_nonoverlapping(c as *const u8, dst, n as usize),
-                        None => std::ptr::write_bytes(dst, 0, n as usize),
-                    }
-                }
-                RESIDENT_COPIED.fetch_add(n, Relaxed);
-                held[k] = r.page_ver[k];
-            }
-        }
+        let copied = unsafe { r.versions.bring(va, bytes, *cpu as *mut u8, held) };
+        RESIDENT_COPIED.fetch_add(copied, Relaxed);
         let res = res.clone();
         drop(rg);
         self.raw_view_of(&res, 0, bytes, false).map(|v| v.0)
@@ -1185,7 +1154,7 @@ fn build(pso: usize) -> Result<Pipeline, String> {
         return Err(format!("a serialized pipeline's sample mask word (packet dword 60) is {:#x}: a sample mask other than all samples is not written yet", w[60]));
     }
     let container_exports = match &ps_registers {
-        Some(Ok(r)) => Some(translate::Exports { vs_out_cntl: 0, z_format: r.z_format, db_shader_control: r.db_shader_control }),
+        Some(Ok(r)) => Some(translate::Exports { vs_out_cntl: 0, z_format: r.z_format, db_shader_control: r.db_shader_control, ps_input_ena: Some(r.ps_input_addr) }),
         _ => None,
     };
     let exports = match &packet {
@@ -2336,6 +2305,20 @@ fn launch(list: *mut Header, launch: Launch) {
         let r = s.rec.lock().unwrap();
         (r.pso, r.draw.clone())
     };
+    if !mesh && crate::framenotes::on() {
+        let (va, size, stride) = d.vertex_buffers[0];
+        let mut first = String::new();
+        if !indexed && count <= 6 && va != 0 && stride >= 8 && size as u64 >= (start as u64 + count as u64) * stride as u64 {
+            for k in 0..count.min(4) as u64 {
+                let at = va + (start as u64 + k) * stride as u64;
+                if crate::gpupages::readable_until(at, 8) >= at + 8 {
+                    let p = unsafe { std::slice::from_raw_parts(at as *const f32, 2) };
+                    first += &format!(" ({}, {})", p[0], p[1]);
+                }
+            }
+        }
+        crate::framenotes::note(format!("draw-state pipeline {pso:#x}: topology {} {} count {count} instances {instances} start {start} base {base_vertex}; first vertices' first two floats:{first}", d.topology, if indexed { "indexed" } else { "plain" }));
+    }
     static LOGGED: AtomicU32 = AtomicU32::new(0);
     if !mesh && LOGGED.fetch_add(1, Relaxed) < 12 {
         crate::warn(format_args!(
@@ -2684,8 +2667,7 @@ const RESIDENT_BUDGET: u64 = 6 << 30;
 
 struct Resident {
     copies: Vec<(ID3D12Resource, usize, Vec<u64>)>,
-    page_hash: Vec<u64>,
-    page_ver: Vec<u64>,
+    versions: crate::watched::Versions,
     hashed: u64,
 }
 
@@ -3093,6 +3075,24 @@ fn caller_module() -> String {
     }
 }
 
+pub fn caller_addresses(want: usize) -> Vec<usize> {
+    let mut frames = [std::ptr::null_mut(); 24];
+    let mut out = Vec::new();
+    unsafe {
+        let n = windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace(1, 24, frames.as_mut_ptr(), std::ptr::null_mut()) as usize;
+        let mut own = std::ptr::null_mut();
+        windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(0x4 | 0x2, caller_addresses as *const () as *const u16, &mut own);
+        for f in &frames[..n] {
+            let mut m = std::ptr::null_mut();
+            let found = windows_sys::Win32::System::LibraryLoader::GetModuleHandleExW(0x4 | 0x2, *f as *const u16, &mut m) != 0;
+            if !(found && m == own) && out.len() < want {
+                out.push(*f as usize);
+            }
+        }
+    }
+    out
+}
+
 static GPU_TEXTURES: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
 
 fn is_gpu_texture(r: usize) -> bool {
@@ -3483,6 +3483,23 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
         Ok(()) => {
             COPIES.fetch_add(1, Relaxed);
             crate::diagnose::removed_at(|| format!("recording CopyTextureRegion (destination type {} format {} {}x{}x{} at {x},{y},{z}; source type {} format {} {}x{}x{}; box {:?})", dst.ty, dst.format, dst.width, dst.height, dst.depth, src.ty, src.format, src.width, src.height, src.depth, src_box.map(|b| (b.left, b.top, b.front, b.right, b.bottom, b.back))));
+            if let Some((_, offset, bytes, title)) = &back_to_title {
+                static SEEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+                let key = (*title, *bytes);
+                let mut seen = SEEN.lock().unwrap();
+                if !seen.contains(&key) && seen.len() < 32 {
+                    seen.push(key);
+                    let sd = unsafe { crate::resource::state(src.resource).desc };
+                    crate::warn(format_args!("a texture copy into the title's buffer: source {}x{}x{} format {}, {bytes} bytes at buffer offset {offset} = title address {title:#x}, frame {}; callers {:x?}", sd.width, sd.height, sd.depth_or_array_size, sd.format, crate::present::PRESENTS.load(Relaxed), caller_addresses(8)));
+                }
+            }
+            if back_to_title.is_some() && !crate::query::copy_back("textures") {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !SAID.swap(true, Relaxed) {
+                    crate::warn(format_args!("texture copies into the title's buffers are not copied back to its memory (BLACKBEBE_COPY_BACK=1 or =textures turns it on)"));
+                }
+                back_to_title = None;
+            }
             if let Some((pc_buffer, offset, bytes, title)) = back_to_title {
                 if let Some(rb) = crate::query::read_back_buffer(bytes) {
                     let recorded = crate::list::with_current(s, |l| unsafe {
@@ -3670,7 +3687,7 @@ pub fn dispatch_x(list: *mut Header, x: u32, y: u32, z: u32, flags: u32) {
 
 pub static PARTIAL_GROUPS: AtomicU64 = AtomicU64::new(0);
 
-unsafe fn fingerprint(p: *const u8, len: usize) -> u64 {
+pub(crate) unsafe fn fingerprint(p: *const u8, len: usize) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut lanes = [K, K.rotate_left(17), K.rotate_left(31), K.rotate_left(47)];
     let words = len / 8;

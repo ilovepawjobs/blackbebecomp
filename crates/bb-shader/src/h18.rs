@@ -67,7 +67,7 @@ mod tests {
     }
 
     fn ps(w: &[u32]) -> Result<String, String> {
-        translate_exports_wave(Stage::Pixel, &decode(w), &[], None, Some(true)).map(|t| t.hlsl(0)).map_err(|e| e.0)
+        translate_exports_wave(Stage::Pixel, &decode(w), &[], Some(crate::translate::Exports { vs_out_cntl: 0, z_format: 0, db_shader_control: 0x10, ps_input_ena: Some(0) }), Some(true)).map(|t| t.hlsl(0)).map_err(|e| e.0)
     }
 
     const SAVED: [u32; 9] = [
@@ -108,7 +108,7 @@ mod tests {
 
     #[test]
     fn wave64_copies_stay_refused() {
-        let e = translate_exports_wave(Stage::Pixel, &decode(&SAVED[..8]), &[], None, Some(false)).map(|_| ()).expect_err("translated");
+        let e = translate_exports_wave(Stage::Pixel, &decode(&SAVED[..8]), &[], Some(crate::translate::Exports { vs_out_cntl: 0, z_format: 0, db_shader_control: 0x10, ps_input_ena: Some(0) }), Some(false)).map(|_| ()).expect_err("translated");
         assert!(e.0.contains("holds Unknown"), "{}", e.0);
     }
 }

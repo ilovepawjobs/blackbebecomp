@@ -79,7 +79,6 @@ static void write_error(const wchar_t *text) {
             len -= written;
         }
     } else {
-        // All callers pass short literals, MAX_PATH paths, or a 1024-character message.
         char utf8[4096];
         int bytes = WideCharToMultiByte(CP_UTF8, 0, text, (int)len, utf8, sizeof(utf8), NULL, NULL);
         if (bytes <= 0) return;
@@ -95,7 +94,6 @@ static void write_error(const wchar_t *text) {
 static void report_error(const wchar_t *operation, const wchar_t *path, DWORD error) {
     wchar_t message[1024];
     wchar_t code[64];
-    // Ignore inserts: system messages may require arguments we do not have.
     DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
                              NULL, error, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), message, 1024, NULL);
     while (n > 0 && (message[n - 1] == L'\r' || message[n - 1] == L'\n')) message[--n] = 0;

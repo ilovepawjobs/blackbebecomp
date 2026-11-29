@@ -1,7 +1,7 @@
 # blackbebecomp (BBC)
 
-**Nothing works yet.** This is an early, broken work in progress. You cannot play anything with it. If you came
-here hoping to run a game, there is nothing for you here today.
+**Nothing playable yet.** This is an early, broken work in progress. You cannot play anything with it. If you
+came here hoping to run a game, there is nothing for you here today.
 
 ## What this is
 
@@ -18,27 +18,28 @@ No game is named here and no game files are in this repository.
 
 ## Honest status
 
+It is still not playable. You cannot play anything with it.
+
 What it does today:
 
 - Loads the title's executable and runs it from its entry point into its render loop.
-- Start screens, menus, the intro video and the title's own interface text draw.
-- Renders part of the 3D scene into its internal buffers (measured with frame captures), but see below: it does
-  not reach the screen.
+- Start screens, menus, the intro video, the loading screen and the title's own interface text draw.
+- A picture of the 3D scene now reaches the screen, but it is badly wrong (see below).
+- Saving works: the title's own autosaves and settings are written and read back.
 - Keyboard input as a virtual controller (off by default, see below).
 
 What does not work:
 
-- **Gameplay is still a black screen.** The cause found so far: the last full-screen pass that puts the scene
-  on the screen writes black, because the shader translator does not yet give pixel shaders their built-in
-  inputs (such as the pixel's own position). That is being fixed. Even with it fixed the scene has holes.
-- About a third of the title's shader pipelines do not translate yet (about 19,400 of 28,139 do). Every draw or
-  compute job whose shader does not translate, or whose resources cannot be bound, is skipped, so geometry and
-  effects are missing.
-- Saving does not work: the title reports that it could not autosave.
-- Several graphics interface calls are missing or only just written and barely tested in a real run.
-- No ray tracing.
-- Audio is partial.
-- It is slow (single-digit to low double-digit frames per second) and it can lose the graphics device or hang.
+- **The 3D picture is broken.** The frame is cut along the screen's diagonal (a rectangle pass is drawn as one
+  triangle; cause found, fix in progress), brightness is wrong, and most of the scene's geometry and shading
+  is missing.
+- About 29 % of the title's shader pipelines do not translate yet (20,050 of 28,139 do). Every draw or compute
+  job whose shader does not translate, or whose resources cannot be bound, is skipped. A translated shader is
+  not yet a verified one.
+- It is very slow: 3 to 14 frames per second in the scene. The cost is in moving the title's buffers to the
+  graphics card every frame; that work has only started.
+- No ray tracing. Audio is partial.
+- It can lose the graphics device or hang.
 - It has only been run on one PC with one NVIDIA card. Nothing else is tested.
 
 There are no releases, and there is no date for when any of this will work.
@@ -90,12 +91,15 @@ These are for finding out why the picture is wrong; none of them makes it right.
 - Frame notes: on selected frames every draw, compute job and texture copy is written to a text file, made or
   skipped, with what it read and wrote, plus sampled pixel values of the textures involved
   (`BLACKBEBE_FRAME_NOTES`, `BLACKBEBE_PROBE`, folder `BLACKBEBE_RUNS_DIR`).
-- `BLACKBEBE_PIX=1` loads the capture library of PIX on Windows, if you have it installed, and saves one frame
-  as a `.wpix` file shortly after a scene starts. The game freezes for a while when it does.
+- `BLACKBEBE_PIX=1` loads the capture library of PIX on Windows, if you have it installed. It saves one frame
+  as a `.wpix` file shortly after a scene starts, and another whenever you press F9. The game freezes for a
+  while each time.
 
 ## Thanks
 
 Keyboard controls and the first window-close handling were contributed by @aidenhrld (pull request 1).
+Bounds checks in the executable reader and launcher start-up error reporting with its tests were contributed by
+@NoobDeveloper2021 (pull requests 2 and 3).
 
 ## License
 

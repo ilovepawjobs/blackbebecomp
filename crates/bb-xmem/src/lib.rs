@@ -3,6 +3,7 @@
 
 pub mod heap;
 pub mod physical;
+pub mod watch;
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -263,9 +264,19 @@ unsafe fn xmem_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u3
     let align = if placeholder || page == MB2 || xmem_flags & XMEM_2MB_ALIGN != 0 { MB2 } else { KB64 };
     let rounded = if base.is_null() { size.div_ceil(page) * page } else { size };
     let windows_protect = if placeholder { PAGE_NOACCESS } else { cpu_protection(protect) };
-    let p = virtual_alloc(base as usize, rounded, windows_type, windows_protect, align, window(xmem_flags));
+    let watch_it = reserve && !placeholder && allocation_type & MEM_REPLACE_PLACEHOLDER == 0 && xmem_flags & 0x2 != 0 && watch::enabled();
+    let mut p = if watch_it { virtual_alloc(base as usize, rounded, windows_type | watch::MEM_WRITE_WATCH, windows_protect, align, window(xmem_flags)) } else { 0 };
+    let watched = p != 0;
+    if p == 0 {
+        p = virtual_alloc(base as usize, rounded, windows_type, windows_protect, align, window(xmem_flags));
+    }
     if p == 0 {
         return std::ptr::null_mut();
+    }
+    if watched {
+        watch::register(p, rounded);
+    } else if allocation_type & MEM_COMMIT != 0 {
+        watch::changed(p, rounded);
     }
     if reserve {
         register(Region { base: p, size: rounded, xmem_flags, protect, page, kind: Kind::Virtual });
@@ -279,14 +290,24 @@ unsafe fn xmem_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u3
 pub unsafe extern "system" fn VirtualAllocX(base: *mut c_void, size: usize, allocation_type: u32, protect: u32) -> *mut c_void {
     let windows_type = allocation_type & !(MEM_64K_PAGES | MEM_2MB_PAGES | MEM_PHYSICAL);
     let windows_protect = if allocation_type & MEM_RESERVE_PLACEHOLDER != 0 { protect } else { cpu_protection(protect) };
+    if allocation_type & 0x8_0000 != 0 && !base.is_null() && watch::covers(base as usize) {
+        return base;
+    }
     let p = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(base, size, windows_type, windows_protect) };
+    if !p.is_null() && allocation_type & MEM_COMMIT != 0 {
+        watch::changed(p as usize, size);
+    }
     trace(format_args!("VirtualAlloc({base:?}, {size:#x}, type {allocation_type:#x}, protect {protect:#x}) -> {p:?}"));
     p
 }
 
 pub unsafe extern "system" fn VirtualProtectX(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> i32 {
     let _changing = crate::Changing::new();
-    unsafe { VirtualProtect(address, size, cpu_protection(protect), old) }
+    let ok = unsafe { VirtualProtect(address, size, cpu_protection(protect), old) };
+    if ok != 0 {
+        watch::changed(address as usize, size);
+    }
+    ok
 }
 
 pub unsafe extern "system" fn VirtualFreeX(address: *mut c_void, size: usize, free_type: u32) -> i32 {
@@ -298,6 +319,7 @@ pub unsafe extern "system" fn VirtualFreeX(address: *mut c_void, size: usize, fr
             if r.kind == Kind::Mappable {
                 return i32::from(physical::release(a));
             }
+            watch::unregister(a);
             let ok = unsafe { VirtualFree(address, size, free_type) };
             if ok != 0 {
                 unregister(a);
@@ -306,7 +328,12 @@ pub unsafe extern "system" fn VirtualFreeX(address: *mut c_void, size: usize, fr
             return ok;
         }
     }
-    unsafe { VirtualFree(address, size, free_type) }
+    let ok = unsafe { VirtualFree(address, size, free_type) };
+    if ok != 0 && free_type & windows_sys::Win32::System::Memory::MEM_DECOMMIT != 0 {
+        let len = if size == 0 { region_at(a).map_or(0, |r| r.base + r.size - a) } else { size };
+        watch::changed(a, len);
+    }
+    ok
 }
 
 #[repr(C)]
@@ -415,6 +442,7 @@ pub fn redirect(name: &str) -> Option<usize> {
         "VirtualAlloc" => VirtualAllocX as *const () as usize,
         "VirtualFree" => VirtualFreeX as *const () as usize,
         "VirtualProtect" => VirtualProtectX as *const () as usize,
+        "ReadFile" if watch::enabled() => watch::ReadFileX as *const () as usize,
         _ => return None,
     })
 }

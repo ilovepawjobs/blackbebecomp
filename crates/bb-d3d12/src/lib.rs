@@ -30,6 +30,7 @@ pub mod resource;
 pub mod rootsig;
 pub mod sched;
 pub mod timing;
+pub mod watched;
 #[rustfmt::skip]
 #[allow(dead_code)]
 pub mod signature;

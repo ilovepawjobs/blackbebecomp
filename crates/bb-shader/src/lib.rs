@@ -41,7 +41,7 @@ mod tests {
                         super::translate::translate_with_inputs(&ins, &inputs).map_err(|e| e.0)
                     } else if kind == "ps" {
                         let r = super::xbox::pixel_registers(b).ok();
-                        let ex = r.map(|r| super::translate::Exports { vs_out_cntl: 0, z_format: r.z_format, db_shader_control: r.db_shader_control });
+                        let ex = r.map(|r| super::translate::Exports { vs_out_cntl: 0, z_format: r.z_format, db_shader_control: r.db_shader_control, ps_input_ena: Some(r.ps_input_addr) });
                         super::translate::translate_exports_wave(st, &ins, &[], ex, r.map(|r| r.wave32)).map_err(|e| e.0)
                     } else {
                         translate(st, &ins, &[]).map_err(|e| e.0)
@@ -339,6 +339,79 @@ mod tests {
         let rsrc2 = 6 << 1 | 1 << 7;
         let e = super::translate::translate_compute_wave(&ins, rsrc2, [64, 1, 1], false, false).map(|_| ()).unwrap_err().0;
         assert_eq!(e, "+0x94 after the last instruction: a descriptor at a run-time address used as a typed buffer written is not written yet");
+    }
+
+    #[test]
+    #[ignore]
+    fn corpus_h30() {
+        use super::translate::h30;
+        use std::collections::BTreeMap;
+        let Some(dir) = std::env::var_os("BLACKBEBE_CORPUS") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.ends_with("_ps_isa.bin")).collect();
+        names.sort();
+        let words = |b: Vec<u8>| -> Vec<u32> { b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect() };
+        let (mut values, mut answers, mut fixed, mut face) = (BTreeMap::<u32, u32>::new(), BTreeMap::<String, (u32, String)>::new(), BTreeMap::<String, u32>::new(), BTreeMap::<String, u32>::new());
+        let mut bits = [[0u32; 4]; 16];
+        let (mut total, mut no_packet, mut beyond) = (0, 0, 0);
+        for n in &names {
+            let id = &n[..6];
+            let Ok(code) = std::fs::read(dir.join(n)) else { continue };
+            let Ok(ins) = super::decode::decode(&code) else { continue };
+            total += 1;
+            let packet = words(std::fs::read(dir.join(format!("{id}_sg_packet.bin"))).unwrap_or_default());
+            let Some(ena) = super::translate::packet_exports(&packet).and_then(|e| e.ps_input_ena) else { no_packet += 1; continue };
+            *values.entry(ena).or_default() += 1;
+            let Ok(lay) = h30::layout(ena) else { continue };
+            let reads = h30::entry_reads(&ins);
+            let top: u32 = lay.iter().map(|(_, b, c)| b + c).max().unwrap_or(0);
+            if reads.iter().any(|r| r.sure && r.exact && r.vgpr >= top) {
+                beyond += 1;
+                println!("beyond the layout: {id} ena {ena:#x} {:?}", reads.iter().find(|r| r.sure && r.exact && r.vgpr >= top));
+            }
+            for (bit, base, count) in &lay {
+                let mine: Vec<&h30::Read> = reads.iter().filter(|r| r.vgpr >= *base && r.vgpr < base + count).collect();
+                let b = &mut bits[*bit as usize];
+                b[0] += 1;
+                b[1] += mine.iter().any(|r| !r.bary && r.linear && r.exact) as u32;
+                b[2] += mine.iter().any(|r| !r.bary && r.sure && r.exact) as u32;
+                b[3] += mine.iter().any(|r| r.bary) as u32;
+                for r in mine.iter().filter(|r| !r.bary && r.linear && r.exact) {
+                    if *bit == 15 {
+                        let i = ins.iter().find(|i| i.at == r.at).unwrap();
+                        let how = if i.bits(8, 0) == 249 && i.words.len() > 1 { format!("{} SDWA src0_sel {} src1_sel {}", r.name, i.bits(50, 48), i.bits(58, 56)) } else { r.name.to_string() };
+                        *fixed.entry(how).or_default() += 1;
+                    }
+                    if *bit == 12 {
+                        *face.entry(format!("{}{}", r.name, if r.zero_test { " with 0" } else { "" })).or_default() += 1;
+                    }
+                }
+            }
+            let a = match h30::entry(&ins, ena) {
+                Ok(e) => format!("ok, loads {:?}", e.loads.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>()),
+                Err(e) => {
+                    let mut t = String::new();
+                    let mut skip = false;
+                    for w in e.0.split(' ') {
+                        if skip { skip = false; continue; }
+                        if w.starts_with("+0x") || (w.starts_with('v') && w[1..].chars().all(|c| c.is_ascii_digit()) && w.len() > 1) { t.push_str("_ "); continue; }
+                        if w == "SPI_PS_INPUT_ENA" { skip = true; }
+                        t.push_str(w);
+                        t.push(' ');
+                    }
+                    t
+                }
+            };
+            let e = answers.entry(a).or_insert((0, id.to_string()));
+            e.0 += 1;
+        }
+        println!("pixel shaders {total}, without a measured packet {no_packet}, reading past the layout {beyond}");
+        for (v, c) in &values { println!("  ena {v:#06x}: {c}"); }
+        println!("bit: enabled / read directly before any write in code order / of those in the straight entry code / read by V_INTERP");
+        for (k, b) in bits.iter().enumerate() { if b[0] > 0 { println!("  {:2} {:22} {:6} {:6} {:6} {:6}", k, h30::BITS[k], b[0], b[1], b[2], b[3]); } }
+        println!("packed position reads:"); for (k, c) in &fixed { println!("  {c:6} {k}"); }
+        println!("front face reads:"); for (k, c) in &face { println!("  {c:6} {k}"); }
+        println!("answers:"); for (k, (c, id)) in &answers { println!("  {c:6} (e.g. {id}) {k}"); }
     }
 
     #[test]

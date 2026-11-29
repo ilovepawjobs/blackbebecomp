@@ -155,7 +155,7 @@ impl Image {
         let subsystem = u16_at(header, 68, "the optional header")?;
         let dll_characteristics = u16_at(header, 70, "the optional header")?;
         let directory_count = o(108)? as usize;
-        let entries = &header[112..]; // The count at offset 108 occupies four bytes.
+        let entries = &header[112..];
         if directory_count > entries.len() / 8 {
             return Err(Error::Bad("directory count exceeds the optional header"));
         }
@@ -355,7 +355,6 @@ mod tests {
 
     const GAME: &str = "title.exe";
 
-    // Minimal PE32+ header followed by the requested number of section headers.
     fn headers(optional_size: u16, directories: u32, sections: u16) -> Vec<u8> {
         let pe = 0x40;
         let coff = pe + 4;
@@ -372,7 +371,6 @@ mod tests {
         file
     }
 
-    // Original audit fixture: trailing file bytes must not extend the declared header.
     fn audit_headers(optional_size: u16, directories: u32) -> Vec<u8> {
         let mut file = vec![0; 512];
         file[..2].copy_from_slice(b"MZ");

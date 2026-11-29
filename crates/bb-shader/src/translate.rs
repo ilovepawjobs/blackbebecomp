@@ -43,6 +43,23 @@ mod h25;
 #[path = "h26.rs"]
 mod h26;
 
+#[path = "h33.rs"]
+mod h33;
+
+#[path = "h35.rs"]
+mod h35;
+#[path = "h34.rs"]
+mod h34;
+#[path = "h36.rs"]
+mod h36;
+
+#[path = "h30.rs"]
+pub mod h30;
+#[path = "h32.rs"]
+pub mod h32;
+#[path = "h37.rs"]
+pub mod h37;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Vertex,
@@ -235,14 +252,15 @@ pub struct Exports {
     pub vs_out_cntl: u32,
     pub z_format: u32,
     pub db_shader_control: u32,
+    pub ps_input_ena: Option<u32>,
 }
 
 pub fn packet_exports(w: &[u32]) -> Option<Exports> {
     if packet_legacy(w) {
-        return Some(Exports { vs_out_cntl: w[38], z_format: w[24], db_shader_control: w[26] });
+        return Some(Exports { vs_out_cntl: w[38], z_format: w[24], db_shader_control: w[26], ps_input_ena: Some(w[22]) });
     }
     if (116..=130).contains(&w.len()) && w[81] == u32::MAX {
-        return Some(Exports { vs_out_cntl: w[59], z_format: w[45], db_shader_control: w[47] });
+        return Some(Exports { vs_out_cntl: w[59], z_format: w[45], db_shader_control: w[47], ps_input_ena: Some(w[43]) });
     }
     None
 }
@@ -281,6 +299,7 @@ struct Tx {
     user_dwords: u32,
     masks: Vec<bool>,
     uniform: Vec<bool>,
+    h30: h30::Entry,
     numthreads: [u32; 3],
     group_sgprs: Vec<u32>,
     tid_count: u32,
@@ -333,6 +352,9 @@ struct Tx {
     h24: h24::H24,
     h25: Vec<h25::Read>,
     h26: h26::H26,
+    h33: h33::H33,
+    h35: h35::H35,
+    h34: h34::H34,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1000,6 +1022,7 @@ impl Tx {
                         self.mfacts[m as usize].within.sort();
                     }
                 }
+                self.h34_wqm(from, made);
                 self.h15_wqm_scc(i, made);
             }
             "V_READFIRSTLANE_B32" => {
@@ -1087,7 +1110,10 @@ impl Tx {
                         let t = self.read_zero_test(&e);
                         if first { (t, "0u".to_string()) } else { ("0u".to_string(), t) }
                     }
-                    None => (self.u(i.src(7, 0))?, self.u(i.src(15, 8))?),
+                    None => match self.h37_null_test(i.name, &sa, &sb) {
+                        Some(p) => p,
+                        None => (self.u(i.src(7, 0))?, self.u(i.src(15, 8))?),
+                    },
                 };
                 let signed = i.name.ends_with("I32");
                 let op = match &i.name[6..8] { "EQ" => "==", "LG" => "!=", "GT" => ">", "GE" => ">=", "LT" => "<", _ => "<=" };
@@ -1522,6 +1548,9 @@ impl Tx {
         let d = i.bits(22, 16);
         let (a, b) = (i.src(7, 0), i.src(15, 8));
         let (sa, sb) = (self.sval(a), self.sval(b));
+        if let Some(r) = self.h37_field(i, d, &sa, &sb) {
+            return r;
+        }
         let opaque = |x: &S| matches!(x, S::DescDerived) || matches!(x, S::Desc { index, table, .. } if is_run(index) || !matches!(**table, S::Table(_)));
         if opaque(&sa) || opaque(&sb) {
             self.sset(d, S::DescDerived);
@@ -1704,6 +1733,9 @@ impl Tx {
         }
         if let S::Const(c) = self.sval(a) {
             if let Some((v, scc)) = const_sop1(i.name, c) {
+                if self.h37_brev_const(i.name, d, v) {
+                    return Ok(());
+                }
                 if d >= 106 {
                     return err(format!("{} into special register {d} is not written yet", i.name));
                 }
@@ -2073,7 +2105,7 @@ impl Tx {
                 let ex = if masked { self.ex_id.map(|e| format!("lm{e}")).unwrap_or("?".into()) } else { "every lane".into() };
                 return err(format!("{} runs in lanes outside lm{g}, which a branch on some lane of it may have left (EXEC {ex}): not written yet", i.name));
             }
-            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a)))) {
+            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a)))) {
                 return err(format!("{} runs in lanes outside lm{a} after a jump forward taken when no lane of it is on: not written yet", i.name));
             }
             if !(masked && f.none) {
@@ -2249,6 +2281,8 @@ impl Tx {
             "S_ORN2" => MaskFacts::orn2(&fx, &fy),
             _ => MaskFacts::other(&fx, &fy),
         };
+        let f = self.h33_refine(op, b, ra, rb, &fx, &fy, f);
+        let f = self.h35_refine(op, ra, rb, &fx, &fy, f);
         let mut f = f;
         if f.known.is_none() && matches!(op, "S_AND" | "S_OR") {
             let mut uniform_test: Option<(u32, String)> = None;
@@ -2322,7 +2356,7 @@ impl Tx {
     }
 
     fn some_lane(&self, id: u32) -> Option<Option<u32>> {
-        let sure = |m: u32| self.nonempty.iter().any(|g| self.mask_within(*g, m));
+        let sure = |m: u32| self.nonempty.iter().any(|g| self.mask_within(*g, m)) || self.h34_sure(m);
         if sure(id) {
             return Some(None);
         }
@@ -2353,6 +2387,11 @@ impl Tx {
     }
 
     fn within_at(&self, x: MRef, y: MRef, depth: u32) -> bool {
+        if let (MRef::Id(_), MRef::Id(k)) = (x, y) {
+            if let Some(true) = self.h35_within(x, k, depth) {
+                return true;
+            }
+        }
         match (x, y) {
             (MRef::None, _) | (_, MRef::All) => return true,
             (MRef::Id(a), MRef::Id(b)) if a == b || self.all_lanes[b as usize] || self.idfacts(a).lies_within(b) => return true,
@@ -2515,6 +2554,7 @@ impl Tx {
         let (e, _, f) = self.mask_any(o)?;
         if let Some(g) = f.known {
             if !(g != u32::MAX && self.ex_within(g)) {
+                self.h35_trace_read(o, g);
                 return err(format!("{o:?} holds a lane mask known only on some lanes where a vector instruction reads it in other lanes: not written yet"));
             }
         }
@@ -2955,6 +2995,7 @@ impl Tx {
             "S_ORN1" => (format!("!{x} || {ex}"), MaskFacts::other(&fx, &fex)),
             o => return err(format!("{o}_SAVEEXEC_B64 is not written yet")),
         };
+        let f = if i.name.starts_with("S_AND_SAVEEXEC") { self.h35_refine("S_AND", self.mref(i.src(7, 0)), self.mref(Operand::ExecLo), &fx, &fex, f) } else { f };
         if d >= 106 {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
@@ -3265,6 +3306,10 @@ impl Tx {
                     _ => return err(format!("+{:#x} S_BRANCH outside an if/else is not written yet", i.at)),
                 }
             }
+            if self.h32_exec_or_none(code, index, k) || self.h34_exec_or_none32(code, index, k) {
+                k += 1;
+                continue;
+            }
             if !is_branch(i.name) {
                 self.exec(i).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))?;
                 self.h24_after(i);
@@ -3445,6 +3490,7 @@ impl Tx {
         let mut else_end = (t > k + 1 && code[t - 1].name == "S_BRANCH").then(|| branch_target(index, &code[t - 1])).flatten().map(|j| if j > hi && goes_to(code, index, hi, j) { hi } else { j }).filter(|j| *j >= t && *j <= hi);
         let then_end = if else_end.is_some() { t - 1 } else { t };
         let before = self.path();
+        let h33_plain = skip.is_none() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
         self.depth += 1;
         self.line(format!("if ({cond}) {{"));
         let then_live = match skip {
@@ -3475,7 +3521,10 @@ impl Tx {
         match (then_live, here_live) {
             (true, true) => {
                 let (after_then, here) = self.h9_one_sided(code[k].at, after_then, here);
-                let (_, fix, after) = self.join_n(&[after_then, here], None, None, u32::MAX)?;
+                self.h33.joining = h33_plain;
+                let joined = self.join_n(&[after_then, here], None, None, u32::MAX);
+                self.h33.joining = false;
+                let (_, fix, after) = joined?;
                 if !fix[0].is_empty() {
                     let text: String = fix[0].iter().map(|l| format!("    {l}\n")).collect();
                     self.body.insert_str(then_at, &text);
@@ -3556,6 +3605,7 @@ impl Tx {
         let mut copies: BTreeMap<u32, u32> = BTreeMap::new();
         let mut lines = Vec::new();
         let mut h26_last = Vec::new();
+        let h33_end = self.s.clone();
         for &n in &written {
             let n = n as usize;
             if n >= self.s.len() {
@@ -3574,11 +3624,13 @@ impl Tx {
                     if same(self, MRef::Id(c)) && alt_same {
                         b
                     } else {
-                        let p = match copies.get(&c) {
-                            Some(p) => *p,
-                            None => {
+                        let h35 = if alt.is_none() { self.h35_skipped(c, self.mref_in(&start.s, lo), m, first, &mut lines) } else { None };
+                        let p = match (h35, copies.get(&c)) {
+                            (Some(p), _) => p,
+                            (None, Some(p)) => *p,
+                            (None, None) => {
                                 let p = self.new_mask(false);
-                                self.mfacts[p as usize] = MaskFacts { within: Vec::new(), none: false, known: MaskFacts::known_of(self.mfacts[c as usize].known, Some(m)), split: None, quad: false };
+                                self.mfacts[p as usize] = MaskFacts { within: Vec::new(), none: false, known: self.h35_known_of(self.mfacts[c as usize].known, Some(m)), split: None, quad: false };
                                 lines.push(format!("lm{p} = lm{c};"));
                                 copies.insert(c, p);
                                 p
@@ -3595,6 +3647,7 @@ impl Tx {
                 }
             };
         }
+        self.h33_skipped_consts(&written, &h33_end, m, &mut lines);
         self.h26.last = if alt.is_none() { h26_last } else { Vec::new() };
         if written.contains(&999) {
             self.scc_bad = true;
@@ -3621,7 +3674,10 @@ impl Tx {
     fn skip_until(&mut self, m: u32, t: usize) {
         let within = self.ex_within(m);
         let (mark, first, s) = (self.swrites.len(), self.masks.len() as u32, self.s.clone());
+        self.h33_short(t, m, &s);
+        let before = self.allow.iter().find(|(u, _)| *u == t).map(|(_, a)| *a);
         self.skip_to(m, t, SkipMark { mark, others: vec![s], within, first });
+        self.h34_not_taken(m, t, before);
     }
 
     fn skip_to(&mut self, m: u32, t: usize, sm: SkipMark) {
@@ -3668,6 +3724,7 @@ impl Tx {
             return err(format!("+{:#x} {}: a jump out of a loop from code run when no lane of a mask is on is not written yet", i.at, i.name));
         }
         let within = end.ex.masked && end.ex.ex_id.is_some_and(|e| self.mask_within(e, m));
+        self.h33_short(far, m, &end.s);
         self.skip_to(m, far, SkipMark { mark, others: vec![end.s], within, first });
         Ok(())
     }
@@ -3695,6 +3752,7 @@ impl Tx {
                     let lo = if matches!(cur, S::Mask(_)) { n } else { n - 1 };
                     let here = self.outside(MRef::Id(c), a, sm.first, 0);
                     let same = here != MRef::Other && sm.others.iter().all(|o| self.outside(self.mref_in(o, lo), a, sm.first, 0) == here);
+                    let same = same || self.h33_close(k, lo, c);
                     let p = match copies.get(&c) {
                         Some(p) => *p,
                         None => {
@@ -4281,6 +4339,14 @@ impl Tx {
                 Side::Other => MRef::Other,
             }).collect());
         }
+        for (p, sides) in &joined {
+            let quad = sides.iter().all(|x| match x {
+                Side::None | Side::All => true,
+                Side::Id(i) => self.mfacts[*i as usize].quad && self.mfacts[*i as usize].known.is_none(),
+                Side::Other => false,
+            });
+            self.h33_quad(*p, quad);
+        }
         let within = |tx: &Tx, x: &Side, y: &Side| match (x, y) {
             (Side::None, _) | (_, Side::All) => true,
             (Side::Id(a), Side::Id(b)) => tx.mask_within(*a, *b),
@@ -4304,6 +4370,9 @@ impl Tx {
             scc_mask: if paths.iter().all(|p| p.ex.scc_mask == first.scc_mask) { first.scc_mask } else { None },
             allow,
         };
+        let h33_phis: Vec<(usize, u32)> = phis.iter().map(|(n, p)| (*n, *p)).collect();
+        self.h33_join(paths, &h33_phis, &ex);
+        self.h34_join(paths, &ex);
         let rtz = if paths.iter().all(|p| p.rtz == paths[0].rtz) { paths[0].rtz } else { None };
         let mut ngg = paths[0].ngg.0.clone();
         for p in &paths[1..] {
@@ -4358,6 +4427,24 @@ impl Tx {
                                 self.s[n + 1] = S::MaskHi(p);
                             }
                         }
+                        (a, b) if self.h33_dead_join() && (a.is_some() || b.is_some()) && n + width <= 106 && phis.is_some() && (self.h33_source(&self.s, n) || self.h33_source(other, n)) => {
+                            let p = match phis.as_ref().and_then(|m| m.get(&n).copied()) {
+                                Some(p) => p,
+                                None => {
+                                    let p = self.new_mask(false);
+                                    if let Some(m) = phis.as_mut() {
+                                        m.insert(n, p);
+                                    }
+                                    p
+                                }
+                            };
+                            self.masks[p as usize] = false;
+                            self.all_lanes[p as usize] = false;
+                            self.s[n] = S::Mask(p);
+                            if width == 2 {
+                                self.s[n + 1] = S::MaskHi(p);
+                            }
+                        }
                         _ => {
                             for k in n..end {
                                 if self.s[k] != other[k] {
@@ -4395,7 +4482,13 @@ impl Tx {
             }
             match &to[n] {
                 S::Mask(p) => {
-                    let Some((e, _, _)) = self.mask_in(from, n) else { return err(format!("s{n}: a joined lane mask from {:?}", from[n])) };
+                    let Some((e, _, _)) = self.mask_in(from, n) else {
+                        if self.h33_dead_join() {
+                            masks.push((*p, "false".into()));
+                            continue;
+                        }
+                        return err(format!("s{n}: a joined lane mask from {:?}", from[n]));
+                    };
                     if e != format!("lm{p}") {
                         masks.push((*p, e));
                     }
@@ -5908,10 +6001,22 @@ fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Opt
     let mut uniform = vec![true; 256];
     uniform[0] = false;
     uniform[1] = false;
+    let mut entry = h30::Entry::default();
+    if stage == Stage::Pixel {
+        match exports.and_then(|e| e.ps_input_ena) {
+            Some(ena) => entry = h30::entry(code, ena)?,
+            None => h30::entry_unknown(code)?,
+        }
+        for (v, _) in &entry.loads {
+            uniform[*v as usize] = false;
+        }
+    }
     let mut tx = new_tx(stage, s, uniform, 8);
     tx.exports = exports;
     tx.wave32 = wave32;
     tx.h4.aon = aon;
+    tx.vgprs = entry.loads.iter().map(|(v, _)| v + 1).max().unwrap_or(0);
+    tx.h30 = entry;
     run(tx, code)
 }
 
@@ -6157,6 +6262,7 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         user_dwords: 0,
         masks: Vec::new(),
         uniform,
+        h30: h30::Entry::default(),
         numthreads: [1, 1, 1],
         group_sgprs: Vec::new(),
         tid_count: 0,
@@ -6209,6 +6315,9 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         h24: h24::H24::new(h9::H9::new().on),
         h25: Vec::new(),
         h26: h26::H26::new(h9::H9::new().on),
+        h33: h33::H33::new(h9::H9::new().on),
+        h35: h35::H35::new(h9::H9::new().on),
+        h34: h34::H34::default(),
     }
 }
 
@@ -6238,7 +6347,6 @@ fn run(mut tx: Tx, code: &[Instr]) -> Result<Translation, Error> {
 fn check_dynamic(resources: &[Resource]) -> Result<(), Error> {
     const KINDS: [&str; 5] = ["a typed buffer written", "a buffer written", "a typed buffer", "an image written", "an image with atomics"];
     let mut used = [false; 5];
-    let mut words = false;
     let mut other = false;
     for r in resources {
         if !r.is_dynamic() {
@@ -6247,7 +6355,7 @@ fn check_dynamic(resources: &[Resource]) -> Result<(), Error> {
         match r {
             Resource::TableBuffer { .. } | Resource::TableTexture { .. } | Resource::TableSampler { .. } | Resource::TableSamplerCmp { .. } => {}
             Resource::TableImage { uav: false, .. } => {}
-            Resource::TableWords { .. } => words = true,
+            Resource::TableWords { .. } => {}
             Resource::TableRwTyped { .. } => used[0] = true,
             Resource::TableRwBuffer { .. } => used[1] = true,
             Resource::TableTyped { .. } => used[2] = true,
@@ -6262,9 +6370,6 @@ fn check_dynamic(resources: &[Resource]) -> Result<(), Error> {
     }
     if !kinds.is_empty() {
         return err(format!("a descriptor at a run-time address used as {} is not written yet", kinds.join(" and as ")));
-    }
-    if words {
-        return err("the dwords of a descriptor at a run-time address read as values are not written yet".into());
     }
     Ok(())
 }
@@ -6378,6 +6483,7 @@ fn emit(tx: Tx) -> Translation {
 ")).collect::<String>());
     regs.push_str("    uint scc = 0u;
 ");
+    regs.push_str(&tx.h30.hlsl());
     let mut named = vec![false; tx.masks.len()];
     let b = tx.body.as_bytes();
     for (k, _) in tx.body.match_indices("lm") {
@@ -6462,6 +6568,10 @@ impl Translation {
                 Resource::TableBuffer { offset, .. } | Resource::TableTexture { offset, .. } | Resource::TableImage { offset, .. } | Resource::TableSampler { offset, .. } | Resource::TableSamplerCmp { offset, .. } => *offset,
                 _ => 0,
             }) else { continue };
+            if let Resource::TableWords { .. } = r {
+                h.push_str(&h37::words_hlsl(k, *n));
+                continue;
+            }
             let (heap, t) = if r.is_sampler() { ("SamplerDescriptorHeap", 1) } else { ("ResourceDescriptorHeap", 0) };
             let none = format!("bb_index[{}][{}]", k / 4, k % 4);
             let _ = writeln!(h, "{} bb_rf{k}() {{ uint a = bb_dyn{n} + {off}u; return {heap}[NonUniformResourceIndex(bb_slot(a, bb_dynh{n} + (a < bb_dyn{n} ? 1u : 0u), {t}u, {none}))]; }}", hlsl_type(r));
@@ -6688,8 +6798,9 @@ impl Translation {
                     let _ = writeln!(h, "    float4 t{t} : SV_Target{t};");
                 }
                 h.push_str(&self.sys_fields());
+                let face = if self.regs.contains("bb_face") { ", bool bb_face : SV_IsFrontFace" } else { "" };
                 let _ = writeln!(h, "}};
-PsOut main(PsIn input) {{
+PsOut main(PsIn input{face}) {{
 {}{}    uint m0 = 0u;", self.decl, self.regs);
                 h.push_str(&self.body);
                 let _ = writeln!(h, "    PsOut o;");
@@ -6778,7 +6889,7 @@ mod export_tests {
 
     #[test]
     fn position_exports_follow_the_measured_vs_out_cntl() {
-        let ex = |c: u32| Some(Exports { vs_out_cntl: c, z_format: 0, db_shader_control: 0x10 });
+        let ex = |c: u32| Some(Exports { vs_out_cntl: c, z_format: 0, db_shader_control: 0x10, ps_input_ena: None });
         let t = translate_exports(Stage::Vertex, &code(&[0xF80000CF, 0x03050001, 0xF80008DF, 0x07060608, 0xBF810000]), &[], ex(0x400001)).unwrap_or_else(|e| panic!("{}", e.0));
         let h = t.hlsl(0);
         assert!(h.contains("float bb_clip0 : SV_ClipDistance0;") && h.contains("o.bb_clip0 = asfloat(v8);"), "{h}");
@@ -6796,7 +6907,7 @@ mod export_tests {
 
     #[test]
     fn mrtz_follows_the_measured_db_shader_control() {
-        let ex = |db: u32, z: u32| Some(Exports { vs_out_cntl: 0, z_format: z, db_shader_control: db });
+        let ex = |db: u32, z: u32| Some(Exports { vs_out_cntl: 0, z_format: z, db_shader_control: db, ps_input_ena: None });
         let c = code(&[0xF8000081, 0x00000001, 0xF8001C0F, 0x00000100, 0xBF810000]);
         let h = translate_exports(Stage::Pixel, &c, &[], ex(0x11, 1)).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
         assert!(h.contains("float bb_depth : SV_Depth;") && h.contains("o.bb_depth = asfloat(v1);"), "{h}");
@@ -6813,7 +6924,7 @@ mod export_tests {
         if super::mrtz_mask_refused() {
             return;
         }
-        let ex = |db: u32, z: u32| Some(Exports { vs_out_cntl: 0, z_format: z, db_shader_control: db });
+        let ex = |db: u32, z: u32| Some(Exports { vs_out_cntl: 0, z_format: z, db_shader_control: db, ps_input_ena: None });
         let c = code(&[0xF8001881, 0x80808001, 0xBF810000]);
         let h = translate_exports(Stage::Pixel, &c, &[], ex(0x151, 1)).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
         assert!(h.contains("float bb_depth : SV_Depth;") && h.contains("o.bb_depth = asfloat(v1);") && !h.contains("SV_Coverage"), "{h}");
@@ -7396,13 +7507,18 @@ mod h1_tests {
 
     #[test]
     fn run_time_descriptor_dwords_as_values_stay_refused() {
-        let c = code(&[
-            0xBE89_0380, 0xBE88_0305, 0x7E28_0500, 0x8F14_8514,
-            0xF40C_0E04, 0x2800_0000,
-            0xBF8C_C07F,
-            0xBF00_8039,
-            0xBF81_0000,
-        ]);
-        assert!(translate_compute(&c, 8 << 1, [64, 1, 1]).is_err());
+        let with = |cmp: u32| {
+            code(&[
+                0xBE89_0380, 0xBE88_0305, 0x7E28_0500, 0x8F14_8514,
+                0xF40C_0E04, 0x2800_0000,
+                0xBF8C_C07F,
+                cmp,
+                0xBF81_0000,
+            ])
+        };
+        assert!(translate_compute(&with(0xBF00_803A), 8 << 1, [64, 1, 1]).is_err());
+        assert!(translate_compute(&with(0xBF00_803C), 8 << 1, [64, 1, 1]).is_err());
+        let t = translate_compute(&with(0xBF00_8039), 8 << 1, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0));
+        assert!(t.resources.contains(&Resource::TableWords { user: 1, offset: 0, index: Some((Src::Run(0), 1)) }), "{:?}", t.resources);
     }
 }

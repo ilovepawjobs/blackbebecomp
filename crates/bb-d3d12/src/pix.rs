@@ -44,8 +44,35 @@ pub fn on() -> bool {
     matches!(CAPTURE.get(), Some(Some(_)))
 }
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
+}
+
+fn key_capture(n: u64, capture: CaptureNextFrame) {
+    static WAS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static TAKEN: AtomicU64 = AtomicU64::new(0);
+    let down = unsafe { GetAsyncKeyState(0x78) } as u16 & 0x8000 != 0;
+    if !down || WAS_DOWN.swap(down, Relaxed) {
+        if !down {
+            WAS_DOWN.store(false, Relaxed);
+        }
+        return;
+    }
+    if TAKEN.fetch_add(1, Relaxed) >= 4 {
+        return;
+    }
+    let dir = std::env::var_os("BLACKBEBE_RUNS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Blackbebe").join("runs"));
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("key-frame-{}.wpix", n + 2));
+    let w = wide(&file);
+    let hr = unsafe { capture(w.as_ptr(), 1) };
+    crate::warn(format_args!("PIX: F9 pressed: capture of the frame after {} -> {}: result {hr:#x}", n + 1, file.display()));
+}
+
 pub fn presented(n: u64, scene_start: u64) {
     let Some(Some(capture)) = CAPTURE.get() else { return };
+    key_capture(n, *capture);
     if scene_start == 0 {
         return;
     }
