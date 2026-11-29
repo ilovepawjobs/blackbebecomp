@@ -1,5 +1,7 @@
 #include <windows.h>
 #include <string.h>
+#include <stdio.h>
+#include <wchar.h>
 
 #define HOST_BYTES (64 * 1024)
 __declspec(thread) __declspec(align(64)) unsigned char bb_tls_block[HOST_BYTES];
@@ -65,16 +67,83 @@ const PIMAGE_TLS_CALLBACK bb_tls_callback = on_thread;
 
 typedef int (*RunFn)(void);
 
+static void write_error(const wchar_t *text) {
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode, written;
+    DWORD len = (DWORD)wcslen(text);
+    if (err == NULL || err == INVALID_HANDLE_VALUE) return;
+    if (GetConsoleMode(err, &mode)) {
+        while (len > 0) {
+            if (!WriteConsoleW(err, text, len, &written, NULL) || written == 0) return;
+            text += written;
+            len -= written;
+        }
+    } else {
+        // All callers pass short literals, MAX_PATH paths, or a 1024-character message.
+        char utf8[4096];
+        int bytes = WideCharToMultiByte(CP_UTF8, 0, text, (int)len, utf8, sizeof(utf8), NULL, NULL);
+        if (bytes <= 0) return;
+        const char *at = utf8;
+        while (bytes > 0) {
+            if (!WriteFile(err, at, (DWORD)bytes, &written, NULL) || written == 0) return;
+            at += written;
+            bytes -= (int)written;
+        }
+    }
+}
+
+static void report_error(const wchar_t *operation, const wchar_t *path, DWORD error) {
+    wchar_t message[1024];
+    wchar_t code[64];
+    // Ignore inserts: system messages may require arguments we do not have.
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, error, MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), message, 1024, NULL);
+    while (n > 0 && (message[n - 1] == L'\r' || message[n - 1] == L'\n')) message[--n] = 0;
+    write_error(L"Blackbebe: ");
+    write_error(operation);
+    write_error(L"\r\n");
+    if (path != NULL) {
+        write_error(L"Path: ");
+        write_error(path);
+        write_error(L"\r\n");
+    }
+    swprintf_s(code, 64, L"Windows error %lu: ", error);
+    write_error(code);
+    write_error(n > 0 ? message : L"No system error description is available.");
+    write_error(L"\r\n");
+}
+
 int wmain(void) {
-    if (_tls_index != 0) return 90;
+    if (_tls_index != 0) {
+        write_error(L"Blackbebe: launcher TLS index must be zero.\r\n");
+        return 90;
+    }
     wchar_t path[MAX_PATH];
     DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        DWORD error = GetLastError();
+        report_error(L"Failed to determine the launcher path", NULL, error);
+        return 91;
+    }
     while (n > 0 && path[n - 1] != L'\\') n--;
     path[n] = 0;
-    wcscat_s(path, MAX_PATH, L"blackbebe_core.dll");
+    const wchar_t core_name[] = L"blackbebe_core.dll";
+    if (n + sizeof(core_name) / sizeof(core_name[0]) > MAX_PATH) {
+        report_error(L"Core DLL path exceeds the launcher path buffer", path, ERROR_INSUFFICIENT_BUFFER);
+        return 91;
+    }
+    memcpy(path + n, core_name, sizeof(core_name));
     HMODULE core = LoadLibraryW(path);
-    if (!core) return 91;
+    if (!core) {
+        DWORD error = GetLastError();
+        report_error(L"Failed to load blackbebe_core.dll (the DLL or a dependency could not be loaded)", path, error);
+        return 91;
+    }
     RunFn run = (RunFn)GetProcAddress(core, "blackbebe_run");
-    if (!run) return 92;
+    if (!run) {
+        DWORD error = GetLastError();
+        report_error(L"Failed to find export blackbebe_run", path, error);
+        return 92;
+    }
     return run();
 }
