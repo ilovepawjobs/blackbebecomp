@@ -35,6 +35,21 @@ fn keys() -> bool {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetForegroundWindow() -> *mut c_void;
+    fn GetWindowThreadProcessId(window: *mut c_void, process: *mut u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentProcessId() -> u32;
+}
+
+fn focused() -> bool {
+    let mut process = 0u32;
+    unsafe {
+        let window = GetForegroundWindow();
+        !window.is_null() && GetWindowThreadProcessId(window, &mut process) != 0 && process == GetCurrentProcessId()
+    }
 }
 
 fn down(key: i32) -> bool {
@@ -43,7 +58,7 @@ fn down(key: i32) -> bool {
 
 // The GameInputGamepadState layout: buttons, two triggers, two thumbsticks.
 fn keyboard_state() -> (u32, [f32; 6]) {
-    if !keys() {
+    if !keys() || !focused() {
         return (0, [0.0; 6]);
     }
     let mut b = 0u32;
@@ -59,8 +74,6 @@ fn keyboard_state() -> (u32, [f32; 6]) {
     if down(0x27) { b |= 0x200 }  // Right arrow: D-pad right
     if down(0x51) { b |= 0x400 }  // Q: left shoulder
     if down(0x45) { b |= 0x800 }  // E: right shoulder
-    if down(0x10) { b |= 0x1000 } // Shift: left trigger
-    if down(0x11) { b |= 0x2000 } // Ctrl: right trigger
     let mut axes = [0.0f32; 6];
     if down(0x57) { axes[3] = 1.0 } // W: left stick up
     if down(0x53) { axes[3] = -1.0 } // S: left stick down
