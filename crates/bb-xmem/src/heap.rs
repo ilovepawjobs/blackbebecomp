@@ -267,7 +267,7 @@ mod tests {
     }
 
     #[test]
-    fn routes_follow_the_gdk_rules() {
+    fn routes_follow_the_platform_rules() {
         let a = |t, p, al| Attributes::parse(make(t, p, al, 0));
         assert_eq!(route(100, &a(0, 0, 4)), Route::Heap);
         assert_eq!(route(100, &a(0, 0, 5)), Route::Internal(0, true), "32-byte alignment: not HeapAlloc");

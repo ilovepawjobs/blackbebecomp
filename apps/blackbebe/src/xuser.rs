@@ -75,9 +75,15 @@ pub(crate) struct ProviderData {
 }
 pub(crate) type Provider = unsafe extern "system" fn(u32, *const ProviderData) -> HRESULT;
 
+static ASYNC_OBJ: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn set_async_engine(obj: *mut c_void) {
+    ASYNC_OBJ.store(obj as usize, Relaxed);
+}
+
 fn async_obj() -> Option<*mut *const usize> {
-    static OBJ: AtomicUsize = AtomicUsize::new(0);
-    let p = OBJ.load(Relaxed);
+    let p = ASYNC_OBJ.load(Relaxed);
     if p != 0 {
         return Some(p as *mut *const usize);
     }
@@ -87,7 +93,7 @@ fn async_obj() -> Option<*mut *const usize> {
         eprintln!("Blackbebe: the PC game runtime gave no XAsync engine ({hr:#x})");
         return None;
     }
-    OBJ.store(o as usize, Relaxed);
+    ASYNC_OBJ.store(o as usize, Relaxed);
     Some(o as *mut *const usize)
 }
 
@@ -96,8 +102,11 @@ fn slot(obj: *mut *const usize, n: usize) -> usize {
 }
 
 pub(crate) fn begin(block: *mut c_void, identity: *const u8, name: &'static [u8], provider: Provider) -> HRESULT {
+    begin_with(block, std::ptr::null_mut(), identity, name, provider)
+}
+pub(crate) fn begin_with(block: *mut c_void, context: *mut c_void, identity: *const u8, name: &'static [u8], provider: Provider) -> HRESULT {
     let Some(a) = async_obj() else { return E_NOTIMPL };
-    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut *const usize, *mut c_void, *mut c_void, *const u8, *const u8, Provider) -> HRESULT>(slot(a, 7))(a, block, std::ptr::null_mut(), identity, name.as_ptr(), provider) }
+    unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut *const usize, *mut c_void, *mut c_void, *const u8, *const u8, Provider) -> HRESULT>(slot(a, 7))(a, block, context, identity, name.as_ptr(), provider) }
 }
 pub(crate) fn schedule(block: *mut c_void) -> HRESULT {
     let Some(a) = async_obj() else { return E_NOTIMPL };

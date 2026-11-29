@@ -264,6 +264,7 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
             crate::draw::RESIDENT_COPIED.swap(0, Relaxed) as f64 / 1048576.0,
             crate::draw::RESIDENT_HASH_US.swap(0, Relaxed) as f64 / 1000.0
         ));
+        crate::watched::report(300);
         crate::trace(format_args!(
             "queries so far: {} begun, {} ended, {} ended early at a piece's end, {} resolved; texture-to-buffer copies read back: {}; {} bytes copied back to the title, {} calls refused; 8-byte words not zero in what came back over the last 300 frames: {}",
             crate::query::BEGUN.load(Relaxed),

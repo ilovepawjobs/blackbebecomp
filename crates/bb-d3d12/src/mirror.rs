@@ -23,7 +23,15 @@ pub(super) struct Layout {
 
 impl Layout {
     pub fn views_total(&self) -> u32 {
+        self.page_table + 2
+    }
+
+    pub fn words_view(&self) -> u32 {
         self.page_table + 1
+    }
+
+    pub fn pool_slots(&self) -> u32 {
+        self.pool_pages * PAGE_SLOTS
     }
 
     pub fn pages(&self) -> u32 {
@@ -54,7 +62,7 @@ pub(super) fn plan(heaps: &[(u64, usize, u32)], visible: &[u64], ring_views: u32
         Some((b, bytes, _)) if (bytes / 16) as u32 + 1 + SAMPLER_RING_MIN <= samplers_total => (b, (bytes / 16) as u32),
         _ => (0, 0),
     };
-    let room = views_max.checked_sub(ring_views + NULL_KINDS + 1)? / PAGE_SLOTS;
+    let room = views_max.checked_sub(ring_views + NULL_KINDS + 2)? / PAGE_SLOTS;
     let pool_pages = view_slots.div_ceil(PAGE_SLOTS).min(room);
     if pool_pages == 0 {
         return None;
@@ -148,6 +156,7 @@ pub(super) fn null_index(m: &Layout, r: &Resource) -> Result<u32, String> {
         Resource::TableTexture { dim, .. } => m.nulls + if *dim == 3 { 3 } else { tex(*dim) },
         Resource::TableImage { dim, uav: false, .. } => m.nulls + tex(*dim),
         Resource::TableSampler { .. } | Resource::TableSamplerCmp { .. } => m.null_sampler,
+        Resource::TableWords { .. } => m.words_view(),
         other => return Err(format!("{other:?} at a run-time address has no null view")),
     })
 }
@@ -168,6 +177,10 @@ pub(super) struct SyncState {
     pages_used: u32,
     pub pages_refused: u64,
     page_table: Option<(ID3D12Resource, usize)>,
+    words: Option<(ID3D12Resource, usize)>,
+    words_unknown: Vec<bool>,
+    pub words_unknown_slots: u64,
+    words_unknown_why: String,
 }
 
 pub(super) fn make_page_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_size: u32, m: &Layout) -> Option<SyncState> {
@@ -190,7 +203,69 @@ pub(super) fn make_page_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, 
         };
         let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + (m.page_table * view_size) as usize };
         dev.CreateShaderResourceView(&res, Some(&v), h);
-        Some(SyncState { page_of: vec![u32::MAX; pages as usize], page_table: Some((res, p as usize)), ..Default::default() })
+        let words = make_words_table(dev, views, view_size, m);
+        Some(SyncState { page_of: vec![u32::MAX; pages as usize], page_table: Some((res, p as usize)), words, words_unknown: vec![false; m.pool_slots() as usize], ..Default::default() })
+    }
+}
+
+fn make_words_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_size: u32, m: &Layout) -> Option<(ID3D12Resource, usize)> {
+    use bb_shader::translate::h37::{HEADER, SLOT};
+    let bytes = (HEADER as u64 + m.pool_slots() as u64 * SLOT as u64).next_multiple_of(256);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut res: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res).ok()?;
+        let res = res?;
+        let mut p = std::ptr::null_mut();
+        res.Map(0, None, Some(&mut p)).ok()?;
+        std::ptr::write_bytes(p as *mut u8, 0, bytes as usize);
+        (p as *mut u32).write(m.pool_first);
+        (p as *mut u32).add(1).write(m.pool_slots());
+        let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (bytes / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + (m.words_view() * view_size) as usize };
+        dev.CreateShaderResourceView(&res, Some(&v), h);
+        Some((res, p as usize))
+    }
+}
+
+pub fn run_words_of(w: &Words) -> Result<[u32; 4], String> {
+    use bb_shader::translate::h37::SERVED;
+    let reads = translate::WordReads { bits: [0, SERVED[1], SERVED[2], SERVED[3], 0, 0, 0, 0], zero: vec![(1, u32::MAX)] };
+    w.check(&reads)?;
+    let nonzero = if w.known[1] == u32::MAX { w.w[1] != 0 } else { true };
+    Ok([nonzero as u32, w.w[1] & SERVED[1], w.w[2] & SERVED[2], w.w[3] & SERVED[3]])
+}
+
+pub fn run_words(slot: u64) -> Result<[u32; 4], String> {
+    if unsafe { crate::descriptors::read_record(slot) }.is_none() {
+        return Ok([0; 4]);
+    }
+    run_words_of(&console_words(slot)?)
+}
+
+fn write_slot_words(st: &mut SyncState, q: u32, slot: u64) {
+    use bb_shader::translate::h37::{HEADER, SLOT};
+    let Some(p) = st.words.as_ref().map(|w| w.1) else { return };
+    let Some(was) = st.words_unknown.get(q as usize).copied() else { return };
+    let (w, unknown) = match run_words(slot) {
+        Ok(w) => (w, None),
+        Err(e) => ([0; 4], Some(e)),
+    };
+    unsafe { std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, (p as *mut u8).add((HEADER + q * SLOT) as usize), 16) };
+    st.words_unknown[q as usize] = unknown.is_some();
+    match (was, unknown) {
+        (false, Some(e)) => {
+            st.words_unknown_slots += 1;
+            st.words_unknown_why = e;
+        }
+        (true, None) => st.words_unknown_slots -= 1,
+        _ => {}
     }
 }
 
@@ -236,6 +311,7 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
         let write = |st: &mut SyncState, k: u32, base: u32| {
             let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((base + k % PAGE_SLOTS) * pc.view_size) as usize };
             mirror_view(pc, list, dev, m.view_base + k as u64 * 32, dst, st);
+            write_slot_words(st, base + k % PAGE_SLOTS - m.pool_first, m.view_base + k as u64 * 32);
         };
         for k in changed {
             let page = (k / PAGE_SLOTS) as usize;
@@ -403,6 +479,18 @@ pub(super) fn heap_rows(pc: &Pc, d: &DrawState, t: &Translation, list: &crate::l
         return Err(format!("a shader indexes samplers at run time with sampler heap {:#x} set, not a mirrored one ({:#x}, {} slots)", d.sampler_heap, m.sampler_base, m.sampler_slots));
     }
     sync(pc, m, list);
+    if t.resources.iter().any(|r| r.is_dynamic() && matches!(r, Resource::TableWords { .. })) {
+        let st = pc.mirror_state.lock().unwrap();
+        if st.words.is_none() {
+            return Err("a shader reads the size words of descriptors at run-time addresses and no words table could be made".into());
+        }
+        if st.words_unknown_slots > 0 {
+            return Err(format!("a shader reads the size words of descriptors at run-time addresses and {} mirrored slots hold descriptors whose size words are not derived (the last: {})", st.words_unknown_slots, st.words_unknown_why));
+        }
+        if st.pages_refused > 0 {
+            return Err(format!("a shader reads the size words of descriptors at run-time addresses and pages of the title's heap with descriptors are not mirrored ({} times no room)", st.pages_refused));
+        }
+    }
     Ok([m.view_base as u32, m.view_slots, 0, m.page_table, m.sampler_base as u32, m.sampler_slots, m.sampler_first, 0])
 }
 
@@ -446,6 +534,18 @@ impl Words {
             }
         }
         Ok(())
+    }
+
+    pub fn served(&self, reads: &translate::WordReads) -> [u32; 8] {
+        let mut out = self.w;
+        for &(w, m) in &reads.zero {
+            let w = w as usize & 7;
+            let field = self.nonzero[w] & !self.known[w];
+            if self.nonzero[w] != 0 && self.nonzero[w] & !m == 0 && field != 0 && out[w] & m == 0 {
+                out[w] |= field & field.wrapping_neg();
+            }
+        }
+        out
     }
 }
 
@@ -657,7 +757,7 @@ pub(super) fn resolve_words(pc: &Pc, k: usize, slot: u64, t: &Translation) -> Re
     let words = if used {
         let w = console_words(slot)?;
         w.check(&reads)?;
-        w.w
+        w.served(&reads)
     } else {
         [0; 8]
     };
@@ -782,7 +882,8 @@ mod tests {
         assert_eq!(plan(&[], &[], 1 << 19, 2048, VIEWS_MAX), None);
         assert_eq!(plan(&heaps, &[], 1 << 19, 2048, VIEWS_MAX), None);
         assert_eq!(plan(&heaps, &[0x8000_0000], 1 << 19, 2048, (1 << 19) + 100), None);
-        assert_eq!(m.with_pool(10).views_total(), (1 << 19) + 10 * 2048 + 8);
+        assert_eq!(m.with_pool(10).views_total(), (1 << 19) + 10 * 2048 + 9);
+        assert_eq!(m.with_pool(10).words_view(), m.with_pool(10).page_table + 1);
     }
 
     #[test]
@@ -872,6 +973,54 @@ mod tests {
         assert!(w.check(&translate::WordReads { zero: vec![(1, 0x1FF0_0000)], ..Default::default() }).is_ok());
         assert!(w.check(&translate::WordReads { zero: vec![(1, 0xFF)], ..Default::default() }).is_err());
         assert!(Words::null().check(&tiling).is_ok());
+        let one = texture_words(1, 1, 1, 1, 1, 9, 0, u32::MAX, 0, 1);
+        assert_eq!((one.w[1], one.check(&reads)), (0, Ok(())));
+        let up = one.served(&reads);
+        assert!(up[1] != 0 && up[1] & 0xC000_0000 == 0 && up[1] & one.known[1] == one.w[1], "{up:x?}");
+        assert_eq!((up[2], up[3]), (one.w[2], one.w[3]));
+        assert_eq!(Words::null().served(&reads), [0; 8]);
+        assert_eq!(one.served(&translate::WordReads { bits: [0, 0xC000_0000, 0, 0, 0, 0, 0, 0], zero: vec![] }), one.w);
+        assert_eq!(w.served(&reads)[1] & 0xC000_0000, w.w[1]);
+    }
+
+    #[test]
+    fn run_words_serve_the_size_fields_exactly() {
+        use bb_shader::translate::h37::SERVED;
+        let width = |e: [u32; 4]| if e[0] & 1 == 0 { 0 } else { (((e[2] & 0x3FFF) << 2) + (e[1] >> 30) + 1) >> ((e[3] >> 12) & 15) };
+        let height = |e: [u32; 4]| ((((e[2] >> 14) & 0xFFFF) + 1) >> ((e[3] >> 12) & 15)).max(1);
+        for (w, h, base) in [(1920u64, 1080u32, 0u32), (1920, 1080, 2), (1, 1, 0), (5, 3, 0), (4097, 16, 1), (16384, 16384, 3)] {
+            let e = run_words_of(&texture_words(w, h, 1, 12, 1, 9, base, u32::MAX, 0, 1)).unwrap();
+            assert_eq!(e[0], 1, "{w}x{h}");
+            assert_eq!(width(e), (w as u32) >> base, "{w}x{h} mip {base}");
+            assert_eq!(height(e), (h >> base).max(1), "{w}x{h} mip {base}");
+            assert_eq!(((e[3] >> 16) & 15) + 1 - ((e[3] >> 12) & 15), 12 - base, "{w}x{h} mip {base}");
+            assert!(e[1] & !SERVED[1] == 0 && e[2] & !SERVED[2] == 0 && e[3] & !SERVED[3] == 0, "{e:x?}");
+        }
+        let e = run_words_of(&Words::null()).unwrap();
+        assert_eq!((e, width(e)), ([0; 4], 0));
+        let c = cbv_words(0x0000_0001_2345_6000, 256);
+        let e = run_words_of(&c).unwrap();
+        assert_eq!(e, [1, c.w[1] & SERVED[1], c.w[2] & SERVED[2], c.w[3] & SERVED[3]]);
+        let b = buffer_words(0x0000_0001_0000_0010, (1, 1000, 48, 0, 0));
+        assert!(run_words_of(&b).is_err(), "{b:x?}");
+        assert!(run_words_of(&buffer_words(0x1000, (0, 16, 0, 0, 26))).is_err());
+    }
+
+    #[test]
+    fn words_table_entries_follow_the_page_pool() {
+        use bb_shader::translate::h37::{HEADER, SLOT};
+        let m = plan(&[(0x4000_0000, 1_245_184 * 32, 0)], &[0x4000_0000], 1 << 19, 2048, VIEWS_MAX).unwrap();
+        assert_eq!((m.words_view(), m.views_total()), (m.page_table + 1, m.page_table + 2));
+        assert!(m.views_total() <= VIEWS_MAX);
+        let mut table = vec![u32::MAX; m.pages() as usize];
+        table[3] = m.pool_first + PAGE_SLOTS;
+        let address = m.view_base + 3 * 65536 + 7 * 32;
+        let s = slot_index(&m, &table, address).unwrap();
+        let q = s - m.pool_first;
+        assert_eq!(q, PAGE_SLOTS + 7);
+        assert!(q < m.pool_slots());
+        assert_eq!(HEADER + q * SLOT, 16 + (2048 + 7) * 16);
+        assert!((HEADER as u64 + m.pool_slots() as u64 * SLOT as u64) < 1 << 32);
     }
 
     #[test]

@@ -139,6 +139,12 @@ pub unsafe extern "system" fn end_query(list: *mut Header, heap: *mut Header, ty
 
 static POOL: std::sync::Mutex<Vec<(ID3D12Resource, u64)>> = std::sync::Mutex::new(Vec::new());
 
+pub fn copy_back(kind: &str) -> bool {
+    static MODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let m = MODE.get_or_init(|| std::env::var("BLACKBEBE_COPY_BACK").unwrap_or_default());
+    m == "1" || m == kind
+}
+
 pub fn read_back_buffer(bytes: u64) -> Option<ID3D12Resource> {
     let want = bytes.next_multiple_of(65536);
     {
@@ -175,6 +181,13 @@ pub unsafe extern "system" fn resolve_query_data(list: *mut Header, heap: *mut H
     }
     if d.desc.dimension != 1 || offset.checked_add(bytes).is_none_or(|end| end > d.desc.width) {
         refuse(format_args!("ResolveQueryData of {bytes} bytes at {offset} of a destination of {} bytes (dimension {})", d.desc.width, d.desc.dimension));
+        return;
+    }
+    if !copy_back("queries") {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            crate::warn(format_args!("query results are not copied back to the title (BLACKBEBE_COPY_BACK=1 or =queries turns it on); first ResolveQueryData: type {ty}, queries {start}..+{count}, {bytes} bytes to title address {:#x}; callers {:x?}", d.va + offset, crate::draw::caller_addresses(8)));
+        }
         return;
     }
     let Some(buffer) = read_back_buffer(bytes) else { return };

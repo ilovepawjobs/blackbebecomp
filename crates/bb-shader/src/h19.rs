@@ -54,7 +54,7 @@ fn address_regs(i: &Instr) -> Vec<u32> {
 
 impl Tx {
     fn h19_shape(&self, code: &[Instr], head: usize, latch: usize) -> Option<Shape> {
-        if off() || self.stage == Stage::Mesh || latch < head + 3 {
+        if off() || latch < head + 3 || (self.stage == Stage::Mesh && !self.h36_mesh_waterfall(code, head, latch)) {
             return None;
         }
         if !matches!(code[latch].name, "S_CBRANCH_SCC1" | "S_CBRANCH_EXECNZ") {
@@ -201,6 +201,9 @@ impl Tx {
             }
         }
         let r = self.h19_body(code, &sh, latch).and_then(|entry| self.h19_end(code, &sh, latch, entry, &written));
+        if self.stage == Stage::Mesh {
+            self.h36_after(&code[sh.body..latch - 1]);
+        }
         if let Err(e) = r {
             *self = snap;
             return Err(Error(format!("{} (in the waterfall loop at +{at:#x})", e.0)));
@@ -255,12 +258,14 @@ impl Tx {
             self.guards.push(e);
         }
         let mut r = Ok(());
+        self.h36_body(true);
         for i in &code[sh.body..latch - 1] {
             r = self.exec(i).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)));
             if r.is_err() {
                 break;
             }
         }
+        self.h36_body(false);
         self.guards.truncate(glen);
         r?;
         Ok(entry)

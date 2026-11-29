@@ -75,6 +75,7 @@ pub struct PixelRegisters {
     pub db_shader_control: u32,
     pub cb_shader_mask: u32,
     pub wave32: bool,
+    pub ps_input_addr: u32,
 }
 
 pub fn pixel_registers(container: &[u8]) -> Result<PixelRegisters, String> {
@@ -95,7 +96,7 @@ pub fn pixel_registers(container: &[u8]) -> Result<PixelRegisters, String> {
     if wave != 0 && wave != 32 {
         return Err(format!("FSSM wave size byte {wave} (32 or 0 measured)"));
     }
-    Ok(PixelRegisters { z_format: w(0x180)?, db_shader_control: w(0x18c)?, cb_shader_mask: w(0x190)?, wave32: wave == 32 })
+    Ok(PixelRegisters { z_format: w(0x180)?, db_shader_control: w(0x18c)?, cb_shader_mask: w(0x190)?, wave32: wave == 32, ps_input_addr: w(0x188)? })
 }
 
 fn fssm(container: &[u8]) -> Result<Vec<u8>, String> {

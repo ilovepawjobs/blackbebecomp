@@ -265,7 +265,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn custom_heap_properties_follow_the_gdk_table() {
+    fn custom_heap_properties_follow_the_platform_table() {
         assert_eq!(custom_heap_properties(2), HeapProperties { heap_type: 4, cpu_page_property: 2, memory_pool_preference: 1, creation_node_mask: 1, visible_node_mask: 1 });
         assert_eq!(custom_heap_properties(1).cpu_page_property, 1);
         assert_eq!(custom_heap_properties(1).memory_pool_preference, 1);

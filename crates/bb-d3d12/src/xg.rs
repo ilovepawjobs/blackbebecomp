@@ -7,7 +7,6 @@ use std::sync::OnceLock;
 const ANACONDA: u32 = 5;
 
 const CANDIDATES: &[&str] = &[
-    r"C:\Program Files (x86)\Microsoft GDK\261000\GXDK\bin\Scarlett\xg_xs.dll",
 ];
 
 struct Library(usize);
@@ -24,11 +23,11 @@ fn library() -> Option<usize> {
                 if let Some(set) = proc(m, c"XGSetHardwareVersion") {
                     unsafe { std::mem::transmute::<usize, unsafe extern "C" fn(u32)>(set)(ANACONDA) };
                 }
-                crate::trace(format_args!("XG: the GDK's xg_xs.dll from {p}, hardware Xbox Series X"));
+                crate::trace(format_args!("XG: xg_xs.dll from {p}, hardware Xbox Series X"));
                 return Library(m);
             }
         }
-        eprintln!("Blackbebe: the GDK's xg_xs.dll was not found (set BLACKBEBE_XG_DLL): texture layouts cannot be computed");
+        eprintln!("Blackbebe: xg_xs.dll was not found (set BLACKBEBE_XG_DLL): texture layouts cannot be computed");
         Library(0)
     });
     (l.0 != 0).then_some(l.0)
