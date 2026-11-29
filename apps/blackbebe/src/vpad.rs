@@ -23,7 +23,6 @@ fn env_flag(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !matches!(v.to_str(), Some("0" | "false" | "off" | "")))
 }
 
-// BLACKBEBE_PAD is a scripted schedule; BLACKBEBE_PAD_KEYS turns the keyboard into a controller.
 pub fn enabled() -> bool {
     env_flag("BLACKBEBE_PAD") || keys()
 }
@@ -56,31 +55,30 @@ fn down(key: i32) -> bool {
     unsafe { GetAsyncKeyState(key) as u16 & 0x8000 != 0 }
 }
 
-// The GameInputGamepadState layout: buttons, two triggers, two thumbsticks.
 fn keyboard_state() -> (u32, [f32; 6]) {
     if !keys() || !focused() {
         return (0, [0.0; 6]);
     }
     let mut b = 0u32;
-    if down(0x09) { b |= 0x1 }    // Tab: Menu
-    if down(0x5A) { b |= 0x2 }    // Z: View
-    if down(0x0D) || down(0x20) { b |= 0x4 } // Enter / Space: A
-    if down(0x1B) || down(0x08) { b |= 0x8 } // Escape / Backspace: B
-    if down(0x58) { b |= 0x10 }   // X: X
-    if down(0x59) { b |= 0x20 }   // Y: Y
-    if down(0x26) { b |= 0x40 }   // Up arrow: D-pad up
-    if down(0x28) { b |= 0x80 }   // Down arrow: D-pad down
-    if down(0x25) { b |= 0x100 }  // Left arrow: D-pad left
-    if down(0x27) { b |= 0x200 }  // Right arrow: D-pad right
-    if down(0x51) { b |= 0x400 }  // Q: left shoulder
-    if down(0x45) { b |= 0x800 }  // E: right shoulder
+    if down(0x09) { b |= 0x1 }
+    if down(0x5A) { b |= 0x2 }
+    if down(0x0D) || down(0x20) { b |= 0x4 }
+    if down(0x1B) || down(0x08) { b |= 0x8 }
+    if down(0x58) { b |= 0x10 }
+    if down(0x59) { b |= 0x20 }
+    if down(0x26) { b |= 0x40 }
+    if down(0x28) { b |= 0x80 }
+    if down(0x25) { b |= 0x100 }
+    if down(0x27) { b |= 0x200 }
+    if down(0x51) { b |= 0x400 }
+    if down(0x45) { b |= 0x800 }
     let mut axes = [0.0f32; 6];
-    if down(0x57) { axes[3] = 1.0 } // W: left stick up
-    if down(0x53) { axes[3] = -1.0 } // S: left stick down
-    if down(0x41) { axes[2] = -1.0 } // A: left stick left
-    if down(0x44) { axes[2] = 1.0 } // D: left stick right
-    if down(0x10) { axes[0] = 1.0 } // Shift: left trigger pressure
-    if down(0x11) { axes[1] = 1.0 } // Ctrl: right trigger pressure
+    if down(0x57) { axes[3] = 1.0 }
+    if down(0x53) { axes[3] = -1.0 }
+    if down(0x41) { axes[2] = -1.0 }
+    if down(0x44) { axes[2] = 1.0 }
+    if down(0x10) { axes[0] = 1.0 }
+    if down(0x11) { axes[1] = 1.0 }
     (b, axes)
 }
 

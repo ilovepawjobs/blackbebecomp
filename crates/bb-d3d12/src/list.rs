@@ -401,17 +401,17 @@ unsafe extern "system" fn dispatch_x(this: *mut Header, x: u32, y: u32, z: u32, 
 unsafe extern "system" fn barrier(_this: *mut Header, _groups: u32, _barrier_groups: *const c_void) {
     BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-unsafe extern "system" fn copy_texture_region_x(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX, _flags: u32) {
+unsafe extern "system" fn copy_texture_region_x(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX, flags: u32) {
     unsafe {
         if let (Some(d), Some(s)) = (dst.as_ref(), src.as_ref()) {
-            crate::draw::copy_texture_region(this, d, x, y, z, s, src_box.as_ref());
+            crate::draw::copy_texture_region(this, d, x, y, z, s, src_box.as_ref(), flags);
         }
     }
 }
 unsafe extern "system" fn copy_texture_region(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX) {
     unsafe { copy_texture_region_x(this, dst, x, y, z, src, src_box, 0) };
 }
-unsafe extern "system" fn copy_resource_x(this: *mut Header, dst: *mut Header, src: *mut Header, _flags: u32) {
+unsafe extern "system" fn copy_resource_x(this: *mut Header, dst: *mut Header, src: *mut Header, flags: u32) {
     if dst.is_null() || src.is_null() {
         return;
     }
@@ -419,7 +419,7 @@ unsafe extern "system" fn copy_resource_x(this: *mut Header, dst: *mut Header, s
     match (d.desc.dimension == 1, s.desc.dimension == 1) {
         (true, true) if !crate::draw::gpu_written(dst) && !crate::draw::gpu_written(src) => push(this, Op::Copy { dst: d.va, src: s.va, bytes: s.desc.width.min(d.desc.width) }),
         (true, true) => crate::draw::copy_buffer_gpu(this, dst, src),
-        (false, false) => crate::draw::copy_resource(this, dst, src),
+        (false, false) => crate::draw::copy_resource(this, dst, src, flags),
         _ => {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {

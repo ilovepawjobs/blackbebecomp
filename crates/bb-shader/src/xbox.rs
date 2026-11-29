@@ -54,15 +54,48 @@ pub fn compute_info(container: &[u8]) -> Result<(u32, [u32; 3], bool), String> {
     Ok((w(0x138)?, [w(0x13c)?, w(0x140)?, w(0x144)?], wave == 32))
 }
 
+fn stage_record(f: &[u8]) -> Result<(usize, usize), String> {
+    let live: Vec<(usize, u64)> = (0..12).filter_map(|j| u64_at(f, 0x18 + 8 * j).map(|v| (j, v))).filter(|(_, v)| *v != 0xDEAD_BEEF_DEAD_BEEF).collect();
+    let [(slot, record)] = live[..] else { return Err(format!("{} FSSM stage slots present (1 measured)", live.len())) };
+    Ok((slot, 0x10 + record as usize))
+}
+
 pub fn isa(container: &[u8]) -> Result<(Vec<u8>, usize), String> {
     let f = fssm(container)?;
-    let live: Vec<(usize, u64)> = (0..12).filter_map(|j| u64_at(&f, 0x18 + 8 * j).map(|v| (j, v))).filter(|(_, v)| *v != 0xDEAD_BEEF_DEAD_BEEF).collect();
-    let [(slot, record)] = live[..] else { return Err(format!("{} FSSM stage slots present (1 measured)", live.len())) };
-    let r = 0x10 + record as usize;
+    let (slot, r) = stage_record(&f)?;
     let (code_off, code_size) = (u64_at(&f, r).ok_or("a short stage record")?, u64_at(&f, r + 8).ok_or("a short stage record")?);
     let at = 0x10 + code_off as usize;
     let code = f.get(at..at + code_size as usize).ok_or("the stage's code runs past the FSSM object")?;
     Ok((code.to_vec(), slot))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PixelRegisters {
+    pub z_format: u32,
+    pub db_shader_control: u32,
+    pub cb_shader_mask: u32,
+    pub wave32: bool,
+}
+
+pub fn pixel_registers(container: &[u8]) -> Result<PixelRegisters, String> {
+    let f = fssm(container)?;
+    let (slot, r) = stage_record(&f)?;
+    if slot != 5 {
+        return Err(format!("the shader is in FSSM slot {slot}, not the pixel slot 5"));
+    }
+    if r != 0xc0 {
+        return Err(format!("the pixel stage record is at FSSM+{r:#x} (0xc0 measured)"));
+    }
+    let code_at = 0x10 + u64_at(&f, r).ok_or("a short stage record")? as usize;
+    if code_at < r + 0x194 {
+        return Err(format!("the pixel stage's code starts at FSSM+{code_at:#x}, inside the measured register block"));
+    }
+    let w = |o: usize| u32_at(&f, r + o).ok_or("a short FSSM object");
+    let wave = *f.get(r + 0x14).ok_or("a short FSSM object")?;
+    if wave != 0 && wave != 32 {
+        return Err(format!("FSSM wave size byte {wave} (32 or 0 measured)"));
+    }
+    Ok(PixelRegisters { z_format: w(0x180)?, db_shader_control: w(0x18c)?, cb_shader_mask: w(0x190)?, wave32: wave == 32 })
 }
 
 fn fssm(container: &[u8]) -> Result<Vec<u8>, String> {
@@ -124,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn p000_code_matches_the_kits_dump() {
+    fn p000_code_matches_the_reference_dump() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runs/used");
         for (file, size, slot, first) in [("p000_vs.dxbc", 384, 4, 0xD580_267Fu32), ("p000_ps.dxbc", 256, 5, 0xD580_C63D)] {
             let Ok(b) = std::fs::read(dir.join(file)) else { return };
@@ -133,4 +166,6 @@ mod tests {
             assert_eq!(u32::from_le_bytes(code[0..4].try_into().unwrap()), first, "{file}");
         }
     }
+
+
 }

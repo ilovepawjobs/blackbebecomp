@@ -39,6 +39,10 @@ mod tests {
                     } else if kind == "vs" && ins.iter().any(|i| i.name == "S_SWAPPC_B64") {
                         let inputs = [super::translate::VertexInput { vgpr: 4, mask: 3, format: 16, slot: 0, offset: 0, instance_step: None }, super::translate::VertexInput { vgpr: 8, mask: 1, format: 42, slot: 0, offset: 8, instance_step: None }];
                         super::translate::translate_with_inputs(&ins, &inputs).map_err(|e| e.0)
+                    } else if kind == "ps" {
+                        let r = super::xbox::pixel_registers(b).ok();
+                        let ex = r.map(|r| super::translate::Exports { vs_out_cntl: 0, z_format: r.z_format, db_shader_control: r.db_shader_control });
+                        super::translate::translate_exports_wave(st, &ins, &[], ex, r.map(|r| r.wave32)).map_err(|e| e.0)
                     } else {
                         translate(st, &ins, &[]).map_err(|e| e.0)
                     }
@@ -292,14 +296,49 @@ mod tests {
             t.resources.iter().find_map(|r| if let Resource::TableRwTyped { stores, .. } = r { Some(*stores) } else { None }).expect("a typed store")
         };
         let s = stores(&sample);
-        assert_eq!(s, 0x08, "XYZW, every component limited");
+        assert_eq!(s, 0x208, "XYZW, every component limited to 16 bits");
+        assert!(!typed_store_ok(62, s) && !typed_store_ok(30, s));
         assert!(typed_store_ok(12, s) && typed_store_ok(57, s) && typed_store_ok(42, s));
         let mut plain: Vec<u32> = sample[..8].to_vec();
         plain.push(0x7E000304);
         plain.extend_from_slice(&sample[10..]);
         let s = stores(&plain);
-        assert_eq!(s, 0x108);
-        assert!(!typed_store_ok(12, s) && !typed_store_ok(57, s) && typed_store_ok(42, s));
+        assert_eq!(s, 0x308);
+        assert!(typed_store_ok(42, s));
+        assert_eq!(typed_store_ok(12, s) && typed_store_ok(57, s), super::translate::narrow_stores_saturate());
+    }
+
+    #[test]
+    fn stop_after_the_code_is_the_one_reported() {
+        let sample: [u32; 37] = [
+            0xD580F041, 0x03FEAB2E, 0x883AE717, 0xD580E1B4, 0x03FFA17A, 0xE3F320A5,
+            0xBFA00003,
+            0xBE880305,
+            0xBE850380,
+            0xD7460000, 0x04010C06,
+            0xF4080002, 0xFA000000,
+            0xBE890380,
+            0xBE84047E,
+            0xBF8CC07F,
+            0xE030203C, 0x80000500,
+            0xE0382000, 0x80000100,
+            0xBF8C3F71,
+            0x360A0AFF, 0x00FFFFFF,
+            0x340A0A85,
+            0x7E000505,
+            0x7DA40A00,
+            0xF4080004, 0x00000000,
+            0xBF8C0070, 0xBF800000, 0xBF800000, 0xBF800000,
+            0xE01C2000, 0x80000100,
+            0xBE843A04,
+            0xBF89FFF4,
+            0xBF810000,
+        ];
+        let b: Vec<u8> = sample.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let ins = super::decode::decode(&b).unwrap();
+        let rsrc2 = 6 << 1 | 1 << 7;
+        let e = super::translate::translate_compute_wave(&ins, rsrc2, [64, 1, 1], false, false).map(|_| ()).unwrap_err().0;
+        assert_eq!(e, "+0x94 after the last instruction: a descriptor at a run-time address used as a typed buffer written is not written yet");
     }
 
     #[test]

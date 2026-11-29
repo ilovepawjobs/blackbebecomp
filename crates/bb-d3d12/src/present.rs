@@ -64,6 +64,41 @@ pub struct PlaneParameters {
     pub token: u64,
     pub resource_count: u32,
     pub resources: *const *mut Header,
+    pub src_view_rects: *const [i32; 4],
+    pub dest_placement_base: *const [f32; 4],
+    pub color_space: u32,
+    pub scale_filter: u32,
+    pub extended_desc_count: u32,
+    pub extended_descs: *const u8,
+    pub flags: u32,
+}
+
+unsafe fn log_planes(plane_count: u32, planes: *const PlaneParameters) {
+    static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
+    let mut text = format!("{plane_count} planes");
+    if !planes.is_null() {
+        for i in 0..plane_count.min(4) as usize {
+            let p = unsafe { &*planes.add(i) };
+            let mut rs = Vec::new();
+            for k in 0..p.resource_count.min(4) as usize {
+                let r = if p.resources.is_null() { std::ptr::null_mut() } else { unsafe { *p.resources.add(k) } };
+                if r.is_null() {
+                    rs.push("null".to_string());
+                } else {
+                    let d = unsafe { crate::resource::state(r) }.desc;
+                    rs.push(format!("{}x{} format {} flags {:#x}", d.width, d.height, d.format, d.flags));
+                }
+            }
+            let (src, dst) = unsafe { (p.src_view_rects.as_ref().copied(), p.dest_placement_base.as_ref().copied()) };
+            text += &format!("; plane {i}: {} resources [{}], colour space {}, scale filter {}, source rect {src:?}, placement {dst:?}, flags {:#x}", p.resource_count, rs.join(", "), p.color_space, p.scale_filter, p.flags);
+        }
+    }
+    let mut last = LAST.lock().unwrap();
+    if last.0 != text && last.1 < 24 {
+        last.1 += 1;
+        crate::warn(format_args!("PresentX at frame {}: {text}", PRESENTS.load(Relaxed) + 1));
+        last.0 = text;
+    }
 }
 
 fn transition(resource: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
@@ -180,7 +215,8 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
     }
     let n = PRESENTS.fetch_add(1, Relaxed) + 1;
     crate::census::presented(n);
-    crate::framenotes::presented(n);
+    crate::framenotes::presented(n, Some(queue), source.as_ref());
+    crate::pix::presented(n, crate::framenotes::scene_start());
     title_fps();
     if n <= 3 || n % 300 == 0 {
         crate::trace(format_args!("PresentX: frame {n} shown"));
@@ -229,15 +265,17 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
             crate::draw::RESIDENT_HASH_US.swap(0, Relaxed) as f64 / 1000.0
         ));
         crate::trace(format_args!(
-            "queries so far: {} begun, {} ended, {} ended early at a piece's end, {} resolved, {} bytes copied back to the title, {} calls refused; results not zero over the last 300 frames: {}",
+            "queries so far: {} begun, {} ended, {} ended early at a piece's end, {} resolved; texture-to-buffer copies read back: {}; {} bytes copied back to the title, {} calls refused; 8-byte words not zero in what came back over the last 300 frames: {}",
             crate::query::BEGUN.load(Relaxed),
             crate::query::ENDED.load(Relaxed),
             crate::query::SPLIT.load(Relaxed),
             crate::query::RESOLVED.load(Relaxed),
+            crate::draw::READ_BACKS.load(Relaxed),
             crate::query::COPIED_BACK.load(Relaxed),
             crate::query::REFUSED.load(Relaxed),
             crate::query::NONZERO.swap(0, Relaxed)
         ));
+        crate::trace(format_args!("pipeline builds left for a later frame so far (frame build budget): {}; PC pipelines made on helper threads so far: {}", crate::draw::BUILDS_DEFERRED.load(Relaxed), crate::draw::PC_MADE_ASYNC.load(Relaxed)));
         let skips = crate::draw::take_skips();
         let total: u64 = skips.iter().map(|(_, n)| n).sum();
         if total > 0 {
@@ -278,6 +316,7 @@ pub unsafe extern "system" fn present_x(queue: *mut Header, plane_count: u32, pl
             crate::warn(format_args!("present {} on queue {queue:p}: plane 0 resource {r:#x} PC {:?} ({plane_count} planes)", N.load(Relaxed), pc.map(|p| windows::core::Interface::as_raw(&p))));
         }
     }
+    unsafe { log_planes(plane_count, planes) };
     let token = unsafe { planes.as_ref().filter(|_| plane_count > 0).map(|p| p.token).unwrap_or(0) };
     let resource = unsafe {
         planes.as_ref().filter(|p| plane_count > 0 && p.resource_count > 0 && !p.resources.is_null()).map(|p| *p.resources)
@@ -294,6 +333,7 @@ pub unsafe extern "system" fn present_x(queue: *mut Header, plane_count: u32, pl
         let mut shown = SHOWN.lock().unwrap();
         if !shown.contains(&raw) && shown.len() < 16 {
             shown.push(raw);
+            crate::probe::shown(p);
         }
     }
     let q = unsafe { crate::queue::state(queue) };

@@ -9,7 +9,7 @@ pub use ngg::{MeshInfo, translate_mesh};
 
 #[path = "wave.rs"]
 mod wave;
-pub use wave::packet_ps_wave32;
+pub use wave::{lane_bad, lane_decls, lane_prologue, packet_ps_wave32};
 
 #[path = "h4.rs"]
 mod h4;
@@ -21,6 +21,27 @@ mod h10;
 pub use h6::{d16_sample_enabled, with_d16_sample};
 #[path = "h9.rs"]
 mod h9;
+#[path = "h13.rs"]
+mod h13;
+#[path = "h15.rs"]
+mod h15;
+#[path = "h18.rs"]
+mod h18;
+#[path = "h20.rs"]
+mod h20;
+#[path = "h23.rs"]
+mod h23;
+#[path = "h24.rs"]
+mod h24;
+
+#[path = "h19.rs"]
+mod h19;
+
+#[path = "h25.rs"]
+mod h25;
+
+#[path = "h26.rs"]
+mod h26;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -33,7 +54,7 @@ pub enum Stage {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Resource {
     TableBuffer { user: u8, offset: u32, index: Index },
-    TableTexture { user: u8, offset: u32, index: Index, dim: u32 },
+    TableTexture { user: u8, offset: u32, index: Index, dim: u32, d16: bool },
     VertexBuffer { slot: u32 },
     StaticSampler([u32; 4]),
     TableImage { user: u8, offset: u32, dim: u32, uav: bool, index: Index, d16: bool },
@@ -217,13 +238,17 @@ pub struct Exports {
 }
 
 pub fn packet_exports(w: &[u32]) -> Option<Exports> {
-    if (95..=105).contains(&w.len()) && w[60] == u32::MAX {
+    if packet_legacy(w) {
         return Some(Exports { vs_out_cntl: w[38], z_format: w[24], db_shader_control: w[26] });
     }
     if (116..=130).contains(&w.len()) && w[81] == u32::MAX {
         return Some(Exports { vs_out_cntl: w[59], z_format: w[45], db_shader_control: w[47] });
     }
     None
+}
+
+pub fn packet_legacy(w: &[u32]) -> bool {
+    (95..=105).contains(&w.len()) && w[1] == 4 && w[29] == 0x0602_01BC && w[86] == u32::MAX
 }
 
 #[derive(Clone, Debug, Default)]
@@ -304,6 +329,10 @@ struct Tx {
     wrap_at: usize,
     h6: bool,
     h9: h9::H9,
+    h23: h23::H23,
+    h24: h24::H24,
+    h25: Vec<h25::Read>,
+    h26: h26::H26,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -397,6 +426,7 @@ struct LoopCx {
     guards_at: usize,
     div_at: u32,
     first_lanes: Vec<(usize, u32)>,
+    once: Option<usize>,
 }
 
 struct LoopOut {
@@ -426,6 +456,7 @@ struct PathEnd {
     ex: ExState,
     rtz: Option<bool>,
     ngg: ngg::NggPath,
+    h23: Vec<(u32, u32, u32)>,
 }
 
 impl Default for ExState {
@@ -611,7 +642,7 @@ impl Tx {
                         }
                         None => String::new(),
                     };
-                    format!("(r{res}.Load({offset}u{extra}) * {mul}u + {add}u)")
+                    format!("(r{res}.Load({}) * {mul}u + {add}u)", at_view(res, format!("{offset}u{extra}")))
                 }
                 other => return err(format!("s{n} holds {other:?} where a value is read")),
             },
@@ -704,6 +735,9 @@ impl Tx {
             return r;
         }
         if let Some(r) = self.h6_step(i) {
+            return r;
+        }
+        if let Some(r) = self.h13_step(i) {
             return r;
         }
         if self.h10_step(i)? {
@@ -932,7 +966,7 @@ impl Tx {
                 let e = self.fout(i, format!("float(({x} >> {}u) & 0xFFu)", 8 * k));
                 self.line(format!("{v} = asuint({e});"));
             }
-            "S_WQM_B64" if self.stage == Stage::Pixel => {
+            "S_WQM_B64" | "S_WQM_B32" if self.h15_wqm_here(i) => {
                 let d = i.bits(22, 16);
                 let src = i.src(7, 0);
                 let (x, ux) = self.mask_expr(src)?;
@@ -966,6 +1000,7 @@ impl Tx {
                         self.mfacts[m as usize].within.sort();
                     }
                 }
+                self.h15_wqm_scc(i, made);
             }
             "V_READFIRSTLANE_B32" => {
                 let src = i.src(8, 0);
@@ -978,8 +1013,9 @@ impl Tx {
                     _ => true,
                 };
                 let x = self.u(src)?;
-                if uniform {
+                if uniform || self.h24_first_lane() {
                     self.line(format!("s{d} = {x};"));
+                } else if self.h25_first_lane(i, d)? {
                 } else {
                     self.ex_read()?;
                     self.first_lane_read(i, d, &x)?;
@@ -993,6 +1029,7 @@ impl Tx {
                 match (d, &v) {
                     (124, _) => {}
                     (126, _) | (127, _) => {}
+                    (_, _) if self.h18_vcc_copy(d, src) => {}
                     (_, _) if d < 106 && matches!(src, Operand::Scc) => {
                         self.check_scc()?;
                         self.line(format!("s{d} = scc;"));
@@ -1118,7 +1155,7 @@ impl Tx {
                 };
                 for k in 0..n {
                     let reg = d + k;
-                    self.line(format!("s{reg} = r{r}.Load({}u{soff});", off + 4 * k));
+                    self.line(format!("s{reg} = r{r}.Load({});", at_view(r, format!("{}u{soff}", off + 4 * k))));
                     self.sgprs_used = self.sgprs_used.max(reg + 1);
                     self.sset(reg, S::Value);
                     let drawable = reg < 106 && r <= u16::MAX as usize && !self.resources[r].is_dynamic();
@@ -1504,6 +1541,7 @@ impl Tx {
             let e = match (i.name, other) {
                 ("S_AND_B32", S::Const(c)) if c & !0xFFF == 0 => format!("({tg} & {c}u)"),
                 ("S_BFE_U32", S::Const(c)) if matches!(sa, S::TgSize) && (c & 31) + ((c >> 16) & 0x7F) <= 12 => format!("bb_bfe({tg}, {}u, {}u)", c & 31, (c >> 16) & 0x7F),
+                ("S_BFE_U32", S::Const(c)) if matches!(sa, S::TgSize) && (c & 31) >= 20 && (c & 31) + ((c >> 16) & 0x7F) <= 25 => format!("bb_bfe(((bb_gidx / {w}u) & 31u), {}u, {}u)", (c & 31) - 20, (c >> 16) & 0x7F),
                 _ => return err(format!("{} on TG_SIZE with {other:?} (only bits [11:0] are written)", i.name)),
             };
             if d >= 106 {
@@ -1729,7 +1767,7 @@ impl Tx {
     }
 
     fn facts(&self, o: Operand) -> MaskFacts {
-        match o {
+        match self.h18_norm(o) {
             Operand::ExecLo => self.exec_facts(),
             Operand::Int(0) => MaskFacts::none(),
             Operand::VccLo => self.facts_in(&self.s, 106),
@@ -1778,6 +1816,7 @@ impl Tx {
     }
 
     fn mask_expr_raw(&self, o: Operand) -> Result<(String, bool), Error> {
+        let o = self.h18_norm(o);
         match o {
             Operand::ExecLo => Ok(if self.masked { ("bb_ex".into(), self.ex_uniform) } else { ("true".into(), true) }),
             Operand::Int(0) => Ok(("false".into(), true)),
@@ -1948,6 +1987,7 @@ impl Tx {
             return self.mesh_exec(i);
         }
         self.lane_checks(i)?;
+        self.h23_write(i);
         if matches!(i.format, Format::Vop1 | Format::Vop2) && i.bits(8, 0) == 250 {
             return self.dpp(i);
         }
@@ -1978,14 +2018,19 @@ impl Tx {
             self.sdwa(i)
         } else {
             self.cur_uniform = self.inst_uniform(i);
-            self.step(i).map(|_| {
+            if self.h23_compare(i) {
+                self.cur_uniform = true;
+            }
+            let r = self.step(i).map(|_| {
                 let u = self.cur_uniform;
                 for d in self.vgpr_dests(i) {
                     if (d as usize) < self.uniform.len() {
                         self.uniform[d as usize] = u;
                     }
                 }
-            })
+            });
+            self.h23_compare_end();
+            r
         };
         if wrap {
             self.wrapping = false;
@@ -2295,6 +2340,7 @@ impl Tx {
                 let e = self.wave_any(id);
                 self.line(format!("scc = {e} ? 1u : 0u;"));
             }
+            (None, None) if self.h24_own(id) => self.line(format!("scc = lm{id} ? 1u : 0u;")),
             (known, _) => {
                 self.scc_bad = true;
                 self.scc_mask = if known.is_none() { Some(id) } else { None };
@@ -2344,7 +2390,7 @@ impl Tx {
     }
 
     fn mref(&self, o: Operand) -> MRef {
-        match o {
+        match self.h18_norm(o) {
             Operand::Int(0) => MRef::None,
             Operand::Int(-1) => MRef::All,
             Operand::ExecLo => if self.masked { self.ex_id.map(MRef::Id).unwrap_or(MRef::Other) } else { MRef::All },
@@ -2402,7 +2448,7 @@ impl Tx {
     }
 
     fn mask_id(&self, o: Operand) -> Option<u32> {
-        match o {
+        match self.h18_norm(o) {
             Operand::ExecLo if self.masked => self.ex_id,
             Operand::VccLo => if let S::Mask(m) = self.s[106] { Some(m) } else { None },
             Operand::Sgpr(n) => if let S::Mask(m) = self.s[n as usize] { Some(m) } else { None },
@@ -2411,7 +2457,7 @@ impl Tx {
     }
 
     fn all_of(&self, o: Operand) -> bool {
-        match o {
+        match self.h18_norm(o) {
             Operand::ExecLo => !self.masked,
             Operand::Int(-1) => true,
             Operand::VccLo => self.mask_in(&self.s, 106).is_some_and(|m| m.2),
@@ -2477,7 +2523,7 @@ impl Tx {
 
     fn mov_mask(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(22, 16);
-        let src = i.src(7, 0);
+        let src = self.h18_norm(i.src(7, 0));
         if matches!(src, Operand::ExecLo) && d != 126 {
             self.ex_read()?;
             if let (true, Some(e)) = (self.masked, self.ex_id) {
@@ -2566,7 +2612,7 @@ impl Tx {
                     }
                     None => String::new(),
                 };
-                format!("r{res}.Load({offset}u{extra})")
+                format!("r{res}.Load({})", at_view(res, format!("{offset}u{extra}")))
             }
             Expr::Src(Src::Expr(id)) => {
                 let inner = self.exprs[*id as usize].clone();
@@ -2579,7 +2625,7 @@ impl Tx {
             Expr::Src(Src::Run(n)) => format!("bb_dyn{n}"),
             Expr::Load { res, offset } => {
                 let o = self.render(offset);
-                format!("r{res}.Load({o})")
+                format!("r{res}.Load({})", at_view(res, o))
             }
             Expr::Op(op, a, b) => {
                 let (x, y) = (self.render(a), self.render(b));
@@ -2840,7 +2886,7 @@ impl Tx {
     }
 
     fn is_mask(&self, o: Operand) -> bool {
-        match o {
+        match self.h18_norm(o) {
             Operand::ExecLo => true,
             Operand::VccLo => matches!(self.s[106], S::Mask(_)),
             Operand::Sgpr(n) => matches!(self.s[n as usize], S::Mask(_)),
@@ -3174,7 +3220,21 @@ impl Tx {
                 self.mesh_point();
             }
             if let Some(latch) = (k..hi).rev().find(|&b| is_branch(code[b].name) && branch_target(index, &code[b]) == Some(k)) {
-                k = self.lp(code, index, k, k, latch, hi)?;
+                self.h25_loop(code, index, k, latch);
+                match self.h19_waterfall(code, k, latch) {
+                    Ok(Some(next)) => k = next,
+                    Ok(None) => k = self.lp(code, index, k, k, latch, hi)?,
+                    Err(mine) => {
+                        let snap = self.clone();
+                        match self.lp(code, index, k, k, latch, hi) {
+                            Ok(next) => k = next,
+                            Err(_) => {
+                                *self = snap;
+                                return Err(mine);
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             let i = &code[k];
@@ -3207,12 +3267,23 @@ impl Tx {
             }
             if !is_branch(i.name) {
                 self.exec(i).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))?;
+                self.h24_after(i);
                 k += 1;
                 continue;
             }
             let Some(mut t) = branch_target(index, i) else { return err(format!("+{:#x} {}: its target is not an instruction", i.at, i.name)) };
             if t > hi && goes_to(code, index, hi, t) {
                 t = hi;
+            }
+            if t > k && t <= hi {
+                if let Some(x) = self.h20_block(code, index, k, t, hi)? {
+                    k = x;
+                    continue;
+                }
+            }
+            if let Some(x) = self.h24_tail(code, index, k, t, hi)? {
+                k = x;
+                continue;
             }
             let cond = self.classify(i)?;
             if t > k && t <= hi {
@@ -3240,7 +3311,9 @@ impl Tx {
                     }
                     Cond::Any { id, if_some: false } if has_else => ("true".into(), Some(id)),
                     Cond::Any { id, if_some: false } => {
+                        let b = k;
                         k = self.maybe_skipped(code, index, Inner::Code(k + 1, t), id, None, i)?;
+                        self.h26_landed(code, index, b, t);
                         continue;
                     }
                     Cond::Any { .. } => return err(format!("+{:#x} {}: a forward branch taken when some lane of a mask is on (the code it skips runs only when none is) is not written yet", i.at, i.name)),
@@ -3302,6 +3375,7 @@ impl Tx {
                     let e = self.wave_any(id);
                     Cond::Uniform(if if_some { format!("!{e}") } else { e })
                 }
+                None if self.h24_own(id) => Cond::Uniform(if if_some { format!("!lm{id}") } else { format!("lm{id}") }),
                 None => Cond::Any { id, if_some },
             },
             c => c,
@@ -3354,7 +3428,7 @@ impl Tx {
     }
 
     fn path(&self) -> PathEnd {
-        PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex: self.ex_state(), rtz: self.f16_rtz, ngg: ngg::NggPath(self.ngg.clone()) }
+        PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex: self.ex_state(), rtz: self.f16_rtz, ngg: ngg::NggPath(self.ngg.clone()), h23: self.h23.cur.clone() }
     }
 
     fn set_path(&mut self, p: &PathEnd) {
@@ -3362,6 +3436,7 @@ impl Tx {
         self.ex_none_scc = None;
         self.s = p.s.clone();
         self.uniform = p.u.clone();
+        self.h23.cur = p.h23.clone();
         self.set_ex_state(&p.ex);
         self.f16_rtz = p.rtz;
     }
@@ -3440,6 +3515,7 @@ impl Tx {
         let start = self.path();
         let start_within = self.ex_within(m);
         let wmark = self.swrites.len();
+        self.h26_enter(index, &inner, i);
         let first = self.masks.len() as u32;
         let glen = self.guards.len();
         self.guards.push(m);
@@ -3479,6 +3555,7 @@ impl Tx {
         written.dedup();
         let mut copies: BTreeMap<u32, u32> = BTreeMap::new();
         let mut lines = Vec::new();
+        let mut h26_last = Vec::new();
         for &n in &written {
             let n = n as usize;
             if n >= self.s.len() {
@@ -3510,9 +3587,15 @@ impl Tx {
                         if matches!(b, S::Mask(_)) { S::Mask(p) } else { S::MaskHi(p) }
                     }
                 }
-                _ => S::Diverged,
+                _ => {
+                    if n < 106 && b != S::Diverged {
+                        h26_last.push((n, b.clone()));
+                    }
+                    S::Diverged
+                }
             };
         }
+        self.h26.last = if alt.is_none() { h26_last } else { Vec::new() };
         if written.contains(&999) {
             self.scc_bad = true;
             self.scc_mask = None;
@@ -3651,6 +3734,7 @@ impl Tx {
     }
 
     fn jump_out(&mut self, t: usize, cond: Option<Cond>, i: &Instr) -> Result<(), Error> {
+        self.h20_jump(t, &cond, i)?;
         let l = self.loops.last().unwrap();
         let normal = t == l.latch + 1;
         if !normal && l.exit.is_some_and(|e| e != t) {
@@ -3715,6 +3799,7 @@ impl Tx {
 
     fn lp_at(&mut self, code: &[Instr], index: &At, head: usize, entry: usize, latch: usize, hi: usize) -> Result<usize, Error> {
         let cut = self.masks.len() as u32;
+        self.h23.cur.clear();
         self.loops.push(LoopCx { latch, depth: self.depth + 1, out: format!("bb_out{latch}_{cut}"), guards_at: self.guards.len(), div_at: self.div_depth, ..Default::default() });
         let wmark = self.swrites.len();
         let r = self.lp_in(code, index, head, entry, latch, cut);
@@ -4121,6 +4206,7 @@ impl Tx {
         };
         self.s = paths[0].s.clone();
         self.uniform = paths[0].u.clone();
+        self.h23_join(&paths.iter().map(|p| p.h23.clone()).collect::<Vec<_>>());
         for p in &paths[1..] {
             self.merge_into(&p.s, &p.u, Some(&mut *phis));
         }
@@ -4223,7 +4309,7 @@ impl Tx {
         for p in &paths[1..] {
             ngg.join(&p.ngg.0);
         }
-        let out = PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex, rtz, ngg: ngg::NggPath(ngg) };
+        let out = PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex, rtz, ngg: ngg::NggPath(ngg), h23: self.h23.cur.clone() };
         let mut fix = Vec::new();
         for p in paths {
             let mut f = self.fixups_to(&p.s, &out.s)?;
@@ -4439,7 +4525,7 @@ impl Tx {
             S::Desc { table, offset, i, index } => match *table {
                 S::Table(u) => {
                     let offset = offset + 4 * i as u32;
-                    Ok(self.res(if texture { Resource::TableTexture { user: u, offset, index, dim: 1 } } else { Resource::TableBuffer { user: u, offset, index } }))
+                    Ok(self.res(if texture { Resource::TableTexture { user: u, offset, index, dim: 1, d16: false } } else { Resource::TableBuffer { user: u, offset, index } }))
                 }
                 S::VbTable(_) if index.is_none() => Ok(self.res(Resource::VertexBuffer { slot: (offset + 4 * i as u32) / 16 })),
                 t => err(format!("a descriptor from {t:?} is not written yet")),
@@ -4471,7 +4557,7 @@ impl Tx {
                 Some(0) => "bb_base_instance".to_string(),
                 Some(step) => format!("(bb_base_instance + instance / {step}u)"),
             };
-            self.line(format!("uint {a} = {index} * bb_stride({r}) + {}u;", inp.offset));
+            self.line(format!("uint {a} = {};", at_view(r, format!("{index} * bb_stride({r}) + {}u", inp.offset))));
             let float = comps.iter().any(|(_, _, kind)| matches!(kind, 'f' | 'h' | 'u' | 's'));
             for c in 0..4u32 {
                 if inp.mask >> c & 1 == 0 {
@@ -4553,7 +4639,7 @@ impl Tx {
         let index = if idxen == 1 { self.vgpr(vaddr) } else { "0u".into() };
         let voff = if offen == 1 { self.vgpr(vaddr + idxen) } else { "0u".into() };
         let a = format!("a{}", i.at);
-        self.line(format!("uint {a} = {index} * (bb_stride({r}) & 0xFFFFu) + {voff} + {soff} + {offset}u;"));
+        self.line(format!("uint {a} = {};", at_view(r, format!("{index} * (bb_stride({r}) & 0xFFFFu) + {voff} + {soff} + {offset}u"))));
         let t = format!("e{}", i.at);
         self.line(format!("uint4 {t} = bb_typed(r{r}, {a}, bb_stride({r}) >> 16);"));
         for k in 0..n {
@@ -4586,7 +4672,7 @@ impl Tx {
             None => "0u".into(),
         };
         let a = format!("a{}", i.at);
-        self.line(format!("uint {a} = {index} * {stride} + {voff} + {soff} + {offset}u;"));
+        self.line(format!("uint {a} = {};", at_view(r, format!("{index} * {stride} + {voff} + {soff} + {offset}u"))));
         let n = match i.name {
             "BUFFER_LOAD_DWORD" | "TBUFFER_LOAD_FORMAT_X" => 1,
             "BUFFER_LOAD_DWORDX2" | "TBUFFER_LOAD_FORMAT_XY" => 2,
@@ -4651,7 +4737,7 @@ impl Tx {
         };
         let parts: Vec<String> = (0..n).map(|k| format!("asfloat({})", self.vgpr(addr_reg(i, vaddr, k)))).collect();
         let c = format!("{}({})", ["float", "float2", "float3"][n as usize - 1], parts.join(", "));
-        let t = self.table_texture(srsrc, dim)?;
+        let t = self.table_texture(srsrc, dim, false)?;
         let samp: Vec<S> = (0..4).map(|k| self.s[(ssamp + k) as usize].clone()).collect();
         let sm = self.sampler(&samp)?;
         let coord = c;
@@ -4693,7 +4779,7 @@ impl Tx {
         if (i.bits(63, 63) != 0 && !d16) || i.bits(16, 16) != 0 || i.bits(17, 17) != 0 {
             return err(format!("{} with D16, TFE or LWE is not written yet", i.name));
         }
-        if a16 && (suffix == "_B" || cmp || grad) {
+        if a16 && (cmp || grad) {
             return err(format!("{} with A16 is not written yet", i.name));
         }
         let body = match dim {
@@ -4711,6 +4797,7 @@ impl Tx {
         let cmp_at = bias_n;
         let grad_at = bias_n + cmp as u32;
         let before = grad_at + if grad { 2 * gdims } else { 0 };
+        let before = if a16 && suffix == "_B" { 2 } else { before };
         let comp = |t: &mut Tx, k: u32| -> String {
             if a16 {
                 let v = t.vgpr(addr_reg(i, vaddr, k / 2));
@@ -4723,7 +4810,7 @@ impl Tx {
         let vecn = |n: u32, parts: Vec<String>| format!("{}({})", ["float", "float2", "float3"][n as usize - 1], parts.join(", "));
         let coords: Vec<String> = (before..before + body).map(|k| comp(self, k)).collect();
         let c = vecn(body, coords);
-        let t = self.table_texture(srsrc, dim)?;
+        let t = self.table_texture(srsrc, dim, d16)?;
         let samp: Vec<S> = (0..4).map(|k| self.s[(ssamp + k) as usize].clone()).collect();
         let sm = self.sampler_kind(&samp, cmp)?;
         let call = match (gather, suffix) {
@@ -4783,10 +4870,10 @@ impl Tx {
         Ok(())
     }
 
-    fn table_texture(&mut self, base: u32, dim: u32) -> Result<usize, Error> {
+    fn table_texture(&mut self, base: u32, dim: u32, d16: bool) -> Result<usize, Error> {
         match self.s[base as usize].clone() {
             S::Desc { table, offset, i, index } => match *table {
-                S::Table(u) => Ok(self.res(Resource::TableTexture { user: u, offset: offset + 4 * i as u32, index, dim })),
+                S::Table(u) => Ok(self.res(Resource::TableTexture { user: u, offset: offset + 4 * i as u32, index, dim, d16 })),
                 t => err(format!("a texture descriptor from {t:?} is not written yet")),
             },
             other => err(format!("s{base} holds {other:?} where a texture descriptor is used")),
@@ -4937,7 +5024,7 @@ impl Tx {
             "V_PK_MUL_F16" | "V_PK_ADD_F16" | "V_PK_MAX_F16" | "V_PK_MIN_F16" => {
                 let (a, b) = (i.src(40, 32), i.src(49, 41));
                 for o in [a, b] {
-                    if !matches!(o, Operand::Vgpr(_) | Operand::Sgpr(_) | Operand::Int(0) | Operand::Float(_)) {
+                    if !matches!(o, Operand::Vgpr(_) | Operand::Sgpr(_) | Operand::Int(0) | Operand::Float(_) | Operand::Literal(_)) {
                         return err(format!("{} with operand {o:?} is not written yet", i.name));
                     }
                 }
@@ -5205,7 +5292,7 @@ impl Tx {
             _ => format!("(bb_stride({r}) & 0xFFFFu)"),
         };
         let a = format!("a{}", i.at);
-        self.line(format!("uint {a} = {index} * {stride} + {voff} + {soff} + {offset}u;"));
+        self.line(format!("uint {a} = {};", at_view(r, format!("{index} * {stride} + {voff} + {soff} + {offset}u"))));
         a
     }
 
@@ -5363,6 +5450,10 @@ impl Tx {
         if !d16 && (0..n).any(|k| self.vgpr_bound(i, vdata + k).is_none_or(|m| m > 0xFFFF)) {
             bit |= 0x100;
         }
+        let vgprs = if d16 { n.div_ceil(2) } else { n };
+        if !zero_fill && (0..vgprs).any(|k| self.vgpr_bound(i, vdata + k).is_none_or(|m| m > 0xFF)) {
+            bit |= 0x200;
+        }
         let rw = match self.resources[r].clone() {
             Resource::TableBuffer { user, offset, index } | Resource::TableTyped { user, offset, index } | Resource::TableRwBuffer { user, offset, index } => Resource::TableRwTyped { user, offset, index, stores: bit },
             Resource::TableRwTyped { user, offset, index, stores } => Resource::TableRwTyped { user, offset, index, stores: stores | bit },
@@ -5372,7 +5463,7 @@ impl Tx {
         let index = if idxen == 1 { self.vgpr(vaddr) } else { "0u".into() };
         let voff = if offen == 1 { self.vgpr(vaddr + idxen) } else { "0u".into() };
         let a = format!("a{}", i.at);
-        self.line(format!("uint {a} = {index} * (bb_stride({r}) & 0xFFFFu) + {voff} + {soff} + {offset}u;"));
+        self.line(format!("uint {a} = {};", at_view(r, format!("{index} * (bb_stride({r}) & 0xFFFFu) + {voff} + {soff} + {offset}u"))));
         let comps: Vec<String> = (0..4)
             .map(|k| {
                 if k >= n || zero_fill {
@@ -5589,7 +5680,7 @@ impl Tx {
             if !matches!(ex.z_format, 1 | 2 | 9) {
                 return err(format!("MRTZ with SPI_SHADER_Z_FORMAT {} (1, 2 and 9 measured) is not written yet", ex.z_format));
             }
-            if db >> 8 & 1 == 1 {
+            if db >> 8 & 1 == 1 && (en >> 2 & 1 == 1 || mrtz_mask_refused()) {
                 return err("MRTZ sample mask export (DB_SHADER_CONTROL.MASK_EXPORT_ENABLE: the hardware's sample order) is not written yet".into());
             }
             if db >> 2 & 1 == 1 {
@@ -5616,6 +5707,24 @@ impl Tx {
         }
         Ok(())
     }
+}
+
+fn mrtz_mask_refused() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("BLACKBEBE_MRTZ_MASK").as_deref() == Ok("refuse"))
+}
+
+pub fn view_offsets_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_VIEW_OFFSET").map(|v| v.trim() != "0").unwrap_or(VIEW_OFFSETS_DEFAULT))
+}
+
+pub const VIEW_OFFSET_HLSL: &str = "uint bb_stride(uint r) { return bb_strides[r >> 2][r & 3] & 0xFFFFFFu; }\nuint bb_at(uint r, uint a) { return min(a, 0xFFFFFFE0u) + (bb_strides[r >> 2][r & 3] >> 24); }\n";
+
+pub const VIEW_OFFSETS_DEFAULT: bool = true;
+
+fn at_view(r: impl std::fmt::Display, e: String) -> String {
+    if view_offsets_on() { format!("bb_at({r}, {e})") } else { e }
 }
 
 fn mtbuf_as_dxgi(f: u32) -> Option<u32> {
@@ -5776,7 +5885,8 @@ pub fn translate_exports_wave(stage: Stage, code: &[Instr], user: &[(u8, u8)], e
         h4::aon_retry(r, stage == Stage::Pixel && ps_wave32 == Some(true), || exports_tx_opts(stage, code, user, exports, true, true))
     };
     let h6 = || h6::retry(chain(), chain);
-    h9::retry(h6(), h6)
+    let h9 = || h9::retry(h6(), h6);
+    h20::retry(h9(), h9)
 }
 
 fn exports_tx(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Option<Exports>, wave32: bool) -> Result<Translation, Error> {
@@ -5926,12 +6036,17 @@ fn typed_rw_hlsl() -> String {
     h.push_str("void bb_store16(RWByteAddressBuffer b, uint a, uint v) { uint s = (a & 2u) * 8u, m = 0xFFFFu << s, o = b.Load(a & ~3u); [loop] for (;;) { uint p; b.InterlockedCompareExchange(a & ~3u, o, (o & ~m) | ((v << s) & m), p); if (p == o) break; o = p; } }\n");
     let mut wide: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut half: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    h.push_str("void bb_store8(RWByteAddressBuffer b, uint a, uint v) { uint s = (a & 3u) * 8u, m = 0xFFu << s, o = b.Load(a & ~3u); [loop] for (;;) { uint p; b.InterlockedCompareExchange(a & ~3u, o, (o & ~m) | ((v << s) & m), p); if (p == o) break; o = p; } }
+");
+    let mut byte: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     for f in 0..=132u32 {
         let Some((comps, false)) = vertex_format(f) else { continue };
         if comps.iter().all(|c| c.1 == 32 && matches!(c.2, 'f' | 'U' | 'S')) {
             wide.entry(comps.len()).or_default().push(format!("case {f}u:"));
         } else if comps.iter().all(|c| c.1 == 16 && matches!(c.2, 'h' | 'U' | 'S')) {
             half.entry(comps.len()).or_default().push(format!("case {f}u:"));
+        } else if comps.iter().all(|c| c.1 == 8 && c.2 == 'U') {
+            byte.entry(comps.len()).or_default().push(format!("case {f}u:"));
         }
     }
     let mut cases = String::new();
@@ -5939,7 +6054,11 @@ fn typed_rw_hlsl() -> String {
         cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) b.Store(a + 4u * k, v[k]); return; }}\n", fs.join(" ")));
     }
     for (m, fs) in &half {
-        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) bb_store16(b, a + 2u * k, v[k]); return; }}\n", fs.join(" ")));
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) bb_store16(b, a + 2u * k, min(v[k], 0xFFFFu)); return; }}\n", fs.join(" ")));
+    }
+    for (m, fs) in &byte {
+        cases.push_str(&format!("    {} {{ for (uint k = 0u; k < min(n, {m}u); k++) bb_store8(b, a + k, v[k]); return; }}
+", fs.join(" ")));
     }
     h.push_str(&format!("void bb_typed_store(RWByteAddressBuffer b, uint a, uint f, uint4 v, uint n) {{\n    switch (f) {{\n{cases}    default: return;\n    }}\n}}\n"));
     h
@@ -5948,13 +6067,19 @@ fn typed_rw_hlsl() -> String {
 pub fn typed_store_ok(f: u32, stores: u16) -> bool {
     let Some((comps, bgra)) = vertex_format(f) else { return false };
     let m = comps.len() as u32;
-    let narrow_ok = stores & 0x100 == 0;
+    let narrow_ok = stores & 0x100 == 0 || narrow_stores_saturate();
+    let byte_ok = stores & 0x300 == 0;
     (0..8u32).filter(|b| stores >> b & 1 == 1).all(|b| {
         let (n, d16) = (b % 4 + 1, b >= 4);
         let same = |bits: u32, kinds: &[char]| comps.iter().all(|c| c.1 == bits && kinds.contains(&c.2));
-        let fits = if d16 { same(16, &['h', 'U', 'S']) || same(32, &['U']) } else { same(32, &['f', 'U', 'S']) || (narrow_ok && same(16, &['U'])) };
+        let fits = (byte_ok && same(8, &['U'])) || if d16 { same(16, &['h', 'U', 'S']) || same(32, &['U']) } else { same(32, &['f', 'U', 'S']) || (narrow_ok && same(16, &['U'])) };
         !bgra && m <= n && fits
     })
+}
+
+pub fn narrow_stores_saturate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("BLACKBEBE_NARROW_STORES").is_some_and(|v| v == "0"))
 }
 
 pub fn vertex_format_bytes(format: u32) -> Option<u32> {
@@ -5971,7 +6096,8 @@ pub fn translate_compute_wave(code: &[Instr], rsrc2: u32, numthreads: [u32; 3], 
         wave::wave_level(first, wave32, numthreads, || compute_tx(code, rsrc2, numthreads, wave32, root_table, true))
     };
     let h6 = || h6::retry(chain(), chain);
-    h9::retry(h6(), h6)
+    let h9 = || h9::retry(h6(), h6);
+    h20::retry(h9(), h9)
 }
 
 fn compute_tx(code: &[Instr], rsrc2: u32, numthreads: [u32; 3], wave32: bool, root_table: bool, wave_branches: bool) -> Result<Translation, Error> {
@@ -6085,6 +6211,10 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         wrap_at: 0,
         h6: h6::mode(),
         h9: h9::H9::new(),
+        h23: h23::H23::new(h9::H9::new().on),
+        h24: h24::H24::new(h9::H9::new().on),
+        h25: Vec::new(),
+        h26: h26::H26::new(h9::H9::new().on),
     }
 }
 
@@ -6097,11 +6227,14 @@ fn run(mut tx: Tx, code: &[Instr]) -> Result<Translation, Error> {
     tx.lane_vgprs_init(code);
     tx.h4.prepare(code, &index);
     tx.h9.prepare(code);
+    tx.h24_prepare(code, &index);
     let what = format!("{:?} wave32 {} wave_branches {} h6 {} h9 {}", tx.stage, tx.wave32, tx.wave_branches, tx.h6, tx.h9.on);
+    let end = code.last().map_or(0, |l| l.at + 4 * l.words.len());
+    let after = |e: Error| Error(format!("+{end:#x} after the last instruction: {}", e.0));
     let r = (|| {
         tx.block(code, &index, 0, code.len())?;
-        tx.finish_exports()?;
-        check_dynamic(&tx.resources)?;
+        tx.finish_exports().map_err(after)?;
+        check_dynamic(&tx.resources).map_err(after)?;
         Ok(emit(tx))
     })();
     h9::trace(&what, &r);
@@ -6109,6 +6242,10 @@ fn run(mut tx: Tx, code: &[Instr]) -> Result<Translation, Error> {
 }
 
 fn check_dynamic(resources: &[Resource]) -> Result<(), Error> {
+    const KINDS: [&str; 5] = ["a typed buffer written", "a buffer written", "a typed buffer", "an image written", "an image with atomics"];
+    let mut used = [false; 5];
+    let mut words = false;
+    let mut other = false;
     for r in resources {
         if !r.is_dynamic() {
             continue;
@@ -6116,16 +6253,24 @@ fn check_dynamic(resources: &[Resource]) -> Result<(), Error> {
         match r {
             Resource::TableBuffer { .. } | Resource::TableTexture { .. } | Resource::TableSampler { .. } | Resource::TableSamplerCmp { .. } => {}
             Resource::TableImage { uav: false, .. } => {}
-            Resource::TableWords { .. } => return err("the dwords of a descriptor at a run-time address read as values are not written yet".into()),
-            other => return err(format!("a descriptor at a run-time address used as {} is not written yet", match other {
-                Resource::TableImage { .. } => "an image written",
-                Resource::TableRwBuffer { .. } => "a buffer written",
-                Resource::TableTyped { .. } => "a typed buffer",
-                Resource::TableRwTyped { .. } => "a typed buffer written",
-                Resource::TableImageAtomic { .. } => "an image with atomics",
-                _ => "this resource",
-            })),
+            Resource::TableWords { .. } => words = true,
+            Resource::TableRwTyped { .. } => used[0] = true,
+            Resource::TableRwBuffer { .. } => used[1] = true,
+            Resource::TableTyped { .. } => used[2] = true,
+            Resource::TableImage { .. } => used[3] = true,
+            Resource::TableImageAtomic { .. } => used[4] = true,
+            _ => other = true,
         }
+    }
+    let mut kinds: Vec<&str> = KINDS.iter().zip(used).filter(|(_, u)| *u).map(|(k, _)| *k).collect();
+    if other {
+        kinds.push("this resource");
+    }
+    if !kinds.is_empty() {
+        return err(format!("a descriptor at a run-time address used as {} is not written yet", kinds.join(" and as ")));
+    }
+    if words {
+        return err("the dwords of a descriptor at a run-time address read as values are not written yet".into());
     }
     Ok(())
 }
@@ -6234,6 +6379,8 @@ fn emit(tx: Tx) -> Translation {
     let mut regs: String = (0..tx.vgprs).map(|n| format!("    uint v{n} = 0u;
 ")).collect();
     regs.push_str(&(0..tx.sgprs_used.max(3)).map(|n| format!("    uint s{n} = 0u;
+")).collect::<String>());
+    regs.push_str(&(0..tx.h23.made).map(|n| format!("    uint hu{n} = 0u;
 ")).collect::<String>());
     regs.push_str("    uint scc = 0u;
 ");
@@ -6349,6 +6496,10 @@ impl Translation {
         ((self.resources.len() as u32).div_ceil(4).max(1), self.user_dwords.div_ceil(4).max(1))
     }
 
+    pub fn writes_depth_or_stencil(&self) -> bool {
+        self.sys.depth.is_some() || self.sys.stencil.is_some()
+    }
+
     pub fn writes_system_values(&self) -> bool {
         let s = &self.sys;
         !s.clip.is_empty() || !s.cull.is_empty() || s.layer.is_some() || s.viewport.is_some()
@@ -6417,7 +6568,11 @@ impl Translation {
         let heap_rows = if self.dynamic() { " uint4 bb_heap[2];" } else { "" };
         let _ = writeln!(h, "cbuffer BbDraw : register(b{reg}, space99) {{ uint4 bb_index[{rr}]; uint4 bb_strides[{rr}]; uint4 bb_user_data[{ur}]; uint bb_base_vertex; uint bb_base_instance;{heap_rows} }};");
         let _ = writeln!(h, "uint bb_user(uint k) {{ return bb_user_data[k >> 2][k & 3]; }}");
-        let _ = writeln!(h, "uint bb_stride(uint r) {{ return bb_strides[r >> 2][r & 3]; }}");
+        if view_offsets_on() {
+            h.push_str(VIEW_OFFSET_HLSL);
+        } else {
+            let _ = writeln!(h, "uint bb_stride(uint r) {{ return bb_strides[r >> 2][r & 3]; }}");
+        }
         let _ = writeln!(h, "uint bb_bfe(uint x, uint o, uint w) {{ return w == 0u ? 0u : (w >= 32u ? x >> o : (x >> o) & ((1u << w) - 1u)); }}");
         if self.body.contains("bb_loop_cut") {
             let _ = writeln!(h, "#ifndef BB_ID\n#define BB_ID 0u\n#endif");
@@ -6486,12 +6641,15 @@ impl Translation {
                     let _ = writeln!(h, "groupshared uint bb_xw[{}];\ngroupshared uint bb_xbad;", 2 * threads.div_ceil(32));
                     let _ = writeln!(h, "uint4 bb_x2(uint g, uint a, uint b) {{ GroupMemoryBarrierWithGroupSync(); uint w = g >> 5; if (WaveIsFirstLane()) {{ bb_xw[2u * w] = a; bb_xw[2u * w + 1u] = b; }} GroupMemoryBarrierWithGroupSync(); uint p = (w & ~1u) * 2u; return uint4(bb_xw[p], bb_xw[p + 1u], bb_xw[p + 2u], bb_xw[p + 3u]); }}");
                 }
+                let (lmap, lballot) = (self.wave_lanes && self.body.contains("bb_pcl("), self.wave_lanes && self.body.contains("bb_ballot("));
                 if self.wave_lanes {
+                    h.push_str(&wave::lane_decls(lmap, lballot));
                     h.push_str("[WaveSize(32)]\n");
                 }
                 let _ = writeln!(h, "[numthreads({x}, {y}, {z})]\nvoid main(uint3 bb_gid : SV_GroupID, uint3 bb_tid : SV_GroupThreadID, uint bb_gidx : SV_GroupIndex) {{\n{}{}    uint m0 = 0u;", self.decl, self.regs);
                 if self.wave_lanes {
-                    let bad = format!("!WaveActiveAllTrue(WaveGetLaneIndex() == (bb_gidx & 31u)) || !WaveActiveAllEqual(bb_gidx >> 5) || WaveActiveCountBits(true) != min(32u, {threads}u - (bb_gidx & ~31u))");
+                    h.push_str(&wave::lane_prologue(lmap, lballot));
+                    let bad = wave::lane_bad(threads);
                     if pairs {
                         let _ = writeln!(h, "    if (bb_gidx == 0u) bb_xbad = 0u;\n    GroupMemoryBarrierWithGroupSync();\n    if ({bad}) InterlockedOr(bb_xbad, 1u);\n    GroupMemoryBarrierWithGroupSync();\n    if (bb_xbad != 0u) return;");
                     } else {
@@ -6604,7 +6762,7 @@ mod expr_tests {
 #[cfg(test)]
 mod nsa_tests {
     #[test]
-    fn nsa_address_registers_follow_the_kits_disassembly() {
+    fn nsa_address_registers_follow_the_reference_disassembly() {
         let code: Vec<u8> = [0xF080_080Au32, 0x0044_0103, 0x0000_0016, 0xBF81_0000].iter().flat_map(|w| w.to_le_bytes()).collect();
         let ins = crate::decode::decode(&code).unwrap();
         assert_eq!(ins[0].name, "IMAGE_SAMPLE");
@@ -6683,6 +6841,27 @@ mod export_tests {
         assert!(h.contains("SV_DepthGreaterEqual"), "{h}");
         compiles(&h, "ps_6_6", "depthge");
         assert!(translate_exports(Stage::Pixel, &code(&[0xF8000085, 0x00010002, 0xBF810000]), &[], ex(0x910, 9)).is_err());
+    }
+
+
+    #[test]
+    fn mrtz_mask_enable_without_a_mask_channel_is_depth_and_discard() {
+        if super::mrtz_mask_refused() {
+            return;
+        }
+        let ex = |db: u32, z: u32| Some(Exports { vs_out_cntl: 0, z_format: z, db_shader_control: db });
+        let c = code(&[0xF8001881, 0x80808001, 0xBF810000]);
+        let h = translate_exports(Stage::Pixel, &c, &[], ex(0x151, 1)).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
+        assert!(h.contains("float bb_depth : SV_Depth;") && h.contains("o.bb_depth = asfloat(v1);") && !h.contains("SV_Coverage"), "{h}");
+        compiles(&h, "ps_6_6", "h16_depth");
+        let h = translate_exports(Stage::Pixel, &c, &[], ex(0x4151, 1)).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
+        assert!(h.contains("SV_DepthGreaterEqual"), "{h}");
+        let c = code(&[0x7C3A0280, 0xBF880003, 0xF8001881, 0x80808001, 0xBF810000, 0xF8001890, 0x80808080, 0xBF810000]);
+        let h = translate_exports(Stage::Pixel, &c, &[], ex(0x151, 1)).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
+        assert!(h.contains("SV_Depth") && h.contains("discard"), "{h}");
+        compiles(&h, "ps_6_6", "h16_kill_depth");
+        assert!(translate_exports(Stage::Pixel, &code(&[0xF8000085, 0x00000001, 0xBF810000]), &[], ex(0x911, 1)).is_err());
+        assert!(translate_exports(Stage::Pixel, &code(&[0xF8001885, 0x80018002, 0xBF810000]), &[], ex(0x151, 1)).is_err());
     }
 
     #[test]
@@ -6987,7 +7166,7 @@ mod h3_tests {
             0xbf810000,
         ];
         let h = run(&w, true).unwrap();
-        assert!(h.contains("WaveActiveBallot") && h.contains("break;"), "{h}");
+        assert!(h.contains("bb_ballot(bb_ex)") && h.contains(", bb_pcl(") && !h.contains("WaveActiveBallot(") && h.contains("break;"), "{h}");
         compiles("inner_decision", &h);
     }
 
@@ -7017,7 +7196,7 @@ mod h3_tests {
         ];
         match run(&w, true) {
             Err(e) => assert!(e.contains("not written yet"), "{e}"),
-            Ok(h) => assert!(h.contains("[WaveSize(32)]") && h.contains("WaveActiveAllTrue(WaveGetLaneIndex() == (bb_gidx & 31u))") && h.contains("WaveActiveAnyTrue("), "{h}"),
+            Ok(h) => assert!(h.contains("[WaveSize(32)]") && h.contains("WaveActiveBitOr(1u << (bb_gidx & 31u)) != 0xFFFFFFFFu") && h.contains("WaveActiveAnyTrue("), "{h}"),
         }
     }
 
@@ -7094,7 +7273,7 @@ mod h3_tests {
     }
 
     #[test]
-    fn norm16_is_the_kits_formula() {
+    fn norm16_is_the_reference_formula() {
         let check = |f: f32| {
             if !f.is_nan() {
                 for signed in [false, true] {
@@ -7130,8 +7309,17 @@ mod h3_tests {
         for (f, s) in [(12, 0x08), (57, 0x08), (57, 0x01), (36, 0x02), (12, 0x88)] {
             assert!(typed_store_ok(f, s), "{f} {s:#x}");
         }
-        for (f, s) in [(41, 0x10), (43, 0x10), (62, 0x108), (62, 0x10), (62, 0x08), (10, 0x04), (12, 0x10), (12, 0x108), (57, 0x108), (12, 0x04), (10, 0x08), (14, 0x08), (2, 0x104)] {
+        for (f, s) in [(62, 0x10), (62, 0x80), (62, 0x08), (62, 0x01), (50, 0x20), (30, 0x08), (30, 0x80), (57, 0x208), (12, 0x208), (42, 0x308), (42, 0x210)] {
+            assert!(typed_store_ok(f, s), "{f} {s:#x}");
+        }
+        for (f, s) in [(62, 0x210), (62, 0x280), (62, 0x308), (62, 0x208), (30, 0x201), (30, 0x04), (50, 0x10), (61, 0x10), (63, 0x10), (64, 0x10), (28, 0x08)] {
             assert!(!typed_store_ok(f, s), "{f} {s:#x}");
+        }
+        for (f, s) in [(41, 0x10), (43, 0x10), (62, 0x108), (10, 0x04), (12, 0x10), (12, 0x04), (10, 0x08), (14, 0x08), (2, 0x104)] {
+            assert!(!typed_store_ok(f, s), "{f} {s:#x}");
+        }
+        for (f, s) in [(12, 0x108), (57, 0x108), (12, 0x308)] {
+            assert_eq!(typed_store_ok(f, s), super::narrow_stores_saturate(), "{f} {s:#x}");
         }
     }
 }

@@ -121,6 +121,17 @@ pub fn buffer_object_containing(va: u64) -> Option<(*mut Header, u64, u64)> {
     None
 }
 
+pub fn describe_address(va: u64) -> String {
+    let mapped = crate::gpupages::translate(va).is_some();
+    let m = BY_ADDRESS.lock().unwrap();
+    let below = m.range(..=(va, usize::MAX)).next_back().map(|((start, p), _)| {
+        let d = unsafe { state(*p as *const Header) }.desc;
+        format!("the nearest resource below starts {} bytes before it, dimension {}, width {}, height {}", va - start, d.dimension, d.width, d.height)
+    });
+    let scanned = m.range(..=(va, usize::MAX)).rev().take(64).count();
+    format!("{}; {}; {scanned} resources looked at", if mapped { "the title's memory is mapped there" } else { "no memory is mapped there" }, below.unwrap_or_else(|| "no resource starts below it".into()))
+}
+
 pub fn count() -> usize {
     BY_ADDRESS.lock().unwrap().len()
 }
@@ -273,7 +284,7 @@ pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION(d.dimension as i32),
         Alignment: 0,
-        Width: d.width,
+        Width: if buffer { d.width.next_multiple_of(4) } else { d.width },
         Height: d.height,
         DepthOrArraySize: d.depth_or_array_size,
         MipLevels: d.mip_levels,

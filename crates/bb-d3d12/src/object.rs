@@ -163,6 +163,14 @@ unsafe extern "system" fn release(this: *mut Header) -> u32 {
     }
 }
 
+pub unsafe fn keep(this: *mut Header) {
+    unsafe { add_ref(this) };
+}
+
+pub unsafe fn unkeep(this: *mut Header) {
+    unsafe { release(this) };
+}
+
 pub fn new_object(table: *const usize, size: usize) -> *mut Header {
     let layout = std::alloc::Layout::from_size_align(size.max(16), 16).unwrap();
     unsafe {

@@ -105,6 +105,37 @@ pub fn compile(source: &str, profile: &str) -> Result<Vec<u8>, String> {
     Ok(dxil)
 }
 
+std::thread_local! {
+    pub static WAIT_FULLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+static FRAME_WAIT: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((u64::MAX, 0));
+
+fn frame_budget_ms() -> u64 {
+    static B: OnceLock<u64> = OnceLock::new();
+    *B.get_or_init(|| std::env::var("BLACKBEBE_DXC_FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
+}
+
+struct Turn;
+static TURNS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+impl Turn {
+    fn take() -> Turn {
+        static MAX: OnceLock<usize> = OnceLock::new();
+        let max = *MAX.get_or_init(|| std::env::var("BLACKBEBE_DXC_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(8));
+        let mut running = TURNS.1.wait_while(TURNS.0.lock().unwrap(), |n| *n >= max).unwrap();
+        *running += 1;
+        Turn
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *TURNS.0.lock().unwrap() -= 1;
+        TURNS.1.notify_one();
+    }
+}
+
 pub const PENDING: &str = "compiling (still running";
 
 fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>) -> Result<Vec<u8>, String> {
@@ -114,6 +145,20 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
     static RUNNING: Mutex<Option<HashMap<u64, Slot>>> = Mutex::new(None);
     let key = hash(0x5555_5555_5555_5555, &[profile.as_bytes(), source.as_bytes()]);
     let mut wait = std::time::Duration::from_millis(std::env::var("BLACKBEBE_DXC_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000));
+    let frame = crate::present::PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
+    let budget = frame_budget_ms();
+    let spent = {
+        let mut g = FRAME_WAIT.lock().unwrap();
+        if g.0 != frame {
+            *g = (frame, 0);
+        }
+        g.1
+    };
+    wait = wait.min(std::time::Duration::from_millis(budget.saturating_sub(spent)));
+    let background = WAIT_FULLY.with(|w| w.get());
+    if background {
+        wait = std::time::Duration::from_secs(300);
+    }
     let slot = {
         let mut running = RUNNING.lock().unwrap();
         let m = running.get_or_insert_with(HashMap::new);
@@ -129,6 +174,7 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
                 std::thread::Builder::new()
                     .name("blackbebe dxc".into())
                     .spawn(move || {
+                        let _turn = Turn::take();
                         let t = std::time::Instant::now();
                         let r = compile_now(&src, &prof);
                         let took = t.elapsed();
@@ -155,7 +201,14 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
         }
     };
     let (lock, cv) = &*slot;
+    let waited = std::time::Instant::now();
     let g = cv.wait_timeout_while(lock.lock().unwrap(), wait, |r| r.is_none()).unwrap().0;
+    if !wait.is_zero() && !background {
+        let mut f = FRAME_WAIT.lock().unwrap();
+        if f.0 == frame {
+            f.1 += waited.elapsed().as_millis() as u64;
+        }
+    }
     match g.as_ref() {
         Some(r) => {
             let r = r.clone();
@@ -201,6 +254,7 @@ mod tests {
     #[test]
     fn cache_returns_the_same_dxil_only_for_the_same_source() {
         use std::sync::atomic::Ordering::Relaxed;
+        super::WAIT_FULLY.with(|w| w.set(true));
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let a = format!("// cache test {stamp}\nRWByteAddressBuffer o : register(u0);\n[numthreads(1,1,1)] void main() {{ o.Store(0, 7u); }}\n");
         let b = a.replace("7u", "8u");

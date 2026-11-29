@@ -544,6 +544,52 @@ pub fn buffer_words(va: u64, view: (u64, u32, u32, u32, u32)) -> Words {
     w
 }
 
+pub fn buffer_dword3(view: (u32, u32, u32), uav: bool) -> Option<u32> {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *OFF.get_or_init(|| std::env::var_os("BLACKBEBE_DWORD3").is_some_and(|v| v == "unknown")) {
+        return None;
+    }
+    let (structure_stride, flags, format) = view;
+    if flags & 1 != 0 {
+        return Some(0x3101_4204);
+    }
+    if flags & 2 == 0 && structure_stride != 0 {
+        return Some(if uav { 0x1101_4000 } else { 0x1101_4fac });
+    }
+    Some(match format {
+        41 => 0x1101_6204,
+        42 => 0x1101_4204,
+        43 => 0x1101_5204,
+        54 => 0x1100_d204,
+        57 => 0x1100_b204,
+        59 => 0x1100_c204,
+        61 => 0x1100_1204,
+        62 => 0x1100_5204,
+        16 => 0x1104_022c,
+        17 => 0x1103_e22c,
+        18 => 0x1103_f22c,
+        34 => 0x1101_d22c,
+        36 => 0x1101_b22c,
+        38 => 0x1101_c22c,
+        2 => 0x1104_dfac,
+        3 => 0x1104_bfac,
+        4 => 0x1104_cfac,
+        10 => 0x1104_7fac,
+        12 => 0x1104_5fac,
+        28 => 0x1103_8fac,
+        24 => 0x1103_2fac,
+        26 => 0x1102_43ac,
+        _ => return None,
+    })
+}
+
+fn with_dword3(mut w: Words, view: (u32, u32, u32), uav: bool) -> Words {
+    if let Some(d) = buffer_dword3(view, uav) {
+        w.set(3, 0, 32, d);
+    }
+    w
+}
+
 fn cache_swizzle_unknown() -> bool {
     static U: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *U.get_or_init(|| std::env::var_os("BLACKBEBE_CACHE_SWIZZLE").is_some_and(|v| v == "unknown"))
@@ -568,7 +614,7 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                     ViewDesc::Srv(v) => match v.ViewDimension.0 {
                         1 => {
                             let b = v.Anonymous.Buffer;
-                            Ok(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)))
+                            Ok(with_dword3(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), false))
                         }
                         2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MostDetailedMip, t.MipLevels, 0, 1)) }
                         3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
@@ -583,7 +629,7 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                     ViewDesc::Uav(v) => match v.ViewDimension.0 {
                         1 => {
                             let b = v.Anonymous.Buffer;
-                            Ok(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)))
+                            Ok(with_dword3(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), true))
                         }
                         2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MipSlice, 1, 0, 1)) }
                         3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
@@ -835,6 +881,22 @@ mod tests {
         assert_eq!((w.w[4] >> 16) & 0x1FFF, 2);
         let b = buffer_words(0x0000_0001_0000_0010, (1, 1000, 48, 0, 0));
         assert_eq!((b.w[0], b.w[1] & 0xFFFF, (b.w[1] >> 16) & 0x3FFF, b.w[2]), (0x40, 1, 48, 1000));
+    }
+
+    #[test]
+    fn buffer_dword3_is_the_measured_word() {
+        let fields = |w: u32| ((w >> 12) & 0x7F, w & 0xFFF, (w >> 28) & 3);
+        assert_eq!(fields(buffer_dword3((0, 0, 42), false).unwrap()), (20, 0x204, 1));
+        assert_eq!(fields(buffer_dword3((0, 0, 12), true).unwrap()), (69, 0xfac, 1));
+        assert_eq!(fields(buffer_dword3((0, 0, 34), false).unwrap()), (29, 0x22c, 1));
+        assert_eq!(fields(buffer_dword3((0, 0, 26), false).unwrap()), (36, 0x3ac, 1));
+        assert_eq!(buffer_dword3((0, 1, 39), false), Some(0x3101_4204));
+        assert_eq!((buffer_dword3((20, 0, 0), false), buffer_dword3((20, 0, 0), true)), (Some(0x1101_4fac), Some(0x1101_4000)));
+        assert_eq!(buffer_dword3((32, 2, 12), false), Some(0x1104_5fac));
+        assert_eq!(buffer_dword3((0, 0, 6), false), None);
+        let w = with_dword3(buffer_words(0x1_2345_6000, (0, 256, 0, 0, 42)), (0, 0, 42), false);
+        assert_eq!((w.w[3], w.known[3]), (0x1101_4204, u32::MAX));
+        assert_eq!(w.check(&translate::WordReads { bits: [0, 0, 0, 0xCFFF_FFFF, 0, 0, 0, 0], zero: vec![] }), Ok(()));
     }
 
     #[test]

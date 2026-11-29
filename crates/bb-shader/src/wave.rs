@@ -234,8 +234,8 @@ impl Tx {
             self.line(format!("scc = s{d} != 0u ? 1u : 0u;"));
         } else {
             let t = format!("t{}", i.at);
-            self.line(format!("uint4 {t} = WaveActiveBallot({e});"));
-            self.line(format!("s{d} = {t}.x != 0u ? firstbitlow({t}.x) : 0xFFFFFFFFu;"));
+            self.line(format!("uint {t} = bb_ballot({e});"));
+            self.line(format!("s{d} = {t} != 0u ? firstbitlow({t}) : 0xFFFFFFFFu;"));
         }
         self.declare_s(d);
         Ok(())
@@ -256,7 +256,7 @@ impl Tx {
             return Ok("0u".into());
         }
         self.pc_lanes("EXEC read as a value")?;
-        Ok("WaveActiveBallot(bb_ex).x".into())
+        Ok("bb_ballot(bb_ex)".into())
     }
 
     pub(super) fn mask_bits(&mut self, o: Operand, high: bool) -> Result<String, Error> {
@@ -274,7 +274,7 @@ impl Tx {
             return Ok("0u".into());
         }
         self.pc_lanes("a lane mask read as a value")?;
-        Ok(format!("WaveActiveBallot({e}).x"))
+        Ok(format!("bb_ballot({e})"))
     }
 
     pub(super) fn dpp_compute(&mut self, i: &Instr) -> Result<(), Error> {
@@ -284,7 +284,7 @@ impl Tx {
         if self.masked && !fi {
             return err(format!("{} with DPP while EXEC is masked (fetch-inactive off) is not written yet", i.name));
         }
-        let r = "(WaveGetLaneIndex() & 15u)";
+        let r = "(bb_gidx & 15u)";
         let (src, bound): (String, Option<String>) = match ctrl {
             0x00..=0xFF => (format!("(({r} & 12u) | (({ctrl}u >> (({r} & 3u) << 1)) & 3u))"), None),
             0x101..=0x10F => {
@@ -316,7 +316,7 @@ impl Tx {
             write = Some(write.map(|w| format!("{w} && {c}")).unwrap_or(c));
         }
         let x = self.vgpr(i.bits(39, 32));
-        let read = format!("WaveReadLaneAt({x}, (WaveGetLaneIndex() & 16u) | {src})");
+        let read = format!("WaveReadLaneAt({x}, bb_pcl((bb_gidx & 16u) | {src}))");
         self.dpp_apply(i, read, write, true)
     }
 
@@ -328,7 +328,7 @@ impl Tx {
         }
         let sel = i.bits(63, 40);
         let x = self.vgpr(i.bits(39, 32));
-        let read = format!("WaveReadLaneAt({x}, (WaveGetLaneIndex() & 24u) | (({sel}u >> ((WaveGetLaneIndex() & 7u) * 3u)) & 7u))");
+        let read = format!("WaveReadLaneAt({x}, bb_pcl((bb_gidx & 24u) | (({sel}u >> ((bb_gidx & 7u) * 3u)) & 7u)))");
         self.dpp_apply(i, read, None, false)
     }
 
@@ -417,11 +417,11 @@ impl Tx {
         }
         let (s1, s2) = (self.u(o1)?, self.u(o2)?);
         let x = self.vgpr(v as u32);
-        let r = "(WaveGetLaneIndex() & 15u)";
+        let r = "(bb_gidx & 15u)";
         let sel = format!("((({r} < 8u ? ({s1} >> ({r} * 4u)) : ({s2} >> (({r} - 8u) * 4u)))) & 15u)");
-        let row = if i.name == "V_PERMLANEX16_B32" { "((WaveGetLaneIndex() & 16u) ^ 16u)" } else { "(WaveGetLaneIndex() & 16u)" };
+        let row = if i.name == "V_PERMLANEX16_B32" { "((bb_gidx & 16u) ^ 16u)" } else { "(bb_gidx & 16u)" };
         let at = i.at;
-        self.line(format!("uint pl{at} = WaveReadLaneAt({x}, {row} | {sel});"));
+        self.line(format!("uint pl{at} = WaveReadLaneAt({x}, bb_pcl({row} | {sel}));"));
         let d = i.bits(7, 0);
         let vd = self.vgpr(d);
         if self.masked {
@@ -597,7 +597,7 @@ impl Tx {
             self.pair_lanes("V_READLANE_B32 of a value that differs between lanes in wave64 code")?;
             let x = self.vgpr(v);
             let l = self.u(sel)?;
-            let r = self.pair_post(&format!("WaveReadLaneAt({x}, {l} & 31u)"), "0u");
+            let r = self.pair_post(&format!("WaveReadLaneAt({x}, bb_pcl({l} & 31u))"), "0u");
             self.line(format!("s{d} = (({l} & 32u) != 0u) ? {r}.z : {r}.x;"));
             self.declare_s(d);
             return Ok(());
@@ -605,7 +605,7 @@ impl Tx {
         self.pc_lanes("V_READLANE_B32")?;
         let x = self.vgpr(v);
         let l = self.u(sel)?;
-        self.line(format!("s{d} = WaveReadLaneAt({x}, {l} & 31u);"));
+        self.line(format!("s{d} = WaveReadLaneAt({x}, bb_pcl({l} & 31u));"));
         self.declare_s(d);
         Ok(())
     }
@@ -679,7 +679,7 @@ impl Tx {
     }
 
     fn pair_ballot(&mut self, e: &str) -> String {
-        self.pair_post(&format!("WaveActiveBallot({e}).x"), "0u")
+        self.pair_post(&format!("bb_ballot({e})"), "0u")
     }
 
     fn mask_half(&self, o: Operand) -> Option<(u32, bool)> {
@@ -705,18 +705,58 @@ impl Tx {
         if self.stage == Stage::Compute && !self.wave32 {
             self.pair_lanes("V_READFIRSTLANE_B32 of a value that differs between lanes in wave64 code")?;
             let b = format!("b{}_{}", i.at, self.body.len());
-            self.line(format!("uint {b} = WaveActiveBallot(bb_ex).x;"));
-            let r = self.pair_post(&b, &format!("WaveReadLaneAt({x}, {b} != 0u ? firstbitlow({b}) : 0u)"));
+            self.line(format!("uint {b} = bb_ballot(bb_ex);"));
+            let r = self.pair_post(&b, &format!("WaveReadLaneAt({x}, bb_pcl({b} != 0u ? firstbitlow({b}) : 0u))"));
             self.line(format!("s{d} = {r}.x != 0u ? {r}.y : ({r}.z != 0u ? {r}.w : {r}.y);"));
             return Ok(());
         }
         if self.stage == Stage::Compute {
             self.wave_lanes = true;
         }
+        if self.stage == Stage::Compute {
+            self.line(format!("uint {t} = bb_ballot(bb_ex);"));
+            self.line(format!("s{d} = WaveReadLaneAt({x}, bb_pcl({t} != 0u ? firstbitlow({t}) : 0u));"));
+            return Ok(());
+        }
         self.line(format!("uint4 {t} = WaveActiveBallot(bb_ex);"));
         self.line(format!("s{d} = WaveReadLaneAt({x}, {t}.x != 0u ? firstbitlow({t}.x) : ({t}.y != 0u ? 32u + firstbitlow({t}.y) : 0u));"));
         Ok(())
     }
+}
+
+pub fn lane_decls(map: bool, ballot: bool) -> String {
+    let mut h = String::new();
+    if map || ballot {
+        h.push_str("static uint bb_cb;\n");
+    }
+    if map {
+        h.push_str("static uint bb_pm0, bb_pm1, bb_pm2, bb_pm3, bb_pm4;\n");
+        h.push_str("uint bb_pcl(uint c) { return ((bb_pm0 >> c) & 1u) | (((bb_pm1 >> c) & 1u) << 1) | (((bb_pm2 >> c) & 1u) << 2) | (((bb_pm3 >> c) & 1u) << 3) | (((bb_pm4 >> c) & 1u) << 4); }\n");
+    }
+    if ballot {
+        h.push_str("uint bb_ballot(bool b) { return WaveActiveBitOr(b ? bb_cb : 0u); }\n");
+    }
+    h
+}
+
+pub fn lane_prologue(map: bool, ballot: bool) -> String {
+    let mut h = String::new();
+    if map || ballot {
+        h.push_str("    bb_cb = 1u << (bb_gidx & 31u);\n");
+    }
+    if map {
+        h.push_str("    uint bb_pl = WaveGetLaneIndex();\n");
+        for b in 0..5 {
+            h.push_str(&format!("    bb_pm{b} = WaveActiveBitOr(((bb_pl >> {b}u) & 1u) != 0u ? bb_cb : 0u);\n"));
+        }
+    }
+    h
+}
+
+pub fn lane_bad(threads: u32) -> String {
+    let n = format!("min(32u, {threads}u - (bb_gidx & ~31u))");
+    let mask = if threads % 32 == 0 { "0xFFFFFFFFu".to_string() } else { format!("(0xFFFFFFFFu >> (32u - {n}))") };
+    format!("WaveActiveBitOr(1u << (bb_gidx & 31u)) != {mask} || !WaveActiveAllEqual(bb_gidx >> 5) || !all(WaveActiveAllEqual(bb_gid)) || WaveActiveCountBits(true) != {n}")
 }
 
 fn brace_depth(h: &str) -> usize {
@@ -768,7 +808,7 @@ pub(super) fn wave_level(first: Result<super::Translation, Error>, wave32: bool,
 }
 
 pub fn packet_ps_wave32(w: &[u32]) -> Option<bool> {
-    if (95..=105).contains(&w.len()) && w[60] == u32::MAX {
+    if super::packet_legacy(w) {
         return Some(w[23] >> 15 & 1 == 1);
     }
     if (116..=130).contains(&w.len()) && w[81] == u32::MAX {
@@ -936,10 +976,10 @@ mod tests {
             0xbf810000,
         ];
         let h = run(&w, [8, 8, 1], false).unwrap();
-        assert!(h.contains("[WaveSize(32)]") && h.contains("WaveActiveAllTrue(WaveGetLaneIndex() == (bb_gidx & 31u))"), "{h}");
-        assert!(h.contains("uint dp4 = WaveReadLaneAt(v8, (WaveGetLaneIndex() & 16u) | (((WaveGetLaneIndex() & 15u) & 12u) | ((177u >> (((WaveGetLaneIndex() & 15u) & 3u) << 1)) & 3u)));"), "{h}");
-        assert!(h.contains("uint dp12 = WaveReadLaneAt(v8, (WaveGetLaneIndex() & 16u) | (((WaveGetLaneIndex() & 15u) + 8u) & 15u));"), "{h}");
-        assert!(h.contains("WaveReadLaneAt(v8, (WaveGetLaneIndex() & 16u) | ((((WaveGetLaneIndex() & 15u) < 8u ? (4023233417u >> ((WaveGetLaneIndex() & 15u) * 4u)) : (s8 >> (((WaveGetLaneIndex() & 15u) - 8u) * 4u)))) & 15u));") || h.contains("1732584193u >> (((WaveGetLaneIndex()"), "{h}");
+        assert!(h.contains("[WaveSize(32)]") && h.contains("WaveActiveBitOr(1u << (bb_gidx & 31u)) != 0xFFFFFFFFu") && !h.contains("WaveGetLaneIndex() =="), "{h}");
+        assert!(h.contains("uint dp4 = WaveReadLaneAt(v8, bb_pcl((bb_gidx & 16u) | (((bb_gidx & 15u) & 12u) | ((177u >> (((bb_gidx & 15u) & 3u) << 1)) & 3u))));"), "{h}");
+        assert!(h.contains("uint dp12 = WaveReadLaneAt(v8, bb_pcl((bb_gidx & 16u) | (((bb_gidx & 15u) + 8u) & 15u)));"), "{h}");
+        assert!(h.contains("WaveReadLaneAt(v8, bb_pcl((bb_gidx & 16u) | ((((bb_gidx & 15u) < 8u ? (4023233417u >> ((bb_gidx & 15u) * 4u)) : (s8 >> (((bb_gidx & 15u) - 8u) * 4u)))) & 15u)));") || h.contains("1732584193u >> (((bb_gidx"), "{h}");
         compiles("box_sum", &h, "cs_6_6");
         assert!(run(&w, [6, 8, 1], false).unwrap_err().contains("not whole waves"));
     }
@@ -955,7 +995,7 @@ mod tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1], true).unwrap();
-        assert!(h.contains("uint dw4 = v47;") && h.contains("if (((WaveGetLaneIndex() & 15u) >= 1u)) v47 = dw4;"), "{h}");
+        assert!(h.contains("uint dw4 = v47;") && h.contains("if (((bb_gidx & 15u) >= 1u)) v47 = dw4;"), "{h}");
         compiles("prefix_sum", &h, "cs_6_6");
         let mut bc1 = w;
         bc1[2] |= 1 << 19;
@@ -973,8 +1013,8 @@ mod tests {
             0xbf810000,
         ];
         let h = run(&w, [256, 1, 1], true).unwrap();
-        assert!(h.contains("WaveReadLaneAt(v2, (WaveGetLaneIndex() & 24u) | ((14570689u >> ((WaveGetLaneIndex() & 7u) * 3u)) & 7u))"), "{h}");
-        assert!(h.contains("WaveReadLaneAt(v2, (WaveGetLaneIndex() & 16u) | (15u - (WaveGetLaneIndex() & 15u)))"), "{h}");
+        assert!(h.contains("WaveReadLaneAt(v2, bb_pcl((bb_gidx & 24u) | ((14570689u >> ((bb_gidx & 7u) * 3u)) & 7u)))"), "{h}");
+        assert!(h.contains("WaveReadLaneAt(v2, bb_pcl((bb_gidx & 16u) | (15u - (bb_gidx & 15u))))"), "{h}");
         compiles("dpp8_mirror", &h, "cs_6_6");
         let w = [
             0x7e180300,
@@ -1039,7 +1079,7 @@ mod tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1], true).unwrap();
-        assert!(h.contains("s5 = WaveActiveCountBits(lm0);") && h.contains("WaveActiveBallot(true)") && h.contains("countbits(0xFFFFFFFFu &"), "{h}");
+        assert!(h.contains("s5 = WaveActiveCountBits(lm0);") && h.contains("bb_ballot(true)") && h.contains("uint bb_ballot(bool b)") && h.contains("countbits(0xFFFFFFFFu &"), "{h}");
         compiles("mask_counts", &h, "cs_6_6");
         let w64 = [0x7d040004, 0xbe85106a, 0x7e040205, 0xbf810000];
         assert!(run(&w64, [32, 1, 1], false).unwrap_err().contains("not whole console waves"));
@@ -1074,7 +1114,7 @@ mod tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1], true).unwrap();
-        assert!(h.contains("if ((bb_gidx % 32u) == (2u % 32u)) v3 = bb_user(1);") && h.contains("s7 = WaveReadLaneAt(v3, bb_user(2) & 31u);"), "{h}");
+        assert!(h.contains("if ((bb_gidx % 32u) == (2u % 32u)) v3 = bb_user(1);") && h.contains("s7 = WaveReadLaneAt(v3, bb_pcl(bb_user(2) & 31u));"), "{h}");
         compiles("lanes", &h, "cs_6_6");
         assert!(pixel(&w).is_err());
     }
@@ -1148,7 +1188,7 @@ mod tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1], false).unwrap();
-        assert!(h.contains("WaveReadLaneAt(v23, ((WaveGetLaneIndex() & 16u) ^ 16u)"), "{h}");
+        assert!(h.contains("WaveReadLaneAt(v23, bb_pcl(((bb_gidx & 16u) ^ 16u)"), "{h}");
         compiles("or_saveexec", &h, "cs_6_6");
     }
 
@@ -1189,7 +1229,7 @@ mod tests {
         assert!(h.contains("bb_ex = lm"), "{h}");
         compiles("ps_wave32", &h, "ps_6_6");
         let mut p = vec![0u32; 100];
-        p[60] = u32::MAX;
+        (p[1], p[29], p[86], p[60]) = (4, 0x0602_01BC, u32::MAX, 0x50005);
         p[23] = 1 << 15;
         assert_eq!(super::packet_ps_wave32(&p), Some(true));
         let mut p = vec![0u32; 120];
@@ -1250,7 +1290,7 @@ mod pair_tests {
         ];
         let h = run(&w, [64, 1, 1]).unwrap();
         assert!(h.contains("[WaveSize(32)]") && h.contains("groupshared uint bb_xw[4];") && h.contains("if (bb_xbad != 0u) return;"), "{h}");
-        assert!(h.contains("= bb_x2(bb_gidx, WaveActiveBallot(lm0).x, 0u);") && h.contains("s5 = countbits(xw"), "{h}");
+        assert!(h.contains("= bb_x2(bb_gidx, bb_ballot(lm0), 0u);") && h.contains("s5 = countbits(xw"), "{h}");
         assert!(h.contains(".z != 0u ? 32u + firstbitlow("), "{h}");
         compiles("w64_counts", &h);
         let h = run(&w, [256, 1, 1]).unwrap();
@@ -1305,7 +1345,7 @@ mod pair_tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1]).unwrap();
-        assert!(h.matches("bb_x2(bb_gidx, WaveActiveBallot(lm").count() == 3 && h.contains(".z & ((bb_gidx % 64u) >= 32u ?"), "{h}");
+        assert!(h.matches("bb_x2(bb_gidx, bb_ballot(lm").count() == 3 && h.contains(".z & ((bb_gidx % 64u) >= 32u ?"), "{h}");
         compiles("w64_mbcnt_half", &h);
     }
 
@@ -1318,7 +1358,7 @@ mod pair_tests {
             0xbf810000,
         ];
         let h = run(&w, [8, 8, 1]).unwrap();
-        assert!(h.contains("bb_x2(bb_gidx, WaveReadLaneAt(v3, bb_user(2) & 31u), 0u);") && h.contains("s7 = ((bb_user(2) & 32u) != 0u) ? xw"), "{h}");
+        assert!(h.contains("bb_x2(bb_gidx, WaveReadLaneAt(v3, bb_pcl(bb_user(2) & 31u)), 0u);") && h.contains("s7 = ((bb_user(2) & 32u) != 0u) ? xw"), "{h}");
         compiles("w64_readlane", &h);
     }
 
@@ -1333,7 +1373,7 @@ mod pair_tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1]).unwrap();
-        assert!(h.contains("= WaveActiveBallot(bb_ex).x;") && h.contains(".x != 0u ? xw") && h.contains(".z != 0u ? xw"), "{h}");
+        assert!(h.contains("= bb_ballot(bb_ex);") && h.contains("bb_pcl(b") && h.contains(".x != 0u ? xw") && h.contains(".z != 0u ? xw"), "{h}");
         compiles("w64_first", &h);
         let bytes: Vec<u8> = [0x7c040004u32, 0xbe883c6a, 0x7e0c0500, 0xbefe0308, 0x7e020206, 0xbf810000].iter().flat_map(|w| w.to_le_bytes()).collect();
         let ins = crate::decode::decode(&bytes).unwrap();
@@ -1353,7 +1393,7 @@ mod pair_tests {
             0xbf810000,
         ];
         let h = run(&w, [64, 1, 1]).unwrap();
-        let x = h.find("bb_x2(bb_gidx, WaveActiveBallot(bb_ex).x, 0u)").expect(&h);
+        let x = h.find("bb_x2(bb_gidx, bb_ballot(bb_ex), 0u)").expect(&h);
         let wrap = h[x..].find("if (bb_ex) {").expect(&h);
         assert!(!h[x..x + wrap].contains('{'), "{h}");
         assert!(h.contains(".z & ((bb_gidx % 64u) >= 32u ?"), "{h}");

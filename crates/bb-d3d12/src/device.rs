@@ -194,6 +194,7 @@ fn make_table() -> *const usize {
 }
 
 fn create_pc_device() -> Result<ID3D12Device, String> {
+    crate::pix::load();
     if std::env::var_os("BLACKBEBE_D3D12_DEBUG").is_some_and(|v| v == "1") {
         let mut debug: Option<ID3D12Debug> = None;
         if unsafe { D3D12GetDebugInterface(&mut debug) }.is_ok() {
@@ -207,8 +208,8 @@ fn create_pc_device() -> Result<ID3D12Device, String> {
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_1, &mut device) }.map_err(|e| format!("D3D12CreateDevice: {e}"))?;
     let device = device.ok_or_else(|| "D3D12CreateDevice gave no device".to_owned())?;
     crate::diagnose::after_device(&device);
-    if bb_shader::translate::d16_sample_enabled() {
-        crate::trace(format_args!("BLACKBEBE_D16_SAMPLE=1: D16 image samples are translated (f32 sample rounded to f16 to nearest even: an inference)"));
+    if !bb_shader::translate::d16_sample_enabled() {
+        crate::trace(format_args!("BLACKBEBE_D16_SAMPLE=0: shaders with D16 image samples are refused"));
     }
     Ok(device)
 }
