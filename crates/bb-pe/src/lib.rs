@@ -140,25 +140,32 @@ impl Image {
         let optional_size = u16_at(file, coff + 16, "the COFF header")? as usize;
         let characteristics = u16_at(file, coff + 18, "the COFF header")?;
         let opt = coff + 20;
-        if u16_at(file, opt, "the optional header")? != 0x20B {
+        let table = opt.checked_add(optional_size).ok_or(Error::Truncated("the optional header"))?;
+        let header = file.get(opt..table).ok_or(Error::Truncated("the optional header"))?;
+        if u16_at(header, 0, "the optional header")? != 0x20B {
             return Err(Error::Bad("the optional header is not PE32+ (magic 0x20B)"));
         }
-        let o = |off: usize| u32_at(file, opt + off, "the optional header");
+        let o = |off: usize| u32_at(header, off, "the optional header");
         let entry_rva = o(16)?;
-        let image_base = u64_at(file, opt + 24, "the optional header")?;
+        let image_base = u64_at(header, 24, "the optional header")?;
         let section_alignment = o(32)?;
         let file_alignment = o(36)?;
         let size_of_image = o(56)?;
         let size_of_headers = o(60)?;
-        let subsystem = u16_at(file, opt + 68, "the optional header")?;
-        let dll_characteristics = u16_at(file, opt + 70, "the optional header")?;
+        let subsystem = u16_at(header, 68, "the optional header")?;
+        let dll_characteristics = u16_at(header, 70, "the optional header")?;
         let directory_count = o(108)? as usize;
-        let mut directories = Vec::with_capacity(directory_count.min(16));
-        for i in 0..directory_count.min(16) {
-            let at = opt + 112 + i * 8;
-            directories.push(Directory { rva: u32_at(file, at, "a data directory")?, size: u32_at(file, at + 4, "a data directory")? });
+        let entries = &header[112..]; // The count at offset 108 occupies four bytes.
+        if directory_count > entries.len() / 8 {
+            return Err(Error::Bad("directory count exceeds the optional header"));
         }
-        let table = opt + optional_size;
+        let mut directories = Vec::with_capacity(directory_count.min(16));
+        for entry in entries.chunks_exact(8).take(directory_count.min(16)) {
+            directories.push(Directory {
+                rva: u32_at(entry, 0, "a data directory")?,
+                size: u32_at(entry, 4, "a data directory")?,
+            });
+        }
         let mut sections = Vec::with_capacity(sections_count);
         for i in 0..sections_count {
             let at = table + i * 40;
@@ -347,6 +354,93 @@ mod tests {
     use super::*;
 
     const GAME: &str = "title.exe";
+
+    // Minimal PE32+ header followed by the requested number of section headers.
+    fn headers(optional_size: u16, directories: u32, sections: u16) -> Vec<u8> {
+        let pe = 0x40;
+        let coff = pe + 4;
+        let opt = coff + 20;
+        let mut file = vec![0; opt + usize::from(optional_size) + usize::from(sections) * 40];
+        file[..2].copy_from_slice(b"MZ");
+        file[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        file[pe..coff].copy_from_slice(b"PE\0\0");
+        file[coff..coff + 2].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        file[coff + 2..coff + 4].copy_from_slice(&sections.to_le_bytes());
+        file[coff + 16..coff + 18].copy_from_slice(&optional_size.to_le_bytes());
+        file[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        file[opt + 108..opt + 112].copy_from_slice(&directories.to_le_bytes());
+        file
+    }
+
+    // Original audit fixture: trailing file bytes must not extend the declared header.
+    fn audit_headers(optional_size: u16, directories: u32) -> Vec<u8> {
+        let mut file = vec![0; 512];
+        file[..2].copy_from_slice(b"MZ");
+        file[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        file[0x80..0x84].copy_from_slice(b"PE\0\0");
+        file[0x84..0x86].copy_from_slice(&MACHINE_AMD64.to_le_bytes());
+        file[0x94..0x96].copy_from_slice(&optional_size.to_le_bytes());
+        file[0x98..0x9a].copy_from_slice(&0x20bu16.to_le_bytes());
+        file[0x98 + 108..0x98 + 112].copy_from_slice(&directories.to_le_bytes());
+        file
+    }
+
+    #[test]
+    fn short_declared_optional_headers_cannot_read_trailing_file_bytes() {
+        assert!(Image::parse(&audit_headers(112, 0)).is_ok());
+        for size in [2, 111, 0, 1] {
+            assert_eq!(
+                Image::parse(&audit_headers(size, 0)).unwrap_err(),
+                Error::Truncated("the optional header"),
+                "declared size {size}",
+            );
+        }
+    }
+
+    #[test]
+    fn declared_directories_cannot_read_trailing_file_bytes() {
+        assert_eq!(
+            Image::parse(&audit_headers(112, 1)).unwrap_err(),
+            Error::Bad("directory count exceeds the optional header"),
+        );
+    }
+
+    #[test]
+    fn the_entire_declared_optional_header_must_be_present() {
+        let mut file = headers(120, 0, 0);
+        assert!(Image::parse(&file).is_ok());
+        file.pop();
+        assert!(matches!(Image::parse(&file), Err(Error::Truncated(_))));
+    }
+
+    #[test]
+    fn all_declared_directories_must_fit_even_if_only_sixteen_are_exposed() {
+        for count in [17, u32::MAX] {
+            let file = headers(112 + 16 * 8, count, 0);
+            assert!(matches!(Image::parse(&file), Err(Error::Bad(_))));
+        }
+    }
+
+    #[test]
+    fn sections_follow_the_declared_optional_header() {
+        for (count, padding) in [(0, 0), (1, 0), (1, 8), (17, 0)] {
+            let size = 112 + count as u16 * 8 + padding;
+            let mut file = headers(size, count, 1);
+            let table = file.len() - 40;
+            if count > 0 {
+                let first = table - usize::from(size) + 112;
+                file[first..first + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+                file[first + 4..first + 8].copy_from_slice(&32u32.to_le_bytes());
+            }
+            file[table..table + 5].copy_from_slice(b".text");
+            let image = Image::parse(&file).unwrap();
+            assert_eq!(image.directories.len(), count.min(16) as usize);
+            if count > 0 {
+                assert_eq!(image.directories[0], Directory { rva: 0x2000, size: 32 });
+            }
+            assert_eq!(image.sections[0].name, ".text");
+        }
+    }
 
     #[test]
     fn the_games_headers_read_as_dumpbin_reads_them() {
