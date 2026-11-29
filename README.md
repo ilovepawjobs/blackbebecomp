@@ -63,6 +63,20 @@ back rewritten.
 Build with `cargo build --release`, then run `blackbebe.exe <path to the title's executable>`. Expect a black
 screen.
 
+### Keyboard controls
+
+The title expects an Xbox controller. Set `BLACKBEBE_PAD_KEYS=1` to expose a virtual GameInput gamepad driven by the
+keyboard: arrows for the D-pad, WASD for the left stick, Enter/Space for A, Escape/Backspace for B, X/Y keys for X/Y,
+Q/E for the shoulders, Shift/Ctrl for the triggers, Tab for Menu and Z for View. Set it to `0` to disable.
+`BLACKBEBE_PAD=A@2.5,B@5` still works as a scripted button schedule instead.
+
+### Closing the game window
+
+The launcher creates the game window hidden by default; set `BLACKBEBE_WINDOW=1` to show it. Closing the visible game
+window with the X button, or through system shutdown, now exits the host process and releases the title's memory. The
+game also posts plain `WM_CLOSE` internally while switching windows, so that message is deliberately ignored to avoid
+ending the process.
+
 ## License
 
 MIT. See `LICENSE`.

@@ -1,8 +1,15 @@
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
 const WS_VISIBLE: u32 = 0x1000_0000;
 const SW_HIDE: i32 = 0;
+const GWL_WNDPROC: i32 = -4;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_SYSCOMMAND: u32 = 0x0112;
+const SC_CLOSE: usize = 0xF060;
+
+static ORIGINAL_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
 pub fn shown() -> bool {
     std::env::var_os("BLACKBEBE_WINDOW").is_some_and(|v| v == "1")
@@ -15,6 +22,21 @@ unsafe extern "system" {
     fn SetForegroundWindow(window: *mut c_void) -> i32;
     fn SystemParametersInfoW(action: u32, param: u32, out: *mut c_void, winini: u32) -> i32;
     fn AdjustWindowRectEx(rect: *mut [i32; 4], style: u32, menu: i32, ex: u32) -> i32;
+    fn GetWindowLongPtrA(window: *mut c_void, index: i32) -> isize;
+    fn SetWindowLongPtrA(window: *mut c_void, index: i32, value: isize) -> isize;
+    fn CallWindowProcA(previous: isize, window: *mut c_void, msg: u32, w: usize, l: isize) -> isize;
+}
+
+// The game owns the window class and its WndProc, so closing the window only destroys it:
+// the detached render/audio/worker threads keep the process (and its memory) alive.
+unsafe extern "system" fn close_wndproc(window: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    // Only the user's X button (or system shutdown) sends these. The game itself posts
+    // plain WM_CLOSE to swap windows during login, which must not kill the process.
+    if msg == WM_QUERYENDSESSION || (msg == WM_SYSCOMMAND && (w & 0xFFF0) == SC_CLOSE) {
+        eprintln!("Blackbebe: the game window was closed; exiting the process");
+        unsafe { windows_sys::Win32::System::Threading::ExitProcess(0) }
+    }
+    unsafe { CallWindowProcA(ORIGINAL_WNDPROC.load(Relaxed), window, msg, w, l) }
 }
 
 fn fit(style: u32, ex: u32, w: i32, h: i32) -> (i32, i32, i32, i32) {
@@ -61,6 +83,13 @@ pub unsafe extern "system" fn create_window_ex_a(
     };
     let (x, y, w, h) = if shown() && top_level { fit(style, ex, w, h) } else { (x, y, w, h) };
     let hwnd = unsafe { CreateWindowExA(ex, class, c"Blackbebe".as_ptr().cast(), style, x, y, w, h, parent, menu, instance, param) };
+    if top_level && !hwnd.is_null() {
+        let original = unsafe { GetWindowLongPtrA(hwnd, GWL_WNDPROC) };
+        if original != 0 && ORIGINAL_WNDPROC.compare_exchange(0, original, Relaxed, Relaxed).is_ok() {
+            unsafe { SetWindowLongPtrA(hwnd, GWL_WNDPROC, close_wndproc as *const () as isize) };
+            eprintln!("Blackbebe: closing this window will exit the process");
+        }
+    }
     bb_d3d12::present::set_window(hwnd as usize);
     eprintln!("Blackbebe: the game's window {hwnd:?} ({w}x{h}, {})", if shown() { "shown" } else { "hidden: BLACKBEBE_WINDOW=1 shows it" });
     hwnd

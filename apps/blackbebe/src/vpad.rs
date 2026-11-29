@@ -19,8 +19,56 @@ static START: OnceLock<Instant> = OnceLock::new();
 static SCHEDULE: OnceLock<Vec<(u32, f64)>> = OnceLock::new();
 static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+fn env_flag(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !matches!(v.to_str(), Some("0" | "false" | "off" | "")))
+}
+
+// BLACKBEBE_PAD is a scripted schedule; BLACKBEBE_PAD_KEYS turns the keyboard into a controller.
 pub fn enabled() -> bool {
-    std::env::var_os("BLACKBEBE_PAD").is_some()
+    env_flag("BLACKBEBE_PAD") || keys()
+}
+
+fn keys() -> bool {
+    env_flag("BLACKBEBE_PAD_KEYS")
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn GetAsyncKeyState(key: i32) -> i16;
+}
+
+fn down(key: i32) -> bool {
+    unsafe { GetAsyncKeyState(key) as u16 & 0x8000 != 0 }
+}
+
+// The GameInputGamepadState layout: buttons, two triggers, two thumbsticks.
+fn keyboard_state() -> (u32, [f32; 6]) {
+    if !keys() {
+        return (0, [0.0; 6]);
+    }
+    let mut b = 0u32;
+    if down(0x09) { b |= 0x1 }    // Tab: Menu
+    if down(0x5A) { b |= 0x2 }    // Z: View
+    if down(0x0D) || down(0x20) { b |= 0x4 } // Enter / Space: A
+    if down(0x1B) || down(0x08) { b |= 0x8 } // Escape / Backspace: B
+    if down(0x58) { b |= 0x10 }   // X: X
+    if down(0x59) { b |= 0x20 }   // Y: Y
+    if down(0x26) { b |= 0x40 }   // Up arrow: D-pad up
+    if down(0x28) { b |= 0x80 }   // Down arrow: D-pad down
+    if down(0x25) { b |= 0x100 }  // Left arrow: D-pad left
+    if down(0x27) { b |= 0x200 }  // Right arrow: D-pad right
+    if down(0x51) { b |= 0x400 }  // Q: left shoulder
+    if down(0x45) { b |= 0x800 }  // E: right shoulder
+    if down(0x10) { b |= 0x1000 } // Shift: left trigger
+    if down(0x11) { b |= 0x2000 } // Ctrl: right trigger
+    let mut axes = [0.0f32; 6];
+    if down(0x57) { axes[3] = 1.0 } // W: left stick up
+    if down(0x53) { axes[3] = -1.0 } // S: left stick down
+    if down(0x41) { axes[2] = -1.0 } // A: left stick left
+    if down(0x44) { axes[2] = 1.0 } // D: left stick right
+    if down(0x10) { axes[0] = 1.0 } // Shift: left trigger pressure
+    if down(0x11) { axes[1] = 1.0 } // Ctrl: right trigger pressure
+    (b, axes)
 }
 
 fn button(name: &str) -> Option<u32> {
@@ -52,14 +100,15 @@ pub fn hook(real: usize) -> usize {
             Some((button(b)?, t.trim().parse::<f64>().ok()?))
         })
         .collect();
-    eprintln!("Blackbebe: virtual gamepad for this run: {schedule:?} (button bits, seconds)");
+    eprintln!("Blackbebe: virtual gamepad for this run: {schedule:?} (button bits, seconds), keyboard mapping {}", if keys() { "on" } else { "off" });
     SCHEDULE.get_or_init(|| schedule);
     game_input_create as *const () as usize
 }
 
 fn buttons_now() -> u32 {
     let t = START.get().map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
-    SCHEDULE.get().map(|v| v.iter().filter(|(_, at)| t >= *at && t < at + PRESS_SECONDS).fold(0, |a, (b, _)| a | b)).unwrap_or(0)
+    let scripted = SCHEDULE.get().map(|v| v.iter().filter(|(_, at)| t >= *at && t < at + PRESS_SECONDS).fold(0, |a, (b, _)| a | b)).unwrap_or(0);
+    scripted | keyboard_state().0
 }
 
 #[repr(C)]
@@ -140,6 +189,7 @@ struct Reading {
     timestamp: u64,
     sequence: u64,
     buttons: u32,
+    axes: [f32; 6],
 }
 
 static READ_VTBL: OnceLock<[usize; 25]> = OnceLock::new();
@@ -168,7 +218,8 @@ fn is_reading(p: *mut c_void) -> bool {
 }
 
 fn new_reading(timestamp: u64) -> *mut c_void {
-    let r = Box::new(Reading { vtbl: reading_vtbl(), refs: AtomicU32::new(1), timestamp, sequence: SEQUENCE.fetch_add(1, Relaxed), buttons: buttons_now() });
+    let (buttons, axes) = (buttons_now(), keyboard_state().1);
+    let r = Box::new(Reading { vtbl: reading_vtbl(), refs: AtomicU32::new(1), timestamp, sequence: SEQUENCE.fetch_add(1, Relaxed), buttons, axes });
     Box::into_raw(r) as *mut c_void
 }
 
@@ -207,8 +258,11 @@ unsafe extern "system" fn rd_gamepad(this: *mut c_void, state: *mut u8) -> bool 
         return false;
     }
     unsafe {
-        std::ptr::write_bytes(state, 0, 28);
-        (state as *mut u32).write_unaligned((*(this as *const Reading)).buttons);
+        let r = &*(this as *const Reading);
+        (state as *mut u32).write_unaligned(r.buttons);
+        for (i, value) in r.axes.iter().enumerate() {
+            (state.add(4 + i * 4) as *mut f32).write_unaligned(*value);
+        }
     }
     true
 }
@@ -259,7 +313,7 @@ fwd!(gi_oem, 20, (vid: u16, pid: u16, iface: u8, coll: u8) -> HRESULT);
 fwd!(gi_focus, 21, (policy: u32) -> ());
 
 unsafe extern "system" fn gi_current(this: *mut c_void, kind: u32, device: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    if is_device(device) || device.is_null() && kind & KIND_GAMEPAD != 0 && buttons_now() != 0 {
+    if is_device(device) || device.is_null() && kind & KIND_GAMEPAD != 0 && (buttons_now() != 0 || keys()) {
         if out.is_null() || kind & KIND_GAMEPAD == 0 {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
