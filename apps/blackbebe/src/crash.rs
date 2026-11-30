@@ -61,11 +61,27 @@ fn stack_readable(addr: u64, bytes: usize) -> bool {
     a >= base && a.checked_add(bytes).is_some_and(|e| e <= end)
 }
 
+fn unwind_frame_readable(c: &CONTEXT, base: u64, entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY) -> bool {
+    let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress } as u64;
+    let info = base.wrapping_add(unwind_rva);
+    if !stack_readable(info, 4) {
+        return false;
+    }
+    let frame_reg = unsafe { ((info + 3) as *const u8).read() } & 0xF;
+    if frame_reg != 0 {
+        let reg_val = unsafe { (&c.Rax as *const u64).add(frame_reg as usize).read() };
+        if reg_val < 0x10000 || !stack_readable(reg_val, 64) {
+            return false;
+        }
+    }
+    c.Rsp >= 0x10000 && stack_readable(c.Rsp, 64)
+}
+
 fn stack(context: &CONTEXT) -> Vec<usize> {
     let mut c = *context;
     let mut out = Vec::new();
     for _ in 0..16 {
-        if c.Rip == 0 || !stack_readable(c.Rsp, 8) {
+        if c.Rip < 0x10000 || c.Rsp < 0x10000 || !stack_readable(c.Rsp, 8) {
             break;
         }
         let (prev_rip, prev_rsp) = (c.Rip, c.Rsp);
@@ -75,7 +91,7 @@ fn stack(context: &CONTEXT) -> Vec<usize> {
             if entry.is_null() {
                 c.Rip = (c.Rsp as *const u64).read();
                 c.Rsp = c.Rsp.wrapping_add(8);
-            } else if base != 0 && c.Rip >= base && stack_readable(c.Rsp, 64) {
+            } else if base != 0 && c.Rip >= base && unwind_frame_readable(&c, base, entry) {
                 let mut handler_data = std::ptr::null_mut();
                 let mut frame = 0u64;
                 RtlVirtualUnwind(0, base, c.Rip, entry, &mut c, &mut handler_data, &mut frame, std::ptr::null_mut());
@@ -222,15 +238,23 @@ pub fn stall_watch(seconds: u64) {
 
 pub fn dump_threads(why: &str) {
     let started = std::time::Instant::now();
-    use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
+    use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, ReadProcessMemory};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_ALL_ACCESS};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_ALL_ACCESS};
+    struct Snap {
+        tid: u32,
+        rip: usize,
+        words: [u64; 64],
+        count: usize,
+    }
+    let mut snaps = Vec::with_capacity(128);
     {
         let seconds = why;
         eprintln!("Blackbebe: {seconds}: where every thread is");
         unsafe {
             let me = GetCurrentThreadId();
             let pid = GetCurrentProcessId();
+            let proc = GetCurrentProcess();
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
             let mut entry: THREADENTRY32 = std::mem::zeroed();
             entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
@@ -239,24 +263,47 @@ pub fn dump_threads(why: &str) {
                 if entry.th32OwnerProcessID == pid && entry.th32ThreadID != me {
                     let t = OpenThread(THREAD_ALL_ACCESS, 0, entry.th32ThreadID);
                     if !t.is_null() {
-                        SuspendThread(t);
-                        #[repr(align(16))]
-                        struct Aligned(CONTEXT);
-                        let mut c: Aligned = std::mem::zeroed();
-                        c.0.ContextFlags = 0x10_000B;
-                        if GetThreadContext(t, &mut c.0) != 0 {
-                            let mut frames = vec![place(c.0.Rip as usize)];
-                            frames.extend(stack(&c.0).into_iter().map(place));
-                            eprintln!("Blackbebe:   thread {}: {}", entry.th32ThreadID, frames.join(" <- "));
+                        let mut got = None;
+                        if SuspendThread(t) != u32::MAX {
+                            #[repr(align(16))]
+                            struct Aligned(CONTEXT);
+                            let mut c: Aligned = std::mem::zeroed();
+                            c.0.ContextFlags = 0x10_000B;
+                            if GetThreadContext(t, &mut c.0) != 0 {
+                                let mut words = [0u64; 64];
+                                let mut read = 0usize;
+                                if c.0.Rsp >= 0x10000 {
+                                    let _ = ReadProcessMemory(proc, c.0.Rsp as *const _, words.as_mut_ptr().cast(), std::mem::size_of_val(&words), &mut read);
+                                }
+                                got = Some(Snap { tid: entry.th32ThreadID, rip: c.0.Rip as usize, words, count: read / 8 });
+                            }
+                            ResumeThread(t);
                         }
-                        ResumeThread(t);
                         windows_sys::Win32::Foundation::CloseHandle(t);
+                        if let Some(s) = got {
+                            snaps.push(s);
+                        }
                     }
                 }
                 ok = Thread32Next(snap, &mut entry) != 0;
             }
             windows_sys::Win32::Foundation::CloseHandle(snap);
         }
+    }
+    for s in snaps {
+        let mut frames = vec![place(s.rip)];
+        for &w in &s.words[..s.count] {
+            if w >= 0x10000 {
+                let p = place(w as usize);
+                if p.contains('+') {
+                    frames.push(p);
+                    if frames.len() >= 12 {
+                        break;
+                    }
+                }
+            }
+        }
+        eprintln!("Blackbebe:   thread {}: {}", s.tid, frames.join(" <- "));
     }
     eprintln!("Blackbebe: thread snapshot finished in {} ms", started.elapsed().as_millis());
 }

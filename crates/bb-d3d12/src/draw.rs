@@ -1381,7 +1381,13 @@ fn decode_blend(packet: &[u8]) -> Result<D3D12_BLEND_DESC, String> {
     let Some(o) = packet_layout(&w) else {
         return Err(format!("the packet's blend words are not where they were measured ({} dwords)", w.len()));
     };
-    let factor = |c: u32| -> Result<D3D12_BLEND, String> { if c <= 10 { Ok(D3D12_BLEND(c as i32 + 1)) } else { Err(format!("blend factor code {c} is not written yet")) } };
+    let factor = |c: u32| -> Result<D3D12_BLEND, String> {
+        if c <= 10 || (13..=18).contains(&c) {
+            Ok(D3D12_BLEND(c as i32 + 1))
+        } else {
+            Err(format!("blend factor code {c} is not written yet"))
+        }
+    };
     let func = |c: u32| -> Result<D3D12_BLEND_OP, String> {
         Ok(match c { 0 => D3D12_BLEND_OP_ADD, 1 => D3D12_BLEND_OP_SUBTRACT, 2 => D3D12_BLEND_OP_MIN, 3 => D3D12_BLEND_OP_MAX, 4 => D3D12_BLEND_OP_REV_SUBTRACT, c => return Err(format!("blend function code {c} is not written yet")) })
     };
@@ -4362,6 +4368,29 @@ mod resident_cache_tests {
             RESIDENT.lock().unwrap().as_mut().unwrap().remove(&(source, bytes));
             assert_eq!(RESIDENT_BYTES.load(Relaxed), before);
             assert_ne!(VirtualFree(source as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod blend_factor_tests {
+    use super::*;
+
+    #[test]
+    fn blend_factors_match_measured_codes_and_reject_gaps() {
+        let packet_for = |src_code: u32| -> Vec<u8> {
+            let mut w = vec![0u32; 95];
+            w[60] = u32::MAX;
+            w[86] = u32::MAX;
+            w[52] = (1 << 30) | (1 << 29) | (1 << 16) | src_code;
+            w.into_iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+        for code in (0..=10u32).chain(13..=18u32) {
+            let desc = decode_blend(&packet_for(code)).unwrap();
+            assert_eq!(desc.RenderTarget[0].SrcBlend, D3D12_BLEND(code as i32 + 1));
+        }
+        for bad in [11u32, 12, 19, 31] {
+            assert!(decode_blend(&packet_for(bad)).is_err());
         }
     }
 }
