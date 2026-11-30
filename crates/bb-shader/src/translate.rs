@@ -4738,6 +4738,9 @@ impl Tx {
                 self.user_dwords = self.user_dwords.max(*u as u32 + 1);
                 (*u, format!("bb_user({u})"), "0u".to_string())
             }
+            (S::Lin { src: Src::User(_), .. }, S::Const(0)) if so == 125 || so < 106 => {
+                (255u8, self.u(Operand::Sgpr(base as u8))?, "0u".to_string())
+            }
             (S::Value, S::Value) if so == 125 || so < 106 => (255u8, self.u(Operand::Sgpr(base as u8))?, self.u(Operand::Sgpr(base as u8 + 1))?),
             _ => return Ok(None),
         };
@@ -7980,6 +7983,26 @@ mod h1_tests {
         assert_eq!(t.runs, 1);
         assert!(matches!(t.resources[0], Resource::TableBuffer { user: 255, offset: 0, index: Some((Src::Run(0), 1)) }), "{:?}", t.resources);
         compiles(&t.hlsl(0), "address");
+    }
+
+    #[test]
+    fn descriptor_addresses_keep_low_word_arithmetic_before_widening() {
+        let c = code(&[
+            0x800A_FF05, 128,
+            0xBE8B_0380,
+            0xF408_0F05, 0xFA00_0000,
+            0xBF8C_C07F,
+            0xF420_079E, 0xFA00_0000,
+            0xBF8C_C07F,
+            0x7E02_021E,
+            0xBF81_0000,
+        ]);
+        let t = translate_compute(&c, 8 << 1, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0));
+        assert_eq!(t.runs, 1);
+        assert!(matches!(t.resources[0], Resource::TableBuffer { user: 255, offset: 0, index: Some((Src::Run(0), 1)) }));
+        let h = t.hlsl(0);
+        assert!(h.contains("uint64_t((bb_user(1) * 1u + 128u))"), "{h}");
+        compiles(&h, "low_word_address");
     }
 
     #[test]

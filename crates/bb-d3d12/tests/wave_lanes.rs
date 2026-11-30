@@ -661,6 +661,39 @@ fn translated_native_mesh_outputs_match_source() {
 }
 
 #[test]
+fn translated_descriptor_address_arithmetic() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("descriptor address test needs a device") };
+    let inputs = [0u32, 1, 127, 128, 0x7fffffff, 0xffffff00, 0xffffff80, 0xfffffff0];
+    for shift in [0u32, 1, 31] {
+        for (offset, so) in [-16i32, 0, 16].into_iter().flat_map(|offset| [125u32, 12, 4].map(move |so| (offset, so))) {
+            let words = [
+                0x8f0a0005 | ((128 + shift) << 8),
+                0x800aff0a, 128,
+                0xbe8b0380,
+                0xbe8c03a0,
+                0xf4080f05, (so << 25) | ((offset as u32) & 0x1fffff),
+                0xbf810000,
+            ];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code = bb_shader::decode::decode(&bytes).unwrap();
+            let t = bb_shader::translate::translate_compute(&code, 8 << 1, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0));
+            let h = t.hlsl(0);
+            let address = h.lines().find(|line| line.trim_start().starts_with("uint64_t bb_a")).expect("translated descriptor address");
+            let name = address.split_whitespace().nth(1).unwrap();
+            let values = inputs.iter().map(|v| format!("{v}u")).collect::<Vec<_>>().join(", ");
+            let shader = format!("RWByteAddressBuffer o : register(u0);\nstatic uint input_value;\nuint bb_user(uint i) {{ return i == 1u ? input_value : 32u; }}\n[numthreads(64,1,1)]\nvoid main(uint3 id : SV_DispatchThreadID) {{ uint values[8] = {{{values}}}; input_value = values[id.x & 7u]; {address}\no.Store4(id.x * 16u, uint4(uint({name}), uint({name} >> 32), input_value, 0u)); }}");
+            let out = unsafe { run(&dev, &queue, &shader, 64, 1) }.expect("translated address GPU dispatch");
+            for (lane, value) in out.iter().enumerate() {
+                let input = inputs[lane & 7];
+                let expected = (input.wrapping_shl(shift).wrapping_add(128) as u64).wrapping_add_signed(offset as i64).wrapping_add(if so == 125 { 0 } else { 32 });
+                assert_eq!(*value, [expected as u32, (expected >> 32) as u32, input, 0], "shift {shift} offset {offset} lane {lane}");
+            }
+        }
+    }
+    println!("1728 translated descriptor address results matched");
+}
+
+#[test]
 fn translated_u16_add_selects_halves() {
     let Some((dev, queue)) = (unsafe { device() }) else { panic!("u16 addition test needs a device") };
     for selectors in 0..8u32 {
