@@ -770,3 +770,219 @@ fn byte_alignment_rejects_unmeasured_modifiers() {
         assert!(bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], true, false).is_err(), "word {word}, bit {bit}");
     }
 }
+
+#[test]
+fn translated_nested_mask_bounds_preserve_active_lanes() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("mask bounds test needs a device") };
+    let compare = |op: u32, a: u32, b: u32| 0x7C000000 | (op << 17) | (b << 9) | a;
+    for wave32 in [false, true] {
+        for limit in [0u32, 16, 48, 64] {
+            for threshold in [0u32, 10, 63] {
+                let words = [
+                    0x7E080280, 0x7E060200 | (128 + limit), 0x7E0A0200 | (128 + threshold),
+                    compare(193, 256, 3), 0xBE80046A, 0xBE82246A, 0xBF88000D,
+                    0x36020081, compare(194, 128, 1), 0xBE84046A,
+                    0x36040082, compare(194, 128, 2), 0xBE86046A,
+                    0x8A880600, 0x8A8A0604, 0xBEFE0408, 0xBF880004,
+                    0xBEFE040A, compare(212, 256, 5), 0x7E080281, 0xBEFE04C1, 0xBF810000,
+                ];
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                let h = t.hlsl(0);
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4(bb_gidx * 16u, uint4(v4, 0u, 0u, 0u));\n}}", &h[..end]);
+                let values = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated mask bounds execute");
+                for (lane, value) in values.iter().enumerate() {
+                    let lane = lane as u32;
+                    let expected = u32::from(lane < limit && lane & 1 == 0 && lane & 2 != 0 && lane > threshold);
+                    assert_eq!(value[0], expected, "wave32 {wave32}, limit {limit}, threshold {threshold}, lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_masked_wave_return_preserves_scalar_fallthrough() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("wave return test needs a device") };
+    let words: [u32; 15] = [
+        0x7e220300, 0xb0090007, 0xbe94037e, 0x7c222280,
+        0xbf880006, 0x7e225511, 0x8a147e14, 0xbf840006,
+        0xb009003c, 0xbefe0314, 0x101c230e, 0xbefe03c1,
+        0xbf018009, 0x7e040209, 0xbf810000,
+    ];
+    for wave32 in [false, true] {
+        let mut words = words;
+        if !wave32 {
+            words[2] = 0xbe94047e;
+            words[6] = 0x8a947e14;
+            words[9] = 0xbefe0414;
+            words[11] = 0xbefe04c1;
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+        let h = t.hlsl(0);
+        assert!(h.contains("v17 = v0;"));
+        assert!(h.contains("v2 = s9;"));
+        for limit in [0u32, 1, 16, 32, 33, 63, 64] {
+            let mut h = h.replace("v17 = v0;", &format!("v17 = bb_gidx < {limit}u ? 0x3F800000u : 0u;"));
+            let body = h.find("    uint v0").unwrap();
+            h.insert_str(body, "    o.Store4(bb_gidx * 16u, uint4(0xDEADBEEFu, 0u, 0u, 0u));\n");
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}", &h[..end]);
+            let values = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated wave return executes");
+            let width = if wave32 { 32u32 } else { 64 };
+            for (lane, value) in values.iter().enumerate() {
+                let start = lane as u32 / width * width;
+                let selected = limit.saturating_sub(start).min(width);
+                let expected = if selected == width { 0xDEADBEEF } else if selected == 0 { 7 } else { 60 };
+                assert_eq!(value[0], expected, "wave32 {wave32}, limit {limit}, lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs a compiled return-shader fixture"]
+fn translated_return_shader_matches_source() {
+    let dir = std::path::PathBuf::from(std::env::var_os("BLACKBEBE_RETURN_CORPUS").expect("return shader corpus"));
+    let bytes = std::fs::read(dir.join("p000_cs_isa.bin")).unwrap();
+    let packet = std::fs::read(dir.join("p000_sc_packet.bin")).unwrap();
+    let packet: Vec<u32> = packet.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    let code = bb_shader::decode::decode(&bytes).unwrap();
+    let t = bb_shader::translate::with_code(&bytes, || {
+        bb_shader::translate::translate_compute_wave(&code, packet[6], [packet[3] & 0xFFFF, packet[3] >> 16, packet[4] & 0xFFFF], packet[4] & 0x10_0000 != 0, false)
+    }).unwrap();
+    let h = t.hlsl(0);
+    let user = "uint bb_user(uint k) { return bb_user_data[k >> 2][k & 3]; }";
+    let stride = "uint bb_stride(uint r) { return bb_strides[r >> 2][r & 3] & 0xFFFFFFu; }";
+    let address = "uint bb_at(uint r, uint a) { return min(a, 0xFFFFFFE0u) + (bb_strides[r >> 2][r & 3] >> 24); }";
+    let binding = "RWByteAddressBuffer r0 = ResourceDescriptorHeap[bb_index[0][0]];";
+    for text in [user, stride, address, binding] {
+        assert!(h.contains(text), "missing fixture binding: {text}");
+    }
+    assert!(h.contains("[numthreads(64, 1, 1)]"));
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("return shader test needs a device") };
+    for limit in [0u32, 1, 31, 32, 33, 63, 64, 65, 128] {
+        for control in [0u32, 7, 0xFFFFFFF9] {
+            let mut h = h.replace(user, &format!("uint bb_user(uint k) {{ return k == 0u ? {limit}u : {control}u; }}"))
+                .replace(stride, "uint bb_stride(uint r) { return 16u; }")
+                .replace(address, "uint bb_at(uint r, uint a) { return a; }")
+                .replace(binding, "RWByteAddressBuffer r0 = o;");
+            let body = h.find("    RWByteAddressBuffer r0 = o;").unwrap();
+            h.insert_str(body, "    o.Store4(bb_gidx * 16u, uint4(0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu));\n    o.Store4((bb_gidx + 64u) * 16u, uint4(0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu, 0xDEADBEEFu));\n");
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{h}");
+            let values = unsafe { run(&dev, &queue, &h, 128, 1) }.expect("translated return shader executes");
+            for lane in 0..64u32 {
+                let selected = lane < limit;
+                let first = if selected { [control, lane, limit, 1] } else { [0xDEADBEEF; 4] };
+                let second = if selected && control == 0 {
+                    [0xDEADBEEF; 4]
+                } else {
+                    [if selected { control.wrapping_add(7) } else { control }, lane, limit, 2]
+                };
+                assert_eq!(values[lane as usize], first, "first store, limit {limit}, control {control}, lane {lane}");
+                assert_eq!(values[lane as usize + 64], second, "second store, limit {limit}, control {control}, lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_scalar_mask_joins_preserve_lane_bits() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("mask join test needs a device") };
+    for wave32 in [false, true] {
+        let words = [
+            0x7e0602a0u32, 0xbf008004, 0xbf840003,
+            0x7d820700, if wave32 { 0xbe8a036a } else { 0xbe8a046a }, 0xbf820002,
+            0x850a0505, 0x850b0606, 0xd5010002, (10 << 18) | (129 << 9) | 128, 0xbf810000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+        let h = t.hlsl(0);
+        let user = "uint bb_user(uint k) { return bb_user_data[k >> 2][k & 3]; }";
+        assert!(h.contains(user));
+        for mode in [0u32, 1] {
+            for (a, b) in [(0u32, 0u32), (u32::MAX, 1), (0xAAAAAAAA, 0x55555555), (0x12345678, 0x87654321)] {
+                let h = h.replace(user, &format!("uint bb_user(uint k) {{ uint values[3] = {{{mode}u, {a}u, {b}u}}; return values[k]; }}"));
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}", &h[..end]);
+                let values = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated mask joins execute");
+                for (lane, value) in values.iter().enumerate() {
+                    let mask = if !wave32 && lane >= 32 { b } else { a };
+                    let expected = if mode == 0 { u32::from(lane < 32) } else { (mask >> (lane & 31)) & 1 };
+                    assert_eq!(value[0], expected, "wave32 {wave32}, mode {mode}, inputs {a:#x}/{b:#x}, lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_uniform_escapes_preserve_branch_paths() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("branch path test needs a device") };
+    let programs: [&[u32]; 3] = [
+        &[0x7e220300, 0x7e1c0300, 0xbf018004, 0xbf840008, 0x101c230e, 0xbf018005, 0xbf840002, 0x7e1c5511, 0xbf820005, 0x101c230e, 0x101c230e, 0xbf820001, 0x7e220300, 0x101c230e, 0x101c230e, 0xbf810000],
+        &[0x7e220300, 0x7e1c0300, 0xbf018004, 0xbf840004, 0x101c230e, 0xbf018005, 0xbf850004, 0xbf820005, 0x7e1c5511, 0xbf018006, 0xbf840002, 0x101c230e, 0x101c230e, 0x101c230e, 0xbf810000],
+        &[0x7e220300, 0x7e1c0300, 0xbf018004, 0xbf840007, 0xbf018005, 0xbf840003, 0x101c230e, 0xbf018006, 0xbf840004, 0x7e1c5511, 0xbf820002, 0x101c230e, 0x101c230e, 0x101c230e, 0xbf810000],
+    ];
+    for (program, words) in programs.iter().enumerate() {
+        let mut marker = 1u32;
+        let words: Vec<u32> = words.iter().map(|w| {
+            if matches!(*w, 0x101c230e | 0x7e1c5511) {
+                let instruction = 37 << 25 | 14 << 17 | 14 << 9 | (128 + marker);
+                marker <<= 1;
+                instruction
+            } else {
+                *w
+            }
+        }).collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        for wave32 in [false, true] {
+            let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+            let h = t.hlsl(0);
+            let user = "uint bb_user(uint k) { return bb_user_data[k >> 2][k & 3]; }";
+            assert!(h.contains(user));
+            let mut h = h.replace(user, "static uint branch_controls;\nuint bb_user(uint k) { return (branch_controls >> k) & 1u; }");
+            let body = h.find("    v0 = bb_tid.x;").unwrap();
+            h.insert_str(body, "    branch_controls = bb_gid.x;\n");
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4((bb_gid.x * 64u + bb_gidx) * 16u, uint4(v14, scc, 0u, 0u));\n}}", &h[..end]);
+            let values = unsafe { run(&dev, &queue, &h, 64, 8) }.expect("translated branch paths execute");
+            for controls in 0..8u32 {
+                let mut pc = 0usize;
+                let mut scc = false;
+                let mut trace = 0u32;
+                let mut steps = 0;
+                loop {
+                    steps += 1;
+                    assert!(steps <= code.len());
+                    let i = &code[pc];
+                    match i.name {
+                        "S_ENDPGM" => break,
+                        "S_CMP_LG_I32" => {
+                            let register = i.bits(7, 0);
+                            assert!((4..=6).contains(&register));
+                            scc = controls & (1 << (register - 4)) != 0;
+                        }
+                        "V_ADD_NC_U32" => {
+                            let bb_shader::decode::Operand::Int(value) = i.src(8, 0) else { panic!("branch marker must be an integer") };
+                            trace += value as u32;
+                        }
+                        "V_MOV_B32" | "S_BRANCH" | "S_CBRANCH_SCC0" | "S_CBRANCH_SCC1" => {}
+                        name => panic!("unexpected branch fixture instruction {name}"),
+                    }
+                    let jump = i.name == "S_BRANCH" || i.name == "S_CBRANCH_SCC0" && !scc || i.name == "S_CBRANCH_SCC1" && scc;
+                    pc = if jump { ((i.at as i64 + 4 + i64::from(i.bits(15, 0) as u16 as i16) * 4) / 4) as usize } else { pc + 1 };
+                }
+                for lane in 0..64u32 {
+                    assert_eq!(values[(controls * 64 + lane) as usize], [lane + trace, u32::from(scc), 0, 0], "program {program}, wave32 {wave32}, controls {controls}, lane {lane}");
+                }
+            }
+        }
+    }
+}

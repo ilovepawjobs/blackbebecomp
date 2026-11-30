@@ -583,6 +583,12 @@ fn branch_target(index: &At, i: &Instr) -> Option<usize> {
     index.get(&(at as usize)).copied()
 }
 
+fn has_branch_into(code: &[Instr], index: &At, lo: usize, hi: usize) -> bool {
+    code.iter().any(|i| {
+        is_branch(i.name) && branch_target(index, i).is_some_and(|target| lo < target && target < hi)
+    })
+}
+
 fn branch_latches(code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Vec<Option<usize>>, Error> {
     if lo >= hi {
         return Ok(Vec::new());
@@ -604,6 +610,16 @@ fn branch_latches(code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Ve
 #[cfg(test)]
 mod branch_latch_tests {
     use super::{branch_latches, At};
+    use crate::decode::{Format, Instr};
+
+    fn branch(at: usize, target: usize) -> Instr {
+        let displacement = (target as i64 - at as i64 - 4) / 4;
+        Instr { at, format: Format::Sopp, op: 2, name: "S_BRANCH", words: vec![displacement as i16 as u16 as u32] }
+    }
+
+    fn index(code: &[Instr]) -> At {
+        code.iter().enumerate().map(|(n, i)| (i.at, n)).collect()
+    }
 
     #[test]
     fn loop_latches_match_backward_branch_search() {
@@ -637,6 +653,103 @@ mod branch_latch_tests {
         let code = [];
         let index = At::new();
         assert!(branch_latches(&code, &index, 0, 1).is_err());
+    }
+
+    #[test]
+    fn forward_branches_are_not_loop_latches() {
+        let code = vec![branch(0, 8), branch(4, 8), branch(8, 12)];
+        let index = index(&code);
+        let latches = branch_latches(&code, &index, 0, code.len()).unwrap();
+        assert_eq!(latches, vec![None, None, None]);
+    }
+
+    #[test]
+    fn backward_branches_select_the_last_matching_latch() {
+        let code = vec![branch(0, 4), branch(4, 8), branch(8, 4), branch(12, 4)];
+        let index = index(&code);
+        let latches = branch_latches(&code, &index, 0, code.len()).unwrap();
+        assert_eq!(latches, vec![None, Some(3), None, None]);
+    }
+
+    #[test]
+    fn branches_outside_the_block_do_not_become_latches() {
+        let code = vec![branch(0, 8), branch(4, 12), branch(8, 4), branch(12, 4)];
+        let index = index(&code);
+        let latches = branch_latches(&code, &index, 1, 3).unwrap();
+        assert_eq!(latches, vec![Some(2), None]);
+    }
+
+    #[test]
+    fn branch_entry_detection_includes_sources_before_and_after_the_region() {
+        let code = vec![branch(0, 8), branch(4, 12), branch(8, 12), branch(12, 8)];
+        let index = index(&code);
+        assert!(super::has_branch_into(&code, &index, 1, 3));
+        for lo in 0..=code.len() {
+            for hi in lo..=code.len() {
+                let expected = code.iter().any(|i| super::is_branch(i.name) && super::branch_target(&index, i).is_some_and(|target| lo < target && target < hi));
+                assert_eq!(super::has_branch_into(&code, &index, lo, hi), expected, "{lo}..{hi}");
+            }
+        }
+    }
+
+    #[test]
+    fn branch_latch_index_matches_the_original_reverse_scan() {
+        let code = vec![branch(0, 4), branch(4, 4), branch(8, 0), branch(12, 4), branch(16, 12), branch(20, 8), branch(24, 24), branch(28, 32)];
+        let index = index(&code);
+        for lo in 0..=code.len() {
+            for hi in lo..=code.len() {
+                let latches = branch_latches(&code, &index, lo, hi).unwrap();
+                for k in lo..hi {
+                    let expected = (k..hi).rev().find(|&b| super::is_branch(code[b].name) && super::branch_target(&index, &code[b]) == Some(k));
+                    assert_eq!(latches[k - lo], expected, "{lo}..{hi} at {k}");
+                }
+            }
+        }
+    }
+}
+
+fn lane_mask_expr(s: &[S], n: usize, wave32: bool) -> Option<String> {
+    let lo = match s.get(n)? {
+        S::Value => format!("s{n}"),
+        S::Const(c) => format!("{c}u"),
+        _ => return None,
+    };
+    let lane = format!("(bb_gidx % {}u)", if wave32 { 32 } else { 64 });
+    if wave32 {
+        Some(format!("((({lo} >> {lane}) & 1u) != 0u)"))
+    } else {
+        let hi = match s.get(n + 1)? {
+            S::Value => format!("s{}", n + 1),
+            S::Const(c) => format!("{c}u"),
+            _ => return None,
+        };
+        Some(format!("((((({lane}) < 32u ? {lo} : {hi}) >> (({lane}) & 31u)) & 1u) != 0u)"))
+    }
+}
+
+#[cfg(test)]
+mod lane_mask_expr_tests {
+    use super::{lane_mask_expr, S};
+
+    #[test]
+    fn wave32_reads_the_bit_for_each_lane() {
+        assert_eq!(lane_mask_expr(&[S::Value], 0, true), Some("(((s0 >> (bb_gidx % 32u)) & 1u) != 0u)".into()));
+    }
+
+    #[test]
+    fn wave64_selects_the_low_or_high_word() {
+        assert_eq!(lane_mask_expr(&[S::Value, S::Const(7)], 0, false), Some("((((((bb_gidx % 64u)) < 32u ? s0 : 7u) >> (((bb_gidx % 64u)) & 31u)) & 1u) != 0u)".into()));
+    }
+
+    #[test]
+    fn wave64_requires_a_complete_register_pair() {
+        assert_eq!(lane_mask_expr(&[S::Value], 0, false), None);
+        assert_eq!(lane_mask_expr(&[S::Value, S::Unknown], 0, false), None);
+    }
+
+    #[test]
+    fn only_scalar_values_and_constants_can_be_expanded() {
+        assert_eq!(lane_mask_expr(&[S::Mask(0), S::MaskHi(0)], 0, false), None);
     }
 }
 
@@ -1584,7 +1697,7 @@ impl Tx {
                 }
                 let carry = if add { format!("(({t} >> 32) != 0)") } else { format!("({t} > uint64_t({p}))") };
                 let (carry, uniform) = if self.masked { (format!("(bb_ex && {carry})"), uniform_in && cu && self.ex_uniform) } else { (carry, uniform_in && cu) };
-                if sdst == 126 || (sdst >= 106 && sdst != 106) {
+                if sdst >= 106 && sdst != 106 && !(self.wave32 && sdst == 107) {
                     return err(format!("{} carry into special register {sdst} is not written yet", i.name));
                 }
                 let id = self.new_mask(uniform);
@@ -1988,19 +2101,10 @@ impl Tx {
                 S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) => self.mask_expr_raw(Operand::Sgpr(106)),
                 ref other => err(format!("VCC holds {other:?} where a lane mask is read")),
             },
+            Operand::VccHi if self.wave32 && self.stage == Stage::Compute && matches!(self.s[107], S::Const(_)) => self.mask_expr_raw(Operand::Sgpr(107)),
             Operand::Sgpr(n) => match self.s[n as usize] {
                 S::Mask(id) if self.wave32 => Ok((format!("lm{id}"), self.masks[id as usize])),
-                S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) && (self.wave32 || matches!(self.s[n as usize + 1], S::Value | S::Const(_))) => {
-                    let lane = format!("(bb_gidx % {}u)", if self.wave32 { 32 } else { 64 });
-                    let lo = match self.s[n as usize] { S::Const(c) => format!("{c}u"), _ => format!("s{n}") };
-                    let e = if self.wave32 {
-                        format!("((({lo} >> {lane}) & 1u) != 0u)")
-                    } else {
-                        let hi = match self.s[n as usize + 1] { S::Const(c) => format!("{c}u"), _ => format!("s{}", n + 1) };
-                        format!("((((({lane}) < 32u ? {lo} : {hi}) >> (({lane}) & 31u)) & 1u) != 0u)")
-                    };
-                    Ok((e, false))
-                }
+                S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) => self.mask_value_in(&self.s, n as usize).map(|(e, u, _)| (e, u)).ok_or_else(|| Error(format!("s{n} does not contain a complete lane-mask value"))),
                 ref other => err(format!("s{n} holds {other:?} where a lane mask is read")),
             },
             o => err(format!("lane mask operand {o:?} is not written yet")),
@@ -2498,7 +2602,7 @@ impl Tx {
         if d == 126 {
             return self.set_exec_f(format!("lm{id}"), uniform, all, f);
         }
-        if d >= 106 && d != 106 {
+        if d >= 106 && d != 106 && !(self.wave32 && d == 107 && i.name.ends_with("_B32")) {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
         self.set_mask(d, id);
@@ -2555,6 +2659,16 @@ impl Tx {
         let (MRef::Id(a), MRef::Id(b)) = (x, y) else { return false };
         let w = |p: MRef, q: MRef| self.within_at(p, q, depth + 1);
         let (da, db) = (self.mdef[a as usize].clone(), self.mdef[b as usize].clone());
+        if let MDef::AndNot(p2, q2) = &db {
+            if self.mfacts[a as usize].known.is_none() && self.mfacts[a as usize].within.iter().copied().any(|parent| {
+                self.mfacts[parent as usize].known.is_none() && match self.mdef[parent as usize] {
+                    MDef::AndNot(p, q) => w(p, *p2) && w(*q2, q),
+                    _ => false,
+                }
+            }) {
+                return true;
+            }
+        }
         if let (MDef::AndNot(p, q), MDef::AndNot(p2, q2)) = (&da, &db) {
             if w(*p, *p2) && w(*q2, *q) {
                 return true;
@@ -3504,16 +3618,16 @@ impl Tx {
                         k += 1;
                         continue;
                     }
+                    Some(t) if t == hi || (t > hi && goes_to(code, index, hi, t)) => {
+                        return Ok(Flow::Falls);
+                    }
                     Some(t) if t > k + 1 && t <= hi => match padding_head(code, index, k, t, hi) {
                         Some((head, latch)) => {
                             k = self.lp(code, index, head, t, latch, hi)?;
                             continue;
                         }
                         None => {
-                            let targeted = code.iter().any(|ins| {
-                                is_branch(ins.name)
-                                    && branch_target(index, ins).is_some_and(|dst| dst > k && dst < t)
-                            });
+                            let targeted = has_branch_into(code, index, k, t);
                             if !targeted {
                                 k = t;
                                 continue;
@@ -3521,10 +3635,6 @@ impl Tx {
                             return err(format!("+{:#x} S_BRANCH outside an if/else is not written yet", i.at));
                         }
                     },
-                    Some(t) if t > hi && k + 1 == hi && goes_to(code, index, hi, t) => {
-                        k += 1;
-                        continue;
-                    }
                     Some(t) if t > hi && self.loops.last().is_some_and(|l| t > l.latch) => {
                         self.jump_out(t, None, i)?;
                         if k + 1 != hi {
@@ -3532,11 +3642,15 @@ impl Tx {
                         }
                         return Ok(Flow::Dead);
                     }
+                    Some(t) if t > hi && k + 1 == hi && goes_to(code, index, hi, t) => {
+                        k += 1;
+                        continue;
+                    }
                     Some(t) if t > hi && k + 1 == hi && (t >= code.len() || code[t].name == "S_ENDPGM") && self.stage == Stage::Compute => {
                         self.line("return;".into());
                         return Ok(Flow::Dead);
                     }
-                    Some(t) if t > hi && k + 1 == hi => {
+                    Some(t) if t > hi => {
                         return Ok(Flow::Jumps(t));
                     }
                     _ => return err(format!("+{:#x} S_BRANCH outside an if/else is not written yet", i.at)),
@@ -3723,8 +3837,8 @@ impl Tx {
     }
 
     fn if_else(&mut self, code: &[Instr], index: &At, k: usize, t: usize, hi: usize, cond: String, skip: Option<u32>) -> Result<Option<usize>, Error> {
-        let mut else_end = (t > k + 1 && code[t - 1].name == "S_BRANCH").then(|| branch_target(index, &code[t - 1])).flatten().map(|j| if j > hi && goes_to(code, index, hi, j) { hi } else { j }).filter(|j| *j >= t && *j <= hi);
-        let then_end = if else_end.is_some() { t - 1 } else { t };
+        let mut else_end = (t > k + 1 && code[t - 1].name == "S_BRANCH").then(|| branch_target(index, &code[t - 1])).flatten().map(|j| if j > hi && goes_to(code, index, hi, j) { hi } else { j }).filter(|j| *j >= t && (*j <= hi || self.loops.last().is_some_and(|l| *j <= l.latch)));
+        let then_end = if else_end.is_some() && t <= hi { t - 1 } else { hi.min(t) };
         let before = self.path();
         let h33_plain = skip.is_none() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
         self.depth += 1;
@@ -3733,10 +3847,11 @@ impl Tx {
             None => match self.block(code, index, k + 1, then_end)? {
                 Flow::Falls => true,
                 Flow::Dead => false,
-                Flow::Jumps(j) if else_end.is_none() && j > t && j <= hi => {
-                    else_end = Some(j);
+                Flow::Jumps(j) if else_end.is_none() && j >= t && (j <= hi || self.loops.last().is_some_and(|l| j <= l.latch) || j == t || (j > hi && goes_to(code, index, hi, j))) => {
+                    else_end = Some(if j > hi && goes_to(code, index, hi, j) { hi } else { j });
                     true
                 }
+                Flow::Jumps(j) if else_end.is_some_and(|end| j == end || (j > end && goes_to(code, index, end, j))) => true,
                 Flow::Jumps(_) => return err(format!("+{:#x} a jump out of more than one loop is not written yet", code[k].at)),
             },
             Some(m) => {
@@ -4636,6 +4751,13 @@ impl Tx {
         }
     }
 
+    fn mask_value_in(&self, s: &[S], n: usize) -> Option<(String, bool, bool)> {
+        if !matches!(self.stage, Stage::Compute | Stage::Mesh) {
+            return None;
+        }
+        lane_mask_expr(s, n, self.wave32).map(|e| (e, false, false))
+    }
+
     fn merge_into(&mut self, other: &[S], other_uniform: &[bool], mut phis: Option<&mut BTreeMap<usize, u32>>) {
         let width = if self.wave32 { 1 } else { 2 };
         let mut n = 0;
@@ -4643,7 +4765,9 @@ impl Tx {
             if matches!(self.s[n], S::Mask(_)) || matches!(other[n], S::Mask(_)) {
                 let end = (n + width).min(self.s.len());
                 if self.s[n..end] != other[n..end] {
-                    match (self.mask_in(&self.s, n), self.mask_in(other, n)) {
+                    let left = self.mask_in(&self.s, n).or_else(|| self.mask_value_in(&self.s, n));
+                    let right = self.mask_in(other, n).or_else(|| self.mask_value_in(other, n));
+                    match (left, right) {
                         (Some((_, ua, la)), Some((_, ub, lb))) => {
                             let p = match phis.as_ref().and_then(|m| m.get(&n).copied()) {
                                 Some(p) => p,
@@ -4718,7 +4842,7 @@ impl Tx {
             }
             match &to[n] {
                 S::Mask(p) => {
-                    let Some((e, _, _)) = self.mask_in(from, n) else {
+                    let Some((e, _, _)) = self.mask_in(from, n).or_else(|| self.mask_value_in(from, n)) else {
                         if self.h33_dead_join() {
                             masks.push((*p, "false".into()));
                             continue;
@@ -8115,5 +8239,94 @@ mod scalar_buffer_tests {
     fn invalid_buffer_bindings_are_not_previous_values() {
         let e = Expr::LoadOr { res: 3, offset: Box::new(Expr::Const(16)), previous: Box::new(Expr::Const(7)) };
         assert_eq!(e.eval(&mut |_| Err("missing descriptor".into()), &mut |_, _| unreachable!()).unwrap_err(), "missing descriptor");
+    }
+}
+
+#[cfg(test)]
+mod mask_subset_tests {
+    use super::{new_tx, MDef, MRef, S, Stage};
+
+    #[test]
+    fn opaque_mask_bounds_compose_with_boolean_definitions() {
+        let mut tx = new_tx(Stage::Compute, vec![S::Unknown; 128], vec![true; 256], 4);
+        for _ in 0..7 {
+            tx.new_mask(false);
+        }
+        tx.mdef[3] = MDef::And(MRef::Id(0), MRef::Id(2));
+        tx.mfacts[3].within = vec![0, 2];
+        tx.mdef[4] = MDef::AndNot(MRef::Id(3), MRef::Id(1));
+        tx.mfacts[4].within = vec![0, 2, 3];
+        tx.mdef[5] = MDef::AndNot(MRef::Id(0), MRef::Id(1));
+        tx.mfacts[5].within = vec![0];
+        tx.mfacts[6].within = vec![4];
+        assert!(tx.mask_within(6, 5));
+        let a = 0xAAAAu16;
+        let b = 0xCCCCu16;
+        let t = 0xF0F0u16;
+        let r = 0xFF00u16;
+        let values = [a, b, t, a & t, a & t & !b, a & !b, a & t & !b & r];
+        for x in 0..values.len() {
+            for y in 0..values.len() {
+                if tx.mask_within(x as u32, y as u32) {
+                    assert_eq!(values[x] & !values[y], 0, "{x} within {y}");
+                }
+            }
+        }
+        tx.mfacts[6].known = Some(4);
+        assert!(!tx.mask_within(6, 5));
+        tx.mfacts[6].known = None;
+        tx.mfacts[4].known = Some(3);
+        assert!(!tx.mask_within(6, 5));
+    }
+
+    #[test]
+    fn cyclic_mask_bounds_do_not_prove_an_unrelated_subset() {
+        let mut tx = new_tx(Stage::Compute, vec![S::Unknown; 128], vec![true; 256], 4);
+        for _ in 0..3 {
+            tx.new_mask(false);
+        }
+        tx.mfacts[0].within = vec![1];
+        tx.mfacts[1].within = vec![0];
+        assert!(!tx.mask_within(0, 2));
+    }
+}
+
+#[cfg(test)]
+mod control_flow_tests {
+    #[test]
+    fn scalar_masks_join_with_comparison_masks() {
+        for wave32 in [false, true] {
+            let words = [
+                0x7e0602a0u32, 0xbf008004, 0xbf840003,
+                0x7d820700, if wave32 { 0xbe8a036a } else { 0xbe8a046a }, 0xbf820002,
+                0x850a0505, 0x850b0606, 0xd5010002, (10 << 18) | (129 << 9) | 128, 0xbf810000,
+            ];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code = crate::decode::decode(&bytes).unwrap();
+            let select = code.iter().find(|i| i.name == "V_CNDMASK_B32").unwrap();
+            assert_eq!(select.src(49, 41), crate::decode::Operand::Int(1));
+            assert_eq!(select.src(58, 50), crate::decode::Operand::Sgpr(10));
+            let t = super::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+            let h = t.hlsl(0);
+            assert!(h.contains("s10 >>") || h.contains("? s10 : s11"), "{h}");
+            assert!(h.contains("v2 = lm"), "{h}");
+        }
+    }
+
+    #[test]
+    fn masked_region_keeps_the_fallthrough_after_a_wave_return() {
+        let words: [u32; 15] = [
+            0x7e220300, 0xb0090007, 0xbe94037e, 0x7c222280,
+            0xbf880006, 0x7e225511, 0x8a147e14, 0xbf840006,
+            0xb009003c, 0xbefe0314, 0x101c230e, 0xbefe03c1,
+            0xbf018009, 0x7e040209, 0xbf810000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        let t = super::translate_compute_wave(&code, 8 << 1 | 1 << 7, [32, 1, 1], true, false).unwrap();
+        let h = t.hlsl(0);
+        assert!(h.contains("{ return; }"), "{h}");
+        assert!(h.contains("v2 = s9;"), "{h}");
+        assert!(h.contains("s9 = 60u;"), "{h}");
     }
 }

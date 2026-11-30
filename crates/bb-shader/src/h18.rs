@@ -107,6 +107,107 @@ mod tests {
     }
 
     #[test]
+    fn carry_masks_in_vcc_hi_can_be_read_and_copied() {
+        for op in [783u32, 784, 793, 296, 297, 298] {
+            let w = [
+                0x7d8e0080,
+                0xd4000000 | op << 16 | 107 << 8 | 4, 257 | 258 << 9 | 106 << 18,
+                0xbe8a036b,
+                0xd5010005, 128 | 129 << 9 | 107 << 18,
+                0xd5010006, 128 | 129 << 9 | 10 << 18,
+                0xbf810000,
+            ];
+            let h = ps(&w).unwrap_or_else(|e| panic!("op {op}: {e}"));
+            assert!(h.contains("v5 = lm1 ? 1u : 0u;") && h.contains("v6 = lm1 ? 1u : 0u;"), "{h}");
+            compiles(&format!("carry_hi_{op}"), &h);
+            let e = translate_exports_wave(Stage::Pixel, &decode(&w), &[], Some(crate::translate::Exports { vs_out_cntl: 0, z_format: 0, db_shader_control: 0x10, ps_input_ena: Some(0) }), Some(false)).map(|_| ()).expect_err("translated wave64 carry destination");
+            assert!(e.0.contains("special register 107"), "{}", e.0);
+        }
+    }
+
+    #[test]
+    fn carry_in_can_read_the_previous_vcc_hi_mask() {
+        let w = [
+            0x7d8e0080,
+            0xd5286b04, 257 | 258 << 9 | 106 << 18,
+            0xd5286b04, 257 | 258 << 9 | 107 << 18,
+            0xbf810000,
+        ];
+        let h = ps(&w).unwrap_or_else(|e| panic!("{e}"));
+        assert!(h.contains("uint64_t((lm1 ? 1u : 0u))"), "{h}");
+        compiles("carry_hi_input", &h);
+        let e = without(|| ps(&w)).expect_err("translated unnormalized VCC_HI carry input");
+        assert!(e.contains("VccHi"), "{e}");
+    }
+
+    #[test]
+    fn carry_masks_in_vcc_hi_can_be_intersected() {
+        let w = [
+            0x7d8e0080,
+            0xd5286b04, 257 | 258 << 9 | 106 << 18,
+            0x876b6a6b,
+            0xbe8a036b,
+            0xd5010005, 128 | 129 << 9 | 107 << 18,
+            0xd5010006, 128 | 129 << 9 | 10 << 18,
+            0xbf810000,
+        ];
+        let h = ps(&w).unwrap_or_else(|e| panic!("{e}"));
+        assert!(h.contains("lm2 = (lm1 && lm0);") && h.contains("v5 = lm2 ? 1u : 0u;") && h.contains("v6 = lm2 ? 1u : 0u;"), "{h}");
+        compiles("carry_hi_intersection", &h);
+    }
+
+    #[test]
+    fn mask_operations_keep_vcc_hi_to_one_wave32_word() {
+        use crate::translate::{new_tx, S};
+        for (wave32, word) in [(true, 0x876b8014u32), (false, 0x876b8014), (true, 0x87eb8014)] {
+            let mut tx = new_tx(Stage::Compute, vec![S::Unknown; 128], vec![true; 256], 4);
+            tx.wave32 = wave32;
+            let id = tx.new_mask(false);
+            tx.set_mask(20, id);
+            let result = tx.mask_op(&decode(&[word, 0xbf810000])[0]);
+            if wave32 && word == 0x876b8014 {
+                result.unwrap();
+                assert!(matches!(tx.s[107], S::Mask(_)));
+                assert_eq!(tx.s[108], S::Unknown);
+            } else {
+                assert!(result.unwrap_err().0.contains("special register 107"));
+            }
+        }
+    }
+
+    #[test]
+    fn constant_vcc_hi_bits_can_supply_compute_carry_in() {
+        use crate::translate::{new_tx, translate_compute_wave, S};
+        let code = decode(&[0xbeeb03ff, 0xFC000000, 0xd5280a04, 128 | 257 << 9 | 107 << 18, 0xbf810000]);
+        let h = translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], true, false).unwrap().hlsl(0);
+        assert!(h.contains("4227858432u >> (bb_gidx % 32u)"), "{h}");
+        assert!(translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], false, false).is_err());
+        let mut tx = new_tx(Stage::Compute, vec![S::Unknown; 128], vec![true; 256], 4);
+        tx.wave32 = true;
+        tx.s[107] = S::Const(0xFC000000);
+        tx.mask_expr(crate::decode::Operand::VccHi).unwrap();
+        assert_eq!(tx.s[107], S::Const(0xFC000000));
+        tx.s[107] = S::Value;
+        assert!(tx.mask_expr(crate::decode::Operand::VccHi).is_err());
+    }
+
+    #[test]
+    fn an_integer_in_vcc_hi_is_not_a_carry_mask() {
+        let w = [0xbeeb0381, 0xd5010005, 128 | 129 << 9 | 107 << 18, 0xbf810000];
+        let e = ps(&w).expect_err("translated integer VCC_HI as a lane mask");
+        assert!(e.contains("VccHi"), "{e}");
+    }
+
+    #[test]
+    fn carry_destinations_keep_other_special_registers_refused() {
+        for destination in [108u32, 124, 125, 126, 127] {
+            let w = [0xd70f0004 | destination << 8, 257 | 258 << 9, 0xbf810000];
+            let e = ps(&w).expect_err("translated unsupported carry destination");
+            assert!(e.contains(&format!("special register {destination}")), "{e}");
+        }
+    }
+
+    #[test]
     fn wave64_copies_stay_refused() {
         let e = translate_exports_wave(Stage::Pixel, &decode(&SAVED[..8]), &[], Some(crate::translate::Exports { vs_out_cntl: 0, z_format: 0, db_shader_control: 0x10, ps_input_ena: Some(0) }), Some(false)).map(|_| ()).expect_err("translated");
         assert!(e.0.contains("holds Unknown"), "{}", e.0);
