@@ -24,15 +24,18 @@ def main():
     parser.add_argument("--steam", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--cxx", default="x86_64-w64-mingw32-g++")
+    for stage in ["vertex", "pixel", "mesh"]:
+        parser.add_argument(f"--{stage}", type=Path)
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
+    shaders = {stage: (getattr(args, stage) or source / f"{stage}.hlsl").resolve() for stage in ["vertex", "pixel", "mesh"]}
     output = args.output.resolve()
     include = args.include.resolve()
     compiler = args.compiler.resolve()
     binaries = compiler.parent
     library = binaries / "aco_xbox.dll"
     headers = [include / name for name in ["aco_xbox.h", "d3d12_xs.h", "d3dx12_xs.h"]]
-    for path in [compiler, library, *headers, args.proton]:
+    for path in [compiler, library, *headers, args.proton, *shaders.values()]:
         if not path.is_file():
             parser.error(f"missing required file: {path}")
     if output.exists() and any(output.iterdir()):
@@ -56,7 +59,8 @@ def main():
     run("build", [args.cxx, "-std=c++17", "-static", "-O2", "-I", str(include), str(source / "generate.cpp"), "-o", str(executable)])
     prefix = [str(args.proton.resolve()), "runinprefix"]
     for stage, profile in [("vertex", "vs_6_0"), ("pixel", "ps_6_0"), ("mesh", "ms_6_5")]:
-        run(stage, prefix + [str(compiler), "-T", profile, "-E", "main", "-noprecompile", "-requireacoprecompile", "-Fo", windows_path(output / f"{stage}.dxbc"), windows_path(source / f"{stage}.hlsl")])
+        shutil.copy2(shaders[stage], output / f"{stage}.hlsl")
+        run(stage, prefix + [str(compiler), "-T", profile, "-E", "main", "-noprecompile", "-requireacoprecompile", "-I", windows_path(shaders[stage].parent), "-Fo", windows_path(output / f"{stage}.dxbc"), windows_path(output / f"{stage}.hlsl")])
     run("serialize", prefix + [str(executable), windows_path(library), windows_path(output / "vertex.dxbc"), windows_path(output / "pixel.dxbc"), windows_path(output / "mesh.dxbc"), windows_path(output)])
     for path in output.glob("aco-pso-mask15.*.bin"):
         shutil.copy2(path, output / path.name.replace("aco-pso-mask15.", "aco-pso.", 1))
@@ -81,6 +85,7 @@ def main():
         "scope": "Native serialized state and ISA fixtures; no rendered output or title validation",
         "cases": cases,
         "commands": commands,
+        "inputs": {stage: {"path": str(path), "sha256": digest(output / f"{stage}.hlsl")} for stage, path in shaders.items()},
         "tools": {str(p): digest(p) for p in [compiler, library, *headers]},
         "sources": {p.name: digest(p) for p in sorted(source.iterdir()) if p.is_file() and p.suffix in [".py", ".cpp", ".hlsl"]},
         "outputs": {str(p.relative_to(output)): digest(p) for p in sorted(output.rglob("*")) if p.is_file() and p.suffix in [".bin", ".dxbc", ".exe"]},

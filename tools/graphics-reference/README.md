@@ -18,7 +18,11 @@ python3 tools/graphics-reference/generate.py \
   --output /path/to/graphics-reference
 ```
 
-`manifest.json` records every case, compiler command, source hash, SDK header hash, compiler/DLL hash and generated binary hash. The tool fails if compilation or native serialization fails. Generated outputs and SDK files are not checked in.
+Use `--vertex`, `--pixel` and `--mesh` to supply HLSL files for another shader class; omitted stages use the included fixtures. Entry points and profiles remain `main`, `vs_6_0`, `ps_6_0` and `ms_6_5`. The vertex/pixel and mesh/pixel pairs must each have compatible embedded root signatures. Supply matching stages when changing resource bindings. The serializer reports incompatible signatures as a failure.
+
+The helper uses the host `d3d12.dll` versioned root-signature deserializer to obtain each compiled vertex/mesh signature's exact version 1.1 description. It keeps those descriptions alive through serialization. This preserves descriptor tables, range flags and offsets rather than constructing an empty layout.
+
+The tool snapshots each primary HLSL input in the output directory and compiles that snapshot, adding the original source directory as an include search path. `manifest.json` records stage input paths and snapshot hashes, every case, compiler command, source hash, compiler header hash, compiler/DLL hash and generated binary hash. Included files are not snapshotted or hashed; keep any external include dependencies alongside your reference inputs. The tool fails if compilation, root deserialization or native serialization fails. Generated outputs and compiler files are not checked in.
 
 Graphics ACGS cooking and graphics PSO serialization are separate operations. For the tested compiler, standalone ACGS contains cooked NIR; the serializer links stages and produces the executable ISA. This tool obtains ISA from the documented serializer output rather than interpreting ACGS as compute ACCC or as raw instructions.
 
@@ -48,6 +52,7 @@ The corpus harness reports translation and compilation failures without making t
 
 ## Reference contracts
 
+- [D3D12CreateVersionedRootSignatureDeserializer](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createversionedrootsignaturedeserializer): accepts a compiled shader containing a root signature; the interface owns the returned description memory.
 - `aco_xbox.h`: ACO initialization, compile options and `AcoOfflineSerializePipelineStateXEx`.
 - `d3d12_xs.h`: serialized stage/output structures, Xbox MS stream type 24, and color write bits.
 - `d3dx12_xs.h`: pointer-aligned pipeline stream subobjects.

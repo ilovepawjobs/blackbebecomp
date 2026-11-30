@@ -89,6 +89,29 @@ int main(int argc, char **argv) {
   auto vs = read(argv[2]), ps = read(argv[3]), ms = read(argv[4]);
   if (vs.empty() || ps.empty() || ms.empty())
     return 4;
+  auto d3d = LoadLibraryA("d3d12.dll");
+  auto deserialize = d3d ? reinterpret_cast<decltype(&D3D12CreateVersionedRootSignatureDeserializer)>(
+                              GetProcAddress(d3d, "D3D12CreateVersionedRootSignatureDeserializer"))
+                        : nullptr;
+  if (!deserialize) {
+    std::fprintf(stderr, "root signature deserializer unavailable\n");
+    return 7;
+  }
+  ID3D12VersionedRootSignatureDeserializer *roots[2]{};
+  const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *descriptions[2]{};
+  for (unsigned k = 0; k < 2; ++k) {
+    const auto &shader = k == 0 ? vs : ms;
+    auto result = deserialize(shader.data(), shader.size(),
+                              __uuidof(ID3D12VersionedRootSignatureDeserializer),
+                              reinterpret_cast<void **>(&roots[k]));
+    if (SUCCEEDED(result))
+      result = roots[k]->GetRootSignatureDescAtVersion(
+          D3D_ROOT_SIGNATURE_VERSION_1_1, &descriptions[k]);
+    if (FAILED(result)) {
+      std::fprintf(stderr, "%s root signature: %08lx\n", k == 0 ? "vertex" : "mesh", result);
+      return 8;
+    }
+  }
   auto hr = init();
   if (hr < 0) {
     std::fprintf(stderr, "AcoOfflineInit: %08lx\n", hr);
@@ -134,9 +157,7 @@ int main(int argc, char **argv) {
         s.rtv.data.NumRenderTargets = mode == 2 ? 8 : 1;
         s.mask.data = UINT_MAX;
         s.sample.data = {1, 0};
-        D3D12_ROOT_SIGNATURE_DESC1 root{};
-        root.Flags =
-            D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        const auto &root = descriptions[mesh ? 1 : 0]->Desc_1_1;
         D3D12_PIPELINE_STATE_STREAM_DESC desc{sizeof(s), &s};
         D3D12XBOX_SERIALIZE_GRAPHICS_PIPELINE_STATE out{};
         aco_compile_options options = ACO_COMPILE_OPTIONS_DEFAULT;
@@ -173,6 +194,9 @@ int main(int argc, char **argv) {
     }
   }
   shutdown();
+  for (auto root : roots)
+    root->Release();
+  FreeLibrary(d3d);
   FreeLibrary(dll);
   return 0;
 }
