@@ -74,6 +74,16 @@ pub fn name_of(object: *const Header) -> Option<String> {
     NAMES.lock().unwrap().as_ref().and_then(|m| m.get(&(object as usize)).cloned())
 }
 
+pub fn release(object: *const Header) {
+    let addr = object as usize;
+    if let Some(m) = NAMES.lock().unwrap().as_mut() {
+        m.remove(&addr);
+    }
+    if let Some(m) = DATA.lock().unwrap().as_mut() {
+        m.retain(|(p, _), _| *p != addr);
+    }
+}
+
 pub fn object_slots() -> Vec<(usize, usize)> {
     vec![
         (3, get_private_data as *const () as usize),
@@ -114,5 +124,54 @@ pub unsafe fn hand_out(object: *mut Header, riid: *const Guid, out: *mut *mut c_
         }
         rel(object);
         hr
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::{self, Header, Kind};
+    use std::sync::OnceLock;
+
+    unsafe fn destroy_dummy(this: *mut Header) {
+        unsafe { object::free_object(this, 16) };
+    }
+
+    fn dummy_table() -> *const usize {
+        static K: OnceLock<Kind> = OnceLock::new();
+        static T: OnceLock<usize> = OnceLock::new();
+        let k = K.get_or_init(|| Kind {
+            name: "DummyObject",
+            slots: &["QueryInterface", "AddRef", "Release", "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface", "SetName"],
+            iids: vec![],
+            destroy: destroy_dummy,
+            other: None,
+            skip_void: None,
+        });
+        *T.get_or_init(|| object::table(k, &object_slots()) as usize) as *const usize
+    }
+
+    #[test]
+    fn release_clears_private_data_and_name() {
+        let guid = Guid(0x11223344, 0x5566, 0x7788, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let payload = vec![0xABu8; 4096];
+        let name: Vec<u16> = "temp_resource\0".encode_utf16().collect();
+        let mut addrs = Vec::new();
+        for _ in 0..64 {
+            let obj = object::new_object(dummy_table(), 16);
+            addrs.push(obj as usize);
+            unsafe {
+                assert_eq!(set_name(obj, name.as_ptr()), S_OK);
+                assert_eq!(set_private_data(obj, &guid, payload.len() as u32, payload.as_ptr().cast()), S_OK);
+                assert_eq!(name_of(obj).as_deref(), Some("temp_resource"));
+                object::unkeep(obj);
+            }
+        }
+        let names = NAMES.lock().unwrap();
+        let data = DATA.lock().unwrap();
+        for addr in addrs {
+            assert!(!names.as_ref().is_some_and(|m| m.contains_key(&addr)));
+            assert!(!data.as_ref().is_some_and(|m| m.contains_key(&(addr, key(&guid)))));
+        }
     }
 }

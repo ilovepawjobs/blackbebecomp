@@ -138,7 +138,9 @@ pub fn count() -> usize {
 
 unsafe fn destroy(this: *mut Header) {
     unsafe {
-        let s = Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read());
+        let mut s = Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read());
+        let pc_raw = s.pc.get_mut().unwrap().as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
+        crate::descriptors::release_resource(this as usize, pc_raw);
         BY_ADDRESS.lock().unwrap().remove(&(s.va, this as usize));
         if let Some((attributes, _)) = s.committed {
             bb_xmem::XMemFree(s.va as *mut c_void, attributes);

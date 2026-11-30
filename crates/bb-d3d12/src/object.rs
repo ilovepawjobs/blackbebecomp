@@ -155,6 +155,7 @@ unsafe extern "system" fn release(this: *mut Header) -> u32 {
     unsafe {
         let left = (*this).refs.fetch_sub(1, SeqCst) - 1;
         if left == 0 {
+            crate::common::release(this);
             if let Some(k) = kind_of(this) {
                 (k.destroy)(this);
             }

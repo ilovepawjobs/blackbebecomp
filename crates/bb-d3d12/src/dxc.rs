@@ -90,19 +90,7 @@ pub fn compile(source: &str, profile: &str) -> Result<Vec<u8>, String> {
     }
     MISSES.fetch_add(1, Relaxed);
     let _t = crate::timing::timed(crate::timing::DXC);
-    let dxil = compile_bounded(source, profile, file.clone())?;
-    if let Some(f) = &file {
-        let mut out = Vec::with_capacity(16 + source.len() + dxil.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&(source.len() as u64).to_le_bytes());
-        out.extend_from_slice(source.as_bytes());
-        out.extend_from_slice(&dxil);
-        let tmp = f.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, f).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-    Ok(dxil)
+    compile_bounded(source, profile, file)
 }
 
 std::thread_local! {
@@ -116,24 +104,111 @@ fn frame_budget_ms() -> u64 {
     *B.get_or_init(|| std::env::var("BLACKBEBE_DXC_FRAME_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(40))
 }
 
-struct Turn;
-static TURNS: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+fn max_threads() -> usize {
+    static MAX: OnceLock<usize> = OnceLock::new();
+    *MAX.get_or_init(|| std::env::var("BLACKBEBE_DXC_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(8))
+}
 
-impl Turn {
-    fn take() -> Turn {
-        static MAX: OnceLock<usize> = OnceLock::new();
-        let max = *MAX.get_or_init(|| std::env::var("BLACKBEBE_DXC_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(8));
-        let mut running = TURNS.1.wait_while(TURNS.0.lock().unwrap(), |n| *n >= max).unwrap();
-        *running += 1;
-        Turn
+type Slot = std::sync::Arc<(std::sync::Mutex<Option<Result<Vec<u8>, String>>>, std::sync::Condvar)>;
+static RUNNING: std::sync::Mutex<Option<std::collections::HashMap<u64, Slot>>> = std::sync::Mutex::new(None);
+
+fn retire(key: u64, slot: &Slot) {
+    if let Some(m) = RUNNING.lock().unwrap().as_mut() {
+        if m.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, slot)) {
+            m.remove(&key);
+        }
     }
 }
 
-impl Drop for Turn {
-    fn drop(&mut self) {
-        *TURNS.0.lock().unwrap() -= 1;
-        TURNS.1.notify_one();
+struct Job {
+    key: u64,
+    source: String,
+    profile: String,
+    file: Option<std::path::PathBuf>,
+    out: Slot,
+}
+
+struct Pool {
+    queue: std::sync::Mutex<std::collections::VecDeque<Job>>,
+    wake: std::sync::Condvar,
+    spawned: std::sync::Mutex<usize>,
+}
+
+fn pool() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool {
+        queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+        wake: std::sync::Condvar::new(),
+        spawned: std::sync::Mutex::new(0),
+    })
+}
+
+fn write_cache(file: &std::path::Path, source: &str, dxil: &[u8]) -> bool {
+    let mut b = Vec::with_capacity(16 + source.len() + dxil.len());
+    b.extend_from_slice(MAGIC);
+    b.extend_from_slice(&(source.len() as u64).to_le_bytes());
+    b.extend_from_slice(source.as_bytes());
+    b.extend_from_slice(dxil);
+    let tmp = file.with_extension(format!("tmp{}_{:?}", std::process::id(), std::thread::current().id()));
+    if std::fs::write(&tmp, &b).is_ok() {
+        if std::fs::rename(&tmp, file).is_ok() {
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
+    false
+}
+
+fn run_job(job: Job) {
+    let t = std::time::Instant::now();
+    let r = compile_now(&job.source, &job.profile);
+    let took = t.elapsed();
+    if took.as_secs_f64() > 1.0 {
+        crate::warn(format_args!(
+            "dxc took {:.1} s for a {} shader of {} lines ({} bytes){}",
+            took.as_secs_f64(),
+            job.profile,
+            job.source.lines().count(),
+            job.source.len(),
+            if r.is_ok() { "" } else { ", and failed" }
+        ));
+    }
+    let wrote_disk = match (&r, &job.file) {
+        (Ok(d), Some(f)) => write_cache(f, &job.source, d),
+        _ => false,
+    };
+    let should_evict = wrote_disk || r.is_err();
+    *job.out.0.lock().unwrap() = Some(r);
+    if should_evict {
+        retire(job.key, &job.out);
+    }
+    job.out.1.notify_all();
+}
+
+fn enqueue(job: Job) -> Result<(), String> {
+    let p = pool();
+    let mut spawned = p.spawned.lock().unwrap();
+    if *spawned < max_threads() {
+        let worker = std::thread::Builder::new().name("blackbebe dxc".into()).spawn(move || loop {
+            let job = {
+                let mut q = p.queue.lock().unwrap();
+                while q.is_empty() {
+                    q = p.wake.wait(q).unwrap();
+                }
+                q.pop_front().unwrap()
+            };
+            run_job(job);
+        });
+        match worker {
+            Ok(_) => *spawned += 1,
+            Err(e) if *spawned == 0 => return Err(format!("no thread for dxc: {e}")),
+            Err(_) => {}
+        }
+    }
+    drop(spawned);
+    p.queue.lock().unwrap().push_back(job);
+    p.wake.notify_one();
+    Ok(())
 }
 
 pub const PENDING: &str = "compiling (still running";
@@ -141,8 +216,6 @@ pub const PENDING: &str = "compiling (still running";
 fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>) -> Result<Vec<u8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Condvar, Mutex};
-    type Slot = Arc<(Mutex<Option<Result<Vec<u8>, String>>>, Condvar)>;
-    static RUNNING: Mutex<Option<HashMap<u64, Slot>>> = Mutex::new(None);
     let key = hash(0x5555_5555_5555_5555, &[profile.as_bytes(), source.as_bytes()]);
     let mut wait = std::time::Duration::from_millis(std::env::var("BLACKBEBE_DXC_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(2000));
     let frame = crate::present::PRESENTS.load(std::sync::atomic::Ordering::Relaxed);
@@ -170,32 +243,11 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
             None => {
                 let s: Slot = Arc::new((Mutex::new(None), Condvar::new()));
                 m.insert(key, s.clone());
-                let (src, prof, out) = (source.to_owned(), profile.to_owned(), s.clone());
-                std::thread::Builder::new()
-                    .name("blackbebe dxc".into())
-                    .spawn(move || {
-                        let _turn = Turn::take();
-                        let t = std::time::Instant::now();
-                        let r = compile_now(&src, &prof);
-                        let took = t.elapsed();
-                        if took.as_secs_f64() > 1.0 {
-                            crate::warn(format_args!("dxc took {:.1} s for a {prof} shader of {} lines ({} bytes){}", took.as_secs_f64(), src.lines().count(), src.len(), if r.is_ok() { "" } else { ", and failed" }));
-                        }
-                        if let (Ok(d), Some(f)) = (&r, &file) {
-                            let mut b = Vec::with_capacity(16 + src.len() + d.len());
-                            b.extend_from_slice(MAGIC);
-                            b.extend_from_slice(&(src.len() as u64).to_le_bytes());
-                            b.extend_from_slice(src.as_bytes());
-                            b.extend_from_slice(d);
-                            let tmp = f.with_extension(format!("tmp{}b", std::process::id()));
-                            if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, f).is_err() {
-                                let _ = std::fs::remove_file(&tmp);
-                            }
-                        }
-                        *out.0.lock().unwrap() = Some(r);
-                        out.1.notify_all();
-                    })
-                    .map_err(|e| format!("no thread for dxc: {e}"))?;
+                drop(running);
+                if let Err(e) = enqueue(Job { key, source: source.to_owned(), profile: profile.to_owned(), file, out: s.clone() }) {
+                    retire(key, &s);
+                    return Err(e);
+                }
                 s
             }
         }
@@ -213,9 +265,7 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
         Some(r) => {
             let r = r.clone();
             drop(g);
-            if let Some(m) = RUNNING.lock().unwrap().as_mut() {
-                m.remove(&key);
-            }
+            retire(key, &slot);
             r
         }
         None => Err(format!("{PENDING} after {} ms; skipped for now)", wait.as_millis())),
@@ -251,8 +301,11 @@ fn compile_now(source: &str, profile: &str) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cache_returns_the_same_dxil_only_for_the_same_source() {
+        let _guard = TEST_LOCK.lock().unwrap();
         use std::sync::atomic::Ordering::Relaxed;
         super::WAIT_FULLY.with(|w| w.set(true));
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -266,5 +319,50 @@ mod tests {
         assert_ne!(first, other, "a changed source is compiled, not taken from the cache");
         assert_eq!(super::MISSES.load(Relaxed) - m0, 2, "two sources, two compiles");
         assert_eq!(super::HITS.load(Relaxed) - h0, 1, "the repeat came from the disk");
+    }
+
+    #[test]
+    fn running_map_evicts_completed_and_failed_compiles() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        super::WAIT_FULLY.with(|w| w.set(true));
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let bad = format!("void main() {{ undefined_symbol_{stamp}(); }}\n");
+        assert!(super::compile(&bad, "cs_6_6").is_err());
+        let key = super::hash(0x5555_5555_5555_5555, &[b"cs_6_6", bad.as_bytes()]);
+        assert!(!super::RUNNING.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&key)));
+    }
+
+    #[test]
+    fn completed_waiters_do_not_remove_replacement_jobs() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let old: super::Slot = Default::default();
+        let current: super::Slot = Default::default();
+        let key = 0xEED12345u64;
+        super::RUNNING.lock().unwrap().get_or_insert_with(Default::default).insert(key, current.clone());
+        super::retire(key, &old);
+        assert!(super::RUNNING.lock().unwrap().as_ref().unwrap().get(&key).is_some_and(|s| std::sync::Arc::ptr_eq(s, &current)));
+        super::retire(key, &current);
+        assert!(!super::RUNNING.lock().unwrap().as_ref().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn background_compiles_release_results_after_writing_cache() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let source = format!("[numthreads(1,1,1)] void main() {{ uint value = {}u; }}", stamp as u32);
+        let profile = "cs_6_6";
+        let key = super::hash(0x5555_5555_5555_5555, &[profile.as_bytes(), source.as_bytes()]);
+        let file = std::env::temp_dir().join(format!("bb_dxc_background_{stamp}.bin"));
+        let slot: super::Slot = Default::default();
+        super::RUNNING.lock().unwrap().get_or_insert_with(Default::default).insert(key, slot.clone());
+        super::enqueue(super::Job { key, source: source.clone(), profile: profile.into(), file: Some(file.clone()), out: slot.clone() }).unwrap();
+        let result = slot.1.wait_timeout_while(slot.0.lock().unwrap(), std::time::Duration::from_secs(30), |r| r.is_none()).unwrap().0;
+        assert!(result.as_ref().expect("background compiler completed").is_ok());
+        assert!(!super::RUNNING.lock().unwrap().as_ref().unwrap().contains_key(&key));
+        let bytes = std::fs::read(&file).unwrap();
+        assert_eq!(&bytes[..8], super::MAGIC);
+        assert_eq!(&bytes[16..16 + source.len()], source.as_bytes());
+        assert!(*super::pool().spawned.lock().unwrap() <= super::max_threads());
+        std::fs::remove_file(file).unwrap();
     }
 }

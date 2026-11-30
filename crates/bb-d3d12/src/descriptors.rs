@@ -131,11 +131,14 @@ pub unsafe extern "system" fn create_shader_resource_view(_device: *mut Header, 
     }
 }
 
-type Deferred = Box<dyn FnOnce() + Send>;
+struct Deferred {
+    resources: [usize; 2],
+    make: Box<dyn FnOnce() + Send>,
+}
 static PENDING_VIEWS: Mutex<Option<std::collections::HashMap<(u32, u64), Deferred>>> = Mutex::new(None);
 
-fn defer(kind: u32, number: u64, make: Deferred) {
-    PENDING_VIEWS.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), make);
+fn defer(kind: u32, number: u64, resources: [usize; 2], make: Box<dyn FnOnce() + Send>) {
+    PENDING_VIEWS.lock().unwrap().get_or_insert_with(Default::default).insert((kind, number), Deferred { resources, make });
 }
 
 fn make_pending(kind: u32, number: u64) {
@@ -143,8 +146,8 @@ fn make_pending(kind: u32, number: u64) {
         return make_pending_srv(number);
     }
     let make = PENDING_VIEWS.lock().unwrap().get_or_insert_with(Default::default).remove(&(kind, number));
-    if let Some(make) = make {
-        make();
+    if let Some(pending) = make {
+        (pending.make)();
     }
 }
 
@@ -368,7 +371,7 @@ pub unsafe extern "system" fn create_unordered_access_view(_device: *mut Header,
         }
     }
     let (resource, counter, desc, hptr) = (resource as usize, counter as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
-    defer(KIND_UAV, number, Box::new(move || {
+    defer(KIND_UAV, number, [resource, counter], Box::new(move || {
         let resource = resource as *mut Header;
         let counter = counter as *mut Header;
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hptr };
@@ -488,7 +491,7 @@ pub unsafe extern "system" fn create_render_target_view(_device: *mut Header, re
     let Some((number, handle)) = allocate(KIND_RTV) else { return };
     note_target_resource(KIND_RTV, number, resource as usize);
     let (resource, desc, hptr) = (resource as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
-    defer(KIND_RTV, number, Box::new(move || {
+    defer(KIND_RTV, number, [resource, 0], Box::new(move || {
         let resource = resource as *mut Header;
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hptr };
         let desc: *const windows::Win32::Graphics::Direct3D12::D3D12_RENDER_TARGET_VIEW_DESC = desc.as_ref().map_or(std::ptr::null(), |d| d as *const _);
@@ -524,7 +527,7 @@ pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, re
     let Some((number, handle)) = allocate(KIND_DSV) else { return };
     note_target_resource(KIND_DSV, number, resource as usize);
     let (resource, desc, hptr) = (resource as usize, unsafe { desc.as_ref() }.copied(), handle.ptr);
-    defer(KIND_DSV, number, Box::new(move || {
+    defer(KIND_DSV, number, [resource, 0], Box::new(move || {
         let resource = resource as *mut Header;
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: hptr };
         let desc: *const windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC = desc.as_ref().map_or(std::ptr::null(), |d| d as *const _);
@@ -1026,14 +1029,6 @@ pub fn sweep() {
             }
         }
     }
-    {
-        let mut st = STAGING.lock().unwrap();
-        for (sp, t) in [(SPACE_VIEW, 0usize), (SPACE_RTV, 2), (SPACE_DSV, 3)] {
-            if let Some(s) = st[t].as_mut() {
-                s.free.extend(freed[sp].iter().copied());
-            }
-        }
-    }
     let gone = |sp: usize| freed[sp].iter().copied().collect::<std::collections::HashSet<u64>>();
     let (views, rtvs, dsvs) = (gone(SPACE_VIEW), gone(SPACE_RTV), gone(SPACE_DSV));
     if let Some(m) = PENDING_SRV.lock().unwrap().as_mut() {
@@ -1047,7 +1042,37 @@ pub fn sweep() {
             _ => false,
         });
     }
+    let mut dropped_views = Vec::new();
     if let Some(m) = VIEW_RESOURCES.lock().unwrap().as_mut() {
+        m.retain(|(k, n), v| {
+            let remove = match *k {
+                KIND_RTV => rtvs.contains(n),
+                KIND_DSV => dsvs.contains(n),
+                _ => false,
+            };
+            if remove {
+                if let Some(r) = v.take() {
+                    dropped_views.push(r);
+                }
+            }
+            !remove
+        });
+    }
+    drop(dropped_views);
+    let mut dropped_made = Vec::new();
+    if let Some(m) = MADE.lock().unwrap().as_mut() {
+        m.retain(|(k, n), v| {
+            let remove = matches!(*k, KIND_SRV | KIND_UAV) && views.contains(n);
+            if remove {
+                if let Some(r) = v.resource.take() {
+                    dropped_made.push(r);
+                }
+            }
+            !remove
+        });
+    }
+    drop(dropped_made);
+    if let Some(m) = TARGET_RESOURCES.lock().unwrap().as_mut() {
         m.retain(|(k, n), _| !match *k {
             KIND_RTV => rtvs.contains(n),
             KIND_DSV => dsvs.contains(n),
@@ -1060,7 +1085,18 @@ pub fn sweep() {
         m.retain(|(k, n), _| !(matches!(*k, KIND_SRV | KIND_UAV) && views.contains(n)));
     }
     BUFFER_VIEWS.lock().unwrap().retain(|n, _| !views.contains(n));
+    UAV_BUFFER_VIEWS.lock().unwrap().retain(|n, _| !views.contains(n));
+    BUFFER_FORMATS.lock().unwrap().retain(|(k, n), _| !(matches!(*k, KIND_SRV | KIND_UAV) && views.contains(n)));
     RTV_FORMATS.lock().unwrap().retain(|n, _| !rtvs.contains(n));
+    DSV_FORMATS.lock().unwrap().retain(|n, _| !dsvs.contains(n));
+    {
+        let mut st = STAGING.lock().unwrap();
+        for (sp, t) in [(SPACE_VIEW, 0usize), (SPACE_RTV, 2), (SPACE_DSV, 3)] {
+            if let Some(s) = st[t].as_mut() {
+                s.free.extend(freed[sp].iter().copied());
+            }
+        }
+    }
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, Relaxed) < 10 {
         crate::warn(format_args!(
@@ -1069,4 +1105,132 @@ pub fn sweep() {
         ));
     }
     SWEEPING.store(false, Relaxed);
+}
+
+pub fn release_resource(resource: usize, pc_raw: Option<usize>) {
+    use windows::core::Interface;
+    let mut dropped_pending = Vec::new();
+    if let Some(m) = PENDING_VIEWS.lock().unwrap().as_mut() {
+        let keys: Vec<_> = m.iter().filter(|(_, v)| v.resources.contains(&resource)).map(|(k, _)| *k).collect();
+        for key in keys {
+            dropped_pending.push(m.remove(&key).unwrap());
+        }
+    }
+    drop(dropped_pending);
+    if let Some(m) = PENDING_SRV.lock().unwrap().as_mut() {
+        m.retain(|_, (r, _, _)| *r != resource);
+    }
+    SRV_RESOURCES.lock().unwrap().retain(|_, r| *r != resource);
+    UAV_RESOURCES.lock().unwrap().retain(|_, r| *r != resource);
+    if let Some(m) = TARGET_RESOURCES.lock().unwrap().as_mut() {
+        m.retain(|_, r| *r != resource);
+    }
+    if let Some(m) = VIEW_DESCS.lock().unwrap().as_mut() {
+        m.retain(|_, (r, _)| *r != resource);
+    }
+    if let Some(raw) = pc_raw {
+        let mut dropped_made = Vec::new();
+        if let Some(m) = MADE.lock().unwrap().as_mut() {
+            m.retain(|_, v| {
+                let matches = v.resource.as_ref().is_some_and(|r| r.as_raw() as usize == raw);
+                if matches {
+                    if let Some(r) = v.resource.take() {
+                        dropped_made.push(r);
+                    }
+                }
+                !matches
+            });
+        }
+        drop(dropped_made);
+        let mut dropped_views = Vec::new();
+        if let Some(m) = VIEW_RESOURCES.lock().unwrap().as_mut() {
+            m.retain(|_, v| {
+                let matches = v.as_ref().is_some_and(|r| r.as_raw() as usize == raw);
+                if matches {
+                    if let Some(r) = v.take() {
+                        dropped_views.push(r);
+                    }
+                }
+                !matches
+            });
+        }
+        drop(dropped_views);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_resource_clears_descriptor_maps_and_pending_srv() {
+        let fake_res = 0xDEAD_BEEF_1234_usize;
+        let num = 999_001_u64;
+        PENDING_SRV.lock().unwrap().get_or_insert_with(Default::default).insert(num, (fake_res, None, 0));
+        SRV_RESOURCES.lock().unwrap().insert(num, fake_res);
+        UAV_RESOURCES.lock().unwrap().insert(num + 1, fake_res);
+        TARGET_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((KIND_RTV, num + 2), fake_res);
+        VIEW_DESCS.lock().unwrap().get_or_insert_with(Default::default).insert((KIND_SRV, num), (fake_res, None));
+        release_resource(fake_res, None);
+        assert!(!PENDING_SRV.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&num)));
+        assert!(!SRV_RESOURCES.lock().unwrap().contains_key(&num));
+        assert!(!UAV_RESOURCES.lock().unwrap().contains_key(&(num + 1)));
+        assert!(!TARGET_RESOURCES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&(KIND_RTV, num + 2))));
+        assert!(!VIEW_DESCS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&(KIND_SRV, num))));
+    }
+
+    #[test]
+    fn released_resources_cancel_deferred_views_and_counters() {
+        let resource = 0xDEAD_BEEF_4444usize;
+        let counter = resource + 1;
+        let other = resource + 2;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        for (kind, number, resources) in [
+            (KIND_UAV, 999_010, [resource, counter]),
+            (KIND_RTV, 999_011, [resource, 0]),
+            (KIND_DSV, 999_012, [resource, 0]),
+            (KIND_UAV, 999_013, [other, counter]),
+        ] {
+            let calls = calls.clone();
+            defer(kind, number, resources, Box::new(move || { calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }));
+        }
+        release_resource(resource, None);
+        for (kind, number) in [(KIND_UAV, 999_010), (KIND_RTV, 999_011), (KIND_DSV, 999_012)] {
+            make_pending(kind, number);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(PENDING_VIEWS.lock().unwrap().as_ref().unwrap().contains_key(&(KIND_UAV, 999_013)));
+        release_resource(counter, None);
+        make_pending(KIND_UAV, 999_013);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn sweep_clears_made_and_companion_metadata_for_dead_slots() {
+        let num_view = 700_001_u64;
+        let num_dsv = 700_002_u64;
+        {
+            let future = EPOCH.load(std::sync::atomic::Ordering::Relaxed).saturating_add(100);
+            let mut all = SPACES.lock().unwrap();
+            for (sp, n) in [(SPACE_VIEW, num_view as usize), (SPACE_DSV, num_dsv as usize)] {
+                if all[sp].birth.len() <= n {
+                    all[sp].birth.resize(n + 1, future);
+                    all[sp].generation.resize(n + 1, 0);
+                }
+                all[sp].birth[n] = 0;
+            }
+        }
+        note_made(KIND_SRV, num_view, Made { dim: 4, null: true, srv: None, uav: None, resource: None });
+        BUFFER_FORMATS.lock().unwrap().insert((KIND_SRV, num_view), (28, 16));
+        UAV_BUFFER_VIEWS.lock().unwrap().insert(num_view, (0x1000, 4096));
+        TARGET_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((KIND_DSV, num_dsv), 0x1234);
+        DSV_FORMATS.lock().unwrap().insert(num_dsv, 45);
+        EPOCH.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        sweep();
+        assert!(made(KIND_SRV, num_view).is_none());
+        assert!(!BUFFER_FORMATS.lock().unwrap().contains_key(&(KIND_SRV, num_view)));
+        assert!(!UAV_BUFFER_VIEWS.lock().unwrap().contains_key(&num_view));
+        assert!(target_resource(KIND_DSV, num_dsv).is_none());
+        assert!(!DSV_FORMATS.lock().unwrap().contains_key(&num_dsv));
+    }
 }
