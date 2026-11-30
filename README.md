@@ -37,9 +37,9 @@ What does not work:
 - About 22 % of the title's shader pipelines do not translate yet (about 22,070 of 28,139 do). Every draw or compute
   job whose shader does not translate, or whose resources cannot be bound, is skipped. A translated shader is
   not yet a verified one.
-- It is very slow: 3 to 7 frames per second in the scene in the latest runs, with the graphics card mostly
-  idle: the cost is on the processor side (moving the title's buffers to the card, keeping descriptor tables in
-  step). Reading the title's memory in place on the card is being built.
+- It is slow: about 10 frames per second in the scene in the latest run (up from 3 to 7). About half of each
+  frame is spent keeping descriptor tables in step with the card; reading the title's memory in place on the
+  card is being built.
 - No ray tracing yet (a builder on the PC's own ray tracing exists but is off). Audio is partial.
 - It can lose the graphics device or hang.
 - It has only been run on one PC with one NVIDIA card. Nothing else is tested.

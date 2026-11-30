@@ -260,4 +260,3 @@ fn region(code: &[Instr], raw: &[u8], back: &[(usize, usize)], lost: &[usize], l
     let after = (exit..end).filter(|&k| code[k].format == Format::Global && code[k].name.starts_with("GLOBAL_LOAD")).map(|k| (k, ((code[k].bits(11, 0) << 20) as i32) >> 20)).collect();
     Ok(Region { start: s.max(lo).min(head), head, exit, anchors, shape, tlas, loops, after })
 }
-

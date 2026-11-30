@@ -235,47 +235,54 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
         crate::sched::report(300);
         crate::timing::report(300);
         crate::frames::report(300);
-        crate::trace(format_args!(
+        crate::report(format_args!(
             "views read through another dimension so far: {} made again as a one-slice 2D array, {} bound as null views",
             crate::draw::VIEWS_REMADE.load(Relaxed),
             crate::draw::VIEWS_NULLED.load(Relaxed)
         ));
-        crate::trace(format_args!(
+        crate::report(format_args!(
+            "64-bit image atomics so far: {} bound through an R32G32_UINT view made again; R32G32 textures not made castable: {}",
+            crate::draw::ATOMIC64_VIEWS.load(Relaxed),
+            crate::resource::ATOMIC64_PLAIN.load(Relaxed)
+        ));
+        crate::report(format_args!(
             "null buffer views so far: {} reads bound as null raw views (read 0), {} writes bound as null raw views (dropped)",
             crate::draw::NULL_BUFFER_READS.load(Relaxed),
             crate::draw::NULL_BUFFER_WRITES.load(Relaxed)
         ));
-        crate::trace(format_args!(
+        crate::report(format_args!(
             "texture copies so far: {} made on the PC, {} refused; DispatchX thread counts not whole groups: {}",
             crate::draw::COPIES.load(Relaxed),
             crate::draw::COPIES_REFUSED.load(Relaxed),
             crate::draw::PARTIAL_GROUPS.load(Relaxed)
         ));
-        crate::trace(format_args!(
+        crate::report(format_args!(
             "compiled shader cache so far: {} from disk, {} compiled; upload pages reserved but not committed (read as zeros): {}",
             crate::dxc::HITS.load(Relaxed),
             crate::dxc::MISSES.load(Relaxed),
             crate::draw::UNCOMMITTED_READS.load(Relaxed)
         ));
-        crate::trace(format_args!(
+        crate::report(format_args!(
             "texture fills so far: {} by the detiler, {} by XG",
             crate::draw::DETILED.load(Relaxed),
             crate::draw::XG_FILLS.load(Relaxed)
         ));
         let k: Vec<f64> = crate::draw::UP_KIND.iter().map(|a| a.swap(0, Relaxed) as f64 / 1048576.0).collect();
-        crate::trace(format_args!("buffer reads over the last 300 frames: vertex {:.0} MB, table views {:.0} MB, root buffers {:.0} MB, index {:.0} MB", k[0], k[1], k[2], k[3]));
+        crate::report(format_args!("buffer reads over the last 300 frames: vertex {:.0} MB, table views {:.0} MB, root buffers {:.0} MB, index {:.0} MB", k[0], k[1], k[2], k[3]));
         let mut big: Vec<((u64, u64), u64)> = crate::draw::BIG_VIEWS.lock().unwrap().take().unwrap_or_default().into_iter().collect();
         big.sort_by_key(|(k, n)| std::cmp::Reverse(k.1 * n));
         let parts: Vec<String> = big.iter().take(8).map(|((va, b), n)| format!("{va:#x} {:.1} MB x{n}", *b as f64 / 1048576.0)).collect();
-        crate::trace(format_args!("table views of 1 MB or more: {} distinct; by bytes read: {}", big.len(), parts.join(", ")));
-        crate::trace(format_args!(
+        crate::report(format_args!("table views of 1 MB or more: {} distinct; by bytes read: {}", big.len(), parts.join(", ")));
+        crate::report(format_args!(
             "resident buffer copies: {:.0} MB held, {:.0} MB copied and {:.0} ms fingerprinting over the last 300 frames",
             crate::draw::RESIDENT_BYTES.load(Relaxed) as f64 / 1048576.0,
             crate::draw::RESIDENT_COPIED.swap(0, Relaxed) as f64 / 1048576.0,
             crate::draw::RESIDENT_HASH_US.swap(0, Relaxed) as f64 / 1000.0
         ));
         crate::watched::report(300);
-        crate::trace(format_args!(
+        crate::gpupages::report(300);
+        crate::draw::mirror_report(300);
+        crate::report(format_args!(
             "queries so far: {} begun, {} ended, {} ended early at a piece's end, {} resolved; texture-to-buffer copies read back: {}; {} bytes copied back to the title, {} calls refused; 8-byte words not zero in what came back over the last 300 frames: {}",
             crate::query::BEGUN.load(Relaxed),
             crate::query::ENDED.load(Relaxed),
@@ -286,12 +293,12 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
             crate::query::REFUSED.load(Relaxed),
             crate::query::NONZERO.swap(0, Relaxed)
         ));
-        crate::trace(format_args!("pipeline builds left for a later frame so far (frame build budget): {}; PC pipelines made on helper threads so far: {}", crate::draw::BUILDS_DEFERRED.load(Relaxed), crate::draw::PC_MADE_ASYNC.load(Relaxed)));
+        crate::report(format_args!("pipeline builds left for a later frame so far (frame build budget): {}; PC pipelines made on helper threads so far: {}", crate::draw::BUILDS_DEFERRED.load(Relaxed), crate::draw::PC_MADE_ASYNC.load(Relaxed)));
         let skips = crate::draw::take_skips();
         let total: u64 = skips.iter().map(|(_, n)| n).sum();
         if total > 0 {
             let top: Vec<String> = skips.iter().take(12).map(|(r, n)| format!("{n} x {r}")).collect();
-            crate::trace(format_args!("skipped over the last 300 frames: {total}; by reason: {}", top.join(" | ")));
+            crate::report(format_args!("skipped over the last 300 frames: {total}; by reason: {}", top.join(" | ")));
         }
         let [c0, c1] = crate::draw::canaries();
         if c0.0 > 0 || c1.0 > 0 {

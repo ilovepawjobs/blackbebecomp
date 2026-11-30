@@ -99,10 +99,48 @@ pub struct Watch {
     pending: Mutex<std::collections::VecDeque<(u64, Pending)>>,
     completer_since: Mutex<Option<std::time::Instant>>,
     gpu_waits: Mutex<Vec<(ID3D12Fence, u64)>>,
-    submitted: Mutex<std::collections::VecDeque<(u64, usize)>>,
+    submitted: Mutex<std::collections::VecDeque<(u64, usize, std::time::Instant)>>,
 }
 
-static CONTENT: Mutex<Option<(std::collections::HashMap<usize, Vec<(u8, usize, Option<ArgsAt>)>>, std::collections::VecDeque<usize>)>> = Mutex::new(None);
+static CONTENT: Mutex<Option<(std::collections::HashMap<usize, Vec<PieceOp>>, std::collections::VecDeque<usize>)>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct PieceOp {
+    kind: u8,
+    pso: usize,
+    label: &'static str,
+    n: [u64; 3],
+    args: Option<ArgsAt>,
+}
+
+fn push_op(piece: usize, op: PieceOp) {
+    let k = {
+        let mut g = CONTENT.lock().unwrap();
+        match g.as_mut().and_then(|(m, _)| m.get_mut(&piece)) {
+            Some(v) if v.len() < 256 => {
+                v.push(op);
+                v.len()
+            }
+            _ => return,
+        }
+    };
+    mark_after(piece, k);
+}
+
+pub fn piece_other(piece: usize, label: &'static str, n: u64) {
+    piece_other_at(piece, label, n, 0);
+}
+
+pub fn piece_other_at(piece: usize, label: &'static str, n: u64, va: u64) {
+    push_op(piece, PieceOp { kind: 3, pso: 0, label, n: [n, va, 0], args: None });
+}
+
+pub fn piece_last_groups(piece: usize, x: u32, y: u32, z: u32) {
+    let mut g = CONTENT.lock().unwrap();
+    if let Some(last) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece)).and_then(|v| v.last_mut()) {
+        last.n = [x as u64, y as u64, z as u64];
+    }
+}
 
 #[derive(Clone)]
 struct ArgsAt {
@@ -123,30 +161,115 @@ pub fn piece_new(piece: usize) {
             && let Some(old) = order.pop_front()
         {
             m.remove(&old);
+            if let Some(c) = CRUMB_OF.lock().unwrap().as_mut() {
+                c.remove(&old);
+            }
         }
     }
 }
 
-pub fn piece_op(piece: usize, compute: bool, pso: usize) {
-    let mut g = CONTENT.lock().unwrap();
-    if let Some(v) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece))
-        && v.len() < 64
-    {
-        v.push((compute as u8, pso, None));
+struct Crumbs {
+    buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    cpu: *mut u32,
+    support: u32,
+}
+
+unsafe impl Send for Crumbs {}
+unsafe impl Sync for Crumbs {}
+
+const CRUMB_SLOTS: u64 = 1 << 16;
+static CRUMBS: std::sync::OnceLock<Option<Crumbs>> = std::sync::OnceLock::new();
+static NEXT_CRUMB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CRUMB_OF: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
+
+fn crumbs(dev: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Option<&'static Crumbs> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    CRUMBS
+        .get_or_init(|| {
+            if std::env::var_os("BLACKBEBE_NO_GPU_MARKS").is_some() {
+                return None;
+            }
+            unsafe {
+                let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+                dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32).ok()?;
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: CRUMB_SLOTS * 4, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                let mut b: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut b).ok()?;
+                let b = b?;
+                let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+                b.Map(0, None, Some(&mut p)).ok()?;
+                std::ptr::write_bytes(p as *mut u8, 0, (CRUMB_SLOTS * 4) as usize);
+                Some(Crumbs { buffer: b, cpu: p as *mut u32, support: o.WriteBufferImmediateSupportFlags.0 as u32 })
+            }
+        })
+        .as_ref()
+}
+
+pub fn piece_start(l: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let raw = windows::core::Interface::as_raw(l) as usize;
+    piece_new(raw);
+    let mut dev: Option<ID3D12Device> = None;
+    if unsafe { l.GetDevice(&mut dev) }.is_err() {
+        return;
     }
+    let Some(dev) = dev else { return };
+    let Some(c) = crumbs(&dev) else { return };
+    let t = unsafe { l.GetType() }.0 as u32;
+    if c.support & (1 << t) == 0 {
+        return;
+    }
+    let slot = (NEXT_CRUMB.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % CRUMB_SLOTS) as u32;
+    unsafe { c.cpu.add(slot as usize).write_volatile(0) };
+    CRUMB_OF.lock().unwrap().get_or_insert_with(Default::default).insert(raw, slot);
+    write_mark(l, c, slot, 0x8000_0000, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN);
+}
+
+fn write_mark(l: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList, c: &Crumbs, slot: u32, value: u32, mode: windows::Win32::Graphics::Direct3D12::D3D12_WRITEBUFFERIMMEDIATE_MODE) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let Ok(l2) = windows::core::Interface::cast::<ID3D12GraphicsCommandList2>(l) else { return };
+    unsafe {
+        let p = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: c.buffer.GetGPUVirtualAddress() + slot as u64 * 4, Value: value };
+        l2.WriteBufferImmediate(1, &p, Some(&mode));
+    }
+}
+
+fn mark_after(piece: usize, k: usize) {
+    let Some(Some(c)) = CRUMBS.get() else { return };
+    let Some(slot) = CRUMB_OF.lock().unwrap().as_ref().and_then(|m| m.get(&piece).copied()) else { return };
+    let raw = piece as *mut std::ffi::c_void;
+    let l = unsafe { <windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList as windows::core::Interface>::from_raw_borrowed(&raw) };
+    if let Some(l) = l {
+        write_mark(l, c, slot, 0x8000_0000 | k as u32, windows::Win32::Graphics::Direct3D12::D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT);
+    }
+}
+
+pub fn piece_progress_of(piece: usize) -> Option<u32> {
+    piece_progress(piece)
+}
+
+fn piece_progress(piece: usize) -> Option<u32> {
+    let Some(Some(c)) = CRUMBS.get() else { return None };
+    let slot = CRUMB_OF.lock().unwrap().as_ref().and_then(|m| m.get(&piece).copied())?;
+    Some(unsafe { c.cpu.add(slot as usize).read_volatile() })
+}
+
+pub fn piece_op(piece: usize, compute: bool, pso: usize) {
+    push_op(piece, PieceOp { kind: compute as u8, pso, label: "", n: [0; 3], args: None });
 }
 
 pub fn piece_last_indirect(piece: usize) {
     let mut g = CONTENT.lock().unwrap();
     if let Some(last) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece)).and_then(|v| v.last_mut()) {
-        last.0 = 2;
+        last.kind = 2;
     }
 }
 
 pub fn piece_last_args(piece: usize, resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64, va: u64, gpu: bool) {
     let mut g = CONTENT.lock().unwrap();
     if let Some(last) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece)).and_then(|v| v.last_mut()) {
-        last.2 = Some(ArgsAt { resource: resource.clone(), offset, va, gpu });
+        last.args = Some(ArgsAt { resource: resource.clone(), offset, va, gpu });
     }
 }
 
@@ -178,6 +301,48 @@ fn read_counts(resource: &ID3D12Resource, offset: u64) -> Result<[u32; 3], Strin
     }
 }
 
+fn probe_engines(dev: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> String {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    let mut out = Vec::new();
+    for (name, t) in [("direct", D3D12_COMMAND_LIST_TYPE_DIRECT), ("compute", D3D12_COMMAND_LIST_TYPE_COMPUTE), ("copy", D3D12_COMMAND_LIST_TYPE_COPY)] {
+        let r = unsafe {
+            (|| -> Result<f64, String> {
+                let e = |e: windows::core::Error| e.to_string();
+                let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: t, ..Default::default() }).map_err(e)?;
+                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let (mut a, mut b): (Option<ID3D12Resource>, Option<ID3D12Resource>) = (None, None);
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut a).map_err(e)?;
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut b).map_err(e)?;
+                let (a, b) = (a.ok_or("no buffer")?, b.ok_or("no buffer")?);
+                let al: ID3D12CommandAllocator = dev.CreateCommandAllocator(t).map_err(e)?;
+                let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, t, &al, None).map_err(e)?;
+                l.CopyBufferRegion(&b, 0, &a, 0, 256);
+                l.Close().map_err(e)?;
+                let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(e)?;
+                let t0 = std::time::Instant::now();
+                q.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).map_err(e)?)]);
+                q.Signal(&f, 1).map_err(e)?;
+                while f.GetCompletedValue() < 1 {
+                    if t0.elapsed().as_secs() >= 2 {
+                        std::mem::forget((q, l, al, a, b));
+                        return Err("not done in 2 s".into());
+                    }
+                    std::thread::yield_now();
+                }
+                std::mem::forget(q);
+                Ok(t0.elapsed().as_secs_f64() * 1000.0)
+            })()
+        };
+        out.push(match r {
+            Ok(ms) => format!("{name} {ms:.2} ms"),
+            Err(e) => format!("{name} {e}"),
+        });
+    }
+    format!("a new PC queue of each type given a 256-byte copy and a fence signal: {}", out.join(", "))
+}
+
 fn counts_text(a: &ArgsAt) -> String {
     let counts = if a.gpu {
         read_counts(&a.resource, a.offset)
@@ -195,18 +360,45 @@ fn counts_text(a: &ArgsAt) -> String {
     }
 }
 
-fn piece_text(piece: usize) -> String {
+fn piece_text(piece: usize, reads: &mut u32) -> String {
     let ops = CONTENT.lock().unwrap().as_ref().and_then(|(m, _)| m.get(&piece).cloned());
-    match ops {
-        None => "(not recorded)".into(),
-        Some(v) if v.is_empty() => "(no draw or dispatch: copies, barriers or clears)".into(),
-        Some(v) => v
-            .iter()
-            .enumerate()
-            .map(|(i, (c, p, a))| format!("{} {p:#x}{}", ["draw", "dispatch", "indirect dispatch"][*c as usize % 3], a.as_ref().filter(|_| v[..i].iter().filter(|o| o.2.is_some()).count() < 8).map(counts_text).unwrap_or_default()))
-            .collect::<Vec<_>>()
-            .join(", "),
+    let Some(v) = ops else { return "(not recorded)".into() };
+    let progress = match piece_progress(piece) {
+        None => String::new(),
+        Some(0) => "[GPU has not started it] ".into(),
+        Some(p) if (p & 0x7fff_ffff) as usize >= v.len() => format!("[GPU finished all {} recorded operations; on what follows them: barriers, or the piece's end] ", v.len()),
+        Some(p) => format!("[GPU on operation {} of {}: the ones before are done] ", (p & 0x7fff_ffff) + 1, v.len()),
+    };
+    if v.is_empty() {
+        return format!("{progress}(nothing recorded: barriers only, or an empty piece)");
     }
+    let mut parts: Vec<(String, u32)> = Vec::new();
+    for o in &v {
+        let mut t = match o.kind {
+            3 if o.n[1] != 0 => format!("{} {} from title va {:#x}", o.label, o.n[0], o.n[1]),
+            3 => format!("{} {}", o.label, o.n[0]),
+            k => {
+                let mut t = format!("{} {:#x}", ["draw", "dispatch", "indirect dispatch"][k as usize % 3], o.pso);
+                if k == 1 && o.n[0] > 0 {
+                    t += &format!(" ({} x {} x {} groups)", o.n[0], o.n[1], o.n[2]);
+                }
+                t
+            }
+        };
+        if let Some(a) = &o.args {
+            if *reads < 16 {
+                *reads += 1;
+                t += &counts_text(a);
+            } else {
+                t += &format!(" (args at title va {:#x})", a.va);
+            }
+        }
+        match parts.last_mut() {
+            Some((last, k)) if *last == t => *k += 1,
+            _ => parts.push((t, 1)),
+        }
+    }
+    format!("{progress}{}", parts.iter().map(|(t, k)| if *k > 1 { format!("{t} x{k}") } else { t.clone() }).collect::<Vec<_>>().join(", "))
 }
 
 unsafe impl Send for Watch {}
@@ -257,6 +449,7 @@ pub fn stall_report(address: u64) -> Vec<String> {
     let now = std::time::Instant::now();
     let watches: Vec<Arc<Watch>> = WATCHES.lock().unwrap().clone();
     let mut out = Vec::new();
+    let mut reads = 0u32;
     let mut writers = Vec::new();
     for w in &watches {
         let pending = w.pending.lock().unwrap();
@@ -307,12 +500,23 @@ pub fn stall_report(address: u64) -> Vec<String> {
             .collect();
         let gpu = if gpu_waits.is_empty() { String::new() } else { format!("; its GPU waits for {}", gpu_waits.join(", ")) };
         drop(pending);
-        let unfinished: Vec<usize> = w.submitted.lock().unwrap().iter().filter(|(v, _)| *v > done).map(|(_, p)| *p).collect();
-        let pieces = match unfinished.first() {
-            Some(first) => format!("; {} PC pieces not finished, the first (the GPU is on it or on a wait before it) {first:#x}: {}", unfinished.len(), piece_text(*first)),
-            None => String::new(),
-        };
+        let unfinished: Vec<(usize, std::time::Instant)> = w.submitted.lock().unwrap().iter().filter(|(v, _, _)| *v > done).map(|(_, p, t)| (*p, *t)).collect();
+        let mut pieces = String::new();
+        if !unfinished.is_empty() {
+            pieces = format!("; {} PC pieces not finished", unfinished.len());
+            for (i, (p, t)) in unfinished.iter().take(6).enumerate() {
+                pieces += &format!("; piece {} {p:#x} submitted {:.1} s ago: {}", i + 1, now.duration_since(*t).as_secs_f64(), piece_text(*p, &mut reads));
+            }
+        }
         out.push(format!("queue {}: {worker}; {completer}{gpu}{pieces}", w.name));
+    }
+    if let Some(w) = watches.first() {
+        let mut dev: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device> = None;
+        if unsafe { w.fence.GetDevice(&mut dev) }.is_ok()
+            && let Some(dev) = dev
+        {
+            out.push(probe_engines(&dev));
+        }
     }
     out
 }
@@ -457,7 +661,7 @@ fn add(k: usize, since: std::time::Instant) {
 pub fn report(frames: u64) {
     let t: Vec<u64> = WAITED.iter().map(|a| a.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let ms = |us: u64| us as f64 / 1000.0;
-    crate::trace(format_args!(
+    crate::report(format_args!(
         "queue waits over the last {frames} frames: off the submit thread (writes, signals) {:.0} ms in {}; on it (copies, presents, mapping updates) {:.0} ms in {}; memory waits {:.0} ms in {}",
         ms(t[0]),
         t[3],
@@ -662,20 +866,21 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
     let mut pending: Vec<Option<ID3D12CommandList>> = Vec::new();
     let mut timestamp_ring = None;
     let mut timestamp_ring_failed = false;
-    let flush = |pending: &mut Vec<Option<ID3D12CommandList>>, submitted: u64| {
+    let flush = |pending: &mut Vec<Option<ID3D12CommandList>>, submitted: &mut u64| {
         if !pending.is_empty() {
-            {
-                let done = unsafe { fence.GetCompletedValue() };
-                let mut q = watch.submitted.lock().unwrap();
-                while q.front().is_some_and(|(v, _)| *v <= done) || q.len() > 4096 {
-                    q.pop_front();
-                }
-                for l in pending.iter().flatten() {
-                    q.push_back((submitted + 1, windows::core::Interface::as_raw(l) as usize));
-                }
-            }
             unsafe { queue.ExecuteCommandLists(pending) };
             crate::diagnose::removed_after(&format!("ExecuteCommandLists of {} title lists", pending.len()));
+            *submitted += 1;
+            let _ = unsafe { queue.Signal(&fence, *submitted) };
+            let now = std::time::Instant::now();
+            let done = unsafe { fence.GetCompletedValue() };
+            let mut q = watch.submitted.lock().unwrap();
+            while q.front().is_some_and(|(v, _, _)| *v <= done) || q.len() > 4096 {
+                q.pop_front();
+            }
+            for l in pending.iter().flatten() {
+                q.push_back((*submitted, windows::core::Interface::as_raw(l) as usize, now));
+            }
             pending.clear();
         }
     };
@@ -703,7 +908,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                     match op {
                         Op::Pc(l) => pending.push(Some(windows::core::Interface::cast(&l).expect("a PC command list"))),
                         Op::Indirect(call) => {
-                            flush(&mut pending, submitted);
+                            flush(&mut pending, &mut submitted);
                             drain(&mut submitted);
                             if let Err(why) = call.execute(&queue) {
                                 crate::warn(format_args!("ExecuteIndirect: {why}"));
@@ -711,17 +916,17 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                         }
                         Op::Refresh(items) => crate::draw::refresh(&items),
                         Op::Copy { dst, src, bytes } => {
-                            flush(&mut pending, submitted);
+                            flush(&mut pending, &mut submitted);
                             drain(&mut submitted);
                             copy_memory(dst, src, bytes);
                         }
                         Op::ReadBack { from, bytes, dst } => {
-                            flush(&mut pending, submitted);
+                            flush(&mut pending, &mut submitted);
                             let at = mark(&mut submitted);
                             let _ = to_completer.send((at, Done::ReadBack { from, bytes, dst }));
                         }
                         Op::Write { address, value, bytes, flags, confirm } => {
-                            flush(&mut pending, submitted);
+                            flush(&mut pending, &mut submitted);
                             queue_trace(format_args!("queue {queue_id:#x} memory write: {address:#x} = {value:?}, {bytes} bytes, flags {flags:#x}, confirm {confirm}"));
                             let (value, release) = match value {
                                 Value::Plain(v) => (DoneValue::Plain(v), None),
@@ -763,7 +968,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                             }
                         }
                         Op::Wait { address, func, reference, mask, bytes, flags } => {
-                            flush(&mut pending, submitted);
+                            flush(&mut pending, &mut submitted);
                             let at = mark(&mut submitted);
                             let (s, r) = mpsc::channel();
                             let _ = to_completer.send((at, Done::Mark(s)));
@@ -797,15 +1002,15 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                         }
                     }
                 }
-                flush(&mut pending, submitted);
+                flush(&mut pending, &mut submitted);
             }
             Work::Signal(f, v) => {
-                flush(&mut pending, submitted);
+                flush(&mut pending, &mut submitted);
                 let at = mark(&mut submitted);
                 let _ = to_completer.send((at, Done::Signal(f, v)));
             }
             Work::WaitFence(f, v) => {
-                flush(&mut pending, submitted);
+                flush(&mut pending, &mut submitted);
                 {
                     let mut g = watch.gpu_waits.lock().unwrap();
                     g.retain(|(f, v)| unsafe { f.GetCompletedValue() } < *v);
@@ -818,7 +1023,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                 crate::diagnose::removed_after("a queue Wait on a fence");
             }
             Work::Then(f) => {
-                flush(&mut pending, submitted);
+                flush(&mut pending, &mut submitted);
                 drain(&mut submitted);
                 f();
             }

@@ -99,7 +99,7 @@ pub fn report(frames: u64) {
         return;
     }
     let mb = |b: u64| b as f64 / 1048576.0;
-    crate::trace(format_args!(
+    crate::report(format_args!(
         "write tracking over the last {frames} frames: {:.0} MB of resident chunks skipped as unwritten (not read), {:.0} MB in chunks seen written, {:.0} MB fingerprinted (memory Windows cannot watch); {:.1} ms in GetWriteWatch in {calls} calls, {pages} pages reported written; {:.0} MB of the title's memory watched",
         mb(unwritten),
         mb(written),
@@ -107,7 +107,7 @@ pub fn report(frames: u64) {
         us as f64 / 1000.0,
         mb(watched)
     ));
-    crate::trace(format_args!(
+    crate::report(format_args!(
         "ring uploads over the last {frames} frames by source: {:.0} MB from write-watched memory, {:.0} MB from other memory (both uploaded whole at each use, as before)",
         mb(ring[1]),
         mb(ring[0])

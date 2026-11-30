@@ -519,9 +519,18 @@ pub(super) fn changed_slots<const N: usize>(mem: &[u8], stride: usize, cache: &m
     out
 }
 
+pub(super) static LOCK_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static LOCK_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     let frame = crate::present::PRESENTS.load(Relaxed);
+    let t_lock = std::time::Instant::now();
     let mut st = pc.mirror_state.lock().unwrap();
+    let waited = t_lock.elapsed().as_micros() as u64;
+    if waited >= 100 {
+        LOCK_WAIT_US.fetch_add(waited, Relaxed);
+        LOCK_WAITS.fetch_add(1, Relaxed);
+    }
     if st.frame == Some(frame) {
         return;
     }
@@ -1326,9 +1335,10 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                 return Ok(Words::null());
             }
             let desc = desc.ok_or("a view made without a description (its fields are not derived)")?;
-            let rs = unsafe { crate::resource::state(res as *mut Header) };
-            let r = rs.desc;
-            view_words(rs.va, r.desc(), desc)
+            let Some((r, rs_va)) = crate::resource::with_live(res, |s| (s.desc, s.va)) else {
+                return Err("a view of a released resource (a stale descriptor)".into());
+            };
+            view_words(rs_va, r.desc(), desc)
         }
         KIND_SAMPLER => sampler_desc(n).map(sampler_words).ok_or_else(|| "a sampler with no recorded description".into()),
         k => Err(format!("the dwords of a descriptor of kind {k} read as values")),

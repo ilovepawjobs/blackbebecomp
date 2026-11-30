@@ -113,7 +113,7 @@ pub fn presented(token: u64, gpu_done: i64, flip: i64) {
 pub fn report(frames: u64) {
     let mut p = clock().pace.lock().unwrap();
     let (late, waits) = (std::mem::take(&mut p.late), std::mem::take(&mut p.waits));
-    crate::trace(format_args!(
+    crate::report(format_args!(
         "frame pacing over the last {frames} frames: {waits} origin waits, {late} found it already signalled (title late); interval {} us, period {}, frames in flight {}",
         p.interval_us,
         p.period,

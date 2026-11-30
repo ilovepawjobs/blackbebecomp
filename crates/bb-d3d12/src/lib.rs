@@ -72,6 +72,10 @@ pub fn warn(line: std::fmt::Arguments) {
     eprintln!("d3d12: {line}");
 }
 
+pub fn report(line: std::fmt::Arguments) {
+    eprintln!("d3d12: {line}");
+}
+
 #[repr(C)]
 pub struct VirtualMemoryConfiguration {
     pub flags: u32,

@@ -388,6 +388,13 @@ fn memo_keep(va: u64, bytes: u64, ring_before: u64, view_before: u32, view: u32)
     });
 }
 
+pub fn mirror_report(frames: u64) {
+    let (us, n) = (mirror::LOCK_WAIT_US.swap(0, Relaxed), mirror::LOCK_WAITS.swap(0, Relaxed));
+    if n > 0 {
+        crate::report(format_args!("mirrored heap lock over the last {frames} frames: recording threads waited {:.0} ms in {n} waits of 0.1 ms or more (a frame's sync runs under it)", us as f64 / 1000.0));
+    }
+}
+
 pub fn memo_report(n: u64) {
     if !upload_memo_on() {
         return;
@@ -543,6 +550,11 @@ impl Pc {
         let i = 16 + self.next_view.fetch_add(1, Relaxed) % (views() - 16);
         let start = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
         (i, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (i * self.view_size) as usize })
+    }
+
+    fn view_handle(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let start = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
+        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (i * self.view_size) as usize }
     }
 
     fn upload_for(&self, list: &crate::list::State, va: u64, bytes: u64) -> Option<u64> {
@@ -729,6 +741,7 @@ impl Pc {
                     let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&self.ring), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
                     l.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                 }
+                crate::sched::piece_other_at(windows::core::Interface::as_raw(l) as usize, "texture fill from the ring (subresources)", copies.len() as u64, st.va);
                 l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
             }
         });
@@ -862,6 +875,7 @@ impl Pc {
                     unsafe {
                         l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
                         l.CopyBufferRegion(&pc_res, done, &self.ring, at, n);
+                        crate::sched::piece_other_at(windows::core::Interface::as_raw(l) as usize, "first-GPU-write copy of title memory into a PC buffer (bytes)", n, va + done);
                         l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
                     }
                 })
@@ -1834,7 +1848,7 @@ fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex:
         let (index, stride) = match resolve(pc, r, d, user, t, list) {
             Ok(v) => {
                 if !matches!(r, Resource::TableTexture { .. } | Resource::TableImage { .. }) {
-                    note_binding(format!("r{k} {r:?}: heap {}", v.0));
+                    note_binding(|| format!("r{k} {r:?}: heap {}", v.0));
                 }
                 crate::diagnose::removed_at(|| format!("binding resource {k} of {} ({r:?}, stage {:?}) as heap index {} with word {:#x}; bindings so far: {}", t.resources.len(), t.stage, v.0, v.1, BIND_NOTES.with(|n| n.borrow().join("; "))));
                 v
@@ -1968,9 +1982,9 @@ std::thread_local! {
     static BIND_NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn note_binding(s: String) {
+fn note_binding(s: impl FnOnce() -> String) {
     if crate::diagnose::dred_on() || crate::framenotes::on() || capture_frame().is_some() {
-        BIND_NOTES.with(|n| n.borrow_mut().push(s));
+        BIND_NOTES.with(|n| n.borrow_mut().push(s()));
     }
 }
 
@@ -1988,7 +2002,7 @@ fn bind_view(pc: &Pc, kind: u32, number: u64, wanted: Option<u32>, uav: bool) ->
         if let Some(r) = made.as_ref().and_then(|m| m.resource.as_ref()).filter(|_| !what.starts_with("null")) {
             crate::probe::bound(r, uav);
         }
-        note_binding(format!(
+        note_binding(|| format!(
             "{} #{number} heap {i}: {what} (made {}, shader {})",
             if uav { "UAV" } else { "SRV" },
             made.as_ref().map(|m| {
@@ -2092,6 +2106,55 @@ pub fn cube_as_cube_array(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_R
     }
 }
 
+pub fn atomic_view(resource: u32, view: u32, wide: bool) -> Result<bool, String> {
+    let v = if view == 0 { resource } else { view };
+    if wide {
+        if matches!(resource, 15..=18) && matches!(v, 15..=18) {
+            return Ok(v != 17);
+        }
+    } else if matches!(resource, 42 | 43) {
+        return Ok(false);
+    }
+    Err(format!("a {}-bit image atomic on DXGI format {resource} (view format {view}) is not written yet", if wide { 64 } else { 32 }))
+}
+
+pub static ATOMIC64_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+fn atomic64_view(pc: &Pc, i: u32, number: u64, wanted: Option<u32>) -> Result<(), String> {
+    let Some(m) = crate::descriptors::made(crate::descriptors::KIND_UAV, number) else { return Ok(()) };
+    let Some(res) = m.resource.as_ref().filter(|_| !m.null) else { return Ok(()) };
+    let rd = unsafe { res.GetDesc() };
+    let mut v = m.uav.unwrap_or_else(|| {
+        let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC { ViewDimension: D3D12_UAV_DIMENSION(m.dim as i32), ..Default::default() };
+        match m.dim {
+            3 => v.Anonymous.Texture1DArray.ArraySize = rd.DepthOrArraySize as u32,
+            5 => v.Anonymous.Texture2DArray.ArraySize = rd.DepthOrArraySize as u32,
+            8 => v.Anonymous.Texture3D.WSize = u32::MAX,
+            _ => {}
+        }
+        v
+    });
+    if !matches!(m.dim, 2..=5 | 8) {
+        return Err(format!("a 64-bit image atomic through a view of dimension {}", m.dim));
+    }
+    match wanted {
+        Some(w) if w == m.dim => {}
+        Some(5) if m.dim == 4 => {
+            let t = unsafe { v.Anonymous.Texture2D };
+            v.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+            v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: t.MipSlice, FirstArraySlice: 0, ArraySize: 1, PlaneSlice: t.PlaneSlice };
+        }
+        Some(_) => return Ok(()),
+        None => {}
+    }
+    v.Format = DXGI_FORMAT_R32G32_UINT;
+    let device = crate::device::device().ok_or("no device")?;
+    unsafe { crate::device::state(device).pc.CreateUnorderedAccessView(res, None, Some(&v), pc.view_handle(i)) };
+    ATOMIC64_VIEWS.fetch_add(1, Relaxed);
+    note_binding(|| format!("UAV #{number} heap {i}: made again as R32G32_UINT for a 64-bit image atomic (resource format {})", rd.Format.0));
+    Ok(())
+}
+
 pub static UAV_READS: AtomicU64 = AtomicU64::new(0);
 
 fn bind_uav_as_srv(pc: &Pc, number: u64, wanted: Option<u32>) -> Result<u32, String> {
@@ -2137,7 +2200,7 @@ fn bind_uav_as_srv(pc: &Pc, number: u64, wanted: Option<u32>) -> Result<u32, Str
     unsafe { crate::device::state(device).pc.CreateShaderResourceView(res, Some(&desc), h) };
     UAV_READS.fetch_add(1, Relaxed);
     crate::probe::bound(res, false);
-    note_binding(format!("SRV of UAV #{number} heap {i}: made (made dim {}, resource {:#x}, format {})", m.dim, windows::core::Interface::as_raw(res) as usize, format.0));
+    note_binding(|| format!("SRV of UAV #{number} heap {i}: made (made dim {}, resource {:#x}, format {})", m.dim, windows::core::Interface::as_raw(res) as usize, format.0));
     Ok(i)
 }
 
@@ -2183,7 +2246,7 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                             (None, _) if null_views_on(t) => {
                                 NULL_BUFFER_READS.fetch_add(1, Relaxed);
                                 if crate::framenotes::on() {
-                                    note_binding(format!("buffer (table {user} + {offset}): a NULL view, bound as a null raw view (reads zeros)"));
+                                    note_binding(|| format!("buffer (table {user} + {offset}): a NULL view, bound as a null raw view (reads zeros)"));
                                 }
                                 return Ok((pc.null_raw_view(false)?, if typed { 4 | 42 << 16 } else { 0 }));
                             }
@@ -2209,16 +2272,16 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                 let mut words = [0u32; 8];
                 if n > 0 && va != 0 && crate::gpupages::readable_until(va, n as u64 * 4) >= va + n as u64 * 4 {
                     unsafe { std::ptr::copy_nonoverlapping(va as *const u32, words.as_mut_ptr(), n) };
-                    note_binding(format!("buffer (table {user} + {offset}): {size} bytes of the title's memory at {va:#x}, first words {:08x?}, as floats {:?}", &words[..n], words[..n].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>()));
+                    note_binding(|| format!("buffer (table {user} + {offset}): {size} bytes of the title's memory at {va:#x}, first words {:08x?}, as floats {:?}", &words[..n], words[..n].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>()));
                     static AT: OnceLock<Vec<u64>> = OnceLock::new();
                     for &o in AT.get_or_init(|| std::env::var("BLACKBEBE_NOTE_WORD_AT").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()) {
                         if o + 4 <= size && crate::gpupages::readable_until(va + o, 4) >= va + o + 4 {
                             let w = unsafe { ((va + o) as *const u32).read_unaligned() };
-                            note_binding(format!("buffer (table {user} + {offset}) dword at byte {o}: {w:#010x} ({w} / {})", f32::from_bits(w)));
+                            note_binding(|| format!("buffer (table {user} + {offset}) dword at byte {o}: {w:#010x} ({w} / {})", f32::from_bits(w)));
                         }
                     }
                 } else {
-                    note_binding(format!("buffer (table {user} + {offset}): {size} bytes at {va:#x}, not readable now"));
+                    note_binding(|| format!("buffer (table {user} + {offset}): {size} bytes at {va:#x}, not readable now"));
                 }
             }
             let word = if typed {
@@ -2374,16 +2437,28 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
         Resource::TableImageAtomic { user, offset, index, dim, wide } => {
             let slot = table_slot(*user, at(*offset, index)?)?;
             let (kind, number) = unsafe { crate::descriptors::read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x}"))?;
+            let mut remake = false;
             if kind == crate::descriptors::KIND_UAV {
                 if let Some(r) = crate::descriptors::uav_resource(number) {
                     let f = unsafe { crate::resource::state(r as *mut Header) }.desc.format;
-                    let ok = if *wide { matches!(f, 17 | 18) } else { matches!(f, 42 | 43) };
-                    if !ok {
-                        return Err(format!("a {}-bit image atomic on DXGI format {f} is not written yet", if *wide { 64 } else { 32 }));
+                    let vf = match crate::descriptors::view_desc(kind, number) {
+                        Some((_, Some(crate::descriptors::ViewDesc::Uav(v)))) => v.Format.0 as u32,
+                        _ => 0,
+                    };
+                    remake = atomic_view(f, vf, *wide)?;
+                    if *wide {
+                        let pc_res = unsafe { crate::resource::pc_resource(r as *mut Header) }.ok_or("a 64-bit image atomic's image has no PC resource")?;
+                        if !crate::resource::r32g32_uint_view_ok(&pc_res) {
+                            return Err(format!("a 64-bit image atomic on a PC texture of format {} not made castable to R32G32_UINT", unsafe { pc_res.GetDesc() }.Format.0));
+                        }
                     }
                 }
             }
-            resolve(pc, &Resource::TableImage { user: *user, offset: *offset, dim: *dim, uav: true, index: *index, d16: false }, d, user_data, t, list)
+            let i = resolve(pc, &Resource::TableImage { user: *user, offset: *offset, dim: *dim, uav: true, index: *index, d16: false }, d, user_data, t, list)?.0;
+            if remake {
+                atomic64_view(pc, i, number, wanted_dim(&Resource::TableImage { user: *user, offset: *offset, dim: *dim, uav: true, index: *index, d16: false }))?;
+            }
+            Ok((i, 0))
         }
         Resource::TableImage { user, offset, uav, index, d16, .. } => {
             let slot = table_slot(*user, at(*offset, index)?)?;
@@ -2444,7 +2519,7 @@ fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
     let pc_format = made.srv.map(|v| v.Format.0 as u32).filter(|f| *f != 0).or_else(|| made.resource.as_ref().map(|r| unsafe { r.GetDesc() }.Format.0 as u32));
     let title_format = match crate::descriptors::view_desc(kind, number) {
         Some((_, Some(crate::descriptors::ViewDesc::Srv(v)))) if v.Format.0 != 0 => Some(v.Format.0 as u32),
-        Some((res, _)) if res != 0 => Some(unsafe { crate::resource::state(res as *mut Header) }.desc.format),
+        Some((res, _)) if res != 0 => crate::resource::with_live(res, |s| s.desc.format),
         _ => None,
     };
     match (title_format, pc_format) {
@@ -2461,7 +2536,7 @@ fn d16_sample_view_ok(kind: u32, number: u64) -> Result<(), String> {
     let pc_format = made.srv.map(|v| v.Format.0 as u32).filter(|f| *f != 0).or_else(|| made.resource.as_ref().map(|r| unsafe { r.GetDesc() }.Format.0 as u32));
     let title_format = match crate::descriptors::view_desc(kind, number) {
         Some((_, Some(crate::descriptors::ViewDesc::Srv(v)))) if v.Format.0 != 0 => Some(v.Format.0 as u32),
-        Some((res, _)) if res != 0 => Some(unsafe { crate::resource::state(res as *mut Header) }.desc.format),
+        Some((res, _)) if res != 0 => crate::resource::with_live(res, |s| s.desc.format),
         _ => None,
     };
     match (title_format, pc_format) {
@@ -2584,11 +2659,72 @@ pub fn draw_start_pair(kind: crate::signature::IndirectKind) -> Option<u64> {
     }
 }
 
+pub const INDIRECT_WORK_MAX: u64 = 1 << 26;
+
+pub fn check_indirect_args(kind: crate::signature::IndirectKind, w: &mut [u32]) -> Option<String> {
+    use crate::signature::IndirectKind as K;
+    let why = match kind {
+        K::Dispatch => return None,
+        K::Draw | K::DrawIndexed => {
+            let work = w[0] as u64 * w[1] as u64;
+            if work <= INDIRECT_WORK_MAX {
+                return None;
+            }
+            let what = if kind == K::Draw { "vertices" } else { "indices" };
+            format!("{} {what} x {} instances = {work} invocations (over {INDIRECT_WORK_MAX})", w[0], w[1])
+        }
+        K::Mesh => {
+            if w[0] <= 65_535 && w[1] == 1 && w[2] == 1 || w[0] == 0 || w[1] == 0 || w[2] == 0 {
+                return None;
+            }
+            format!("mesh groups {} x {} x {} (the PC launches at most 65,535 per dimension; Xbox Y and Z are 1)", w[0], w[1], w[2])
+        }
+    };
+    w[0] = 0;
+    Some(why)
+}
+
+pub static INDIRECT_ARGS_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+fn check_ring_args(pc: &Pc, plan: &IndirectPlan, kind: crate::signature::IndirectKind, stride: u32) -> String {
+    if plan.args.resource.as_raw() != pc.ring.as_raw() {
+        return String::new();
+    }
+    let n = (kind.arg_bytes() / 4) as usize;
+    let mut first = Vec::new();
+    let mut refused = Vec::new();
+    for k in 0..plan.max as u64 {
+        let at = pc.ring_cpu as u64 + plan.args.offset + k * stride as u64;
+        let w = unsafe { std::slice::from_raw_parts_mut(at as *mut u32, n) };
+        if k == 0 {
+            first = w.to_vec();
+        }
+        if let Some(why) = check_indirect_args(kind, w) {
+            INDIRECT_ARGS_REFUSED.fetch_add(1, Relaxed);
+            static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let key: String = why.chars().filter(|c| !c.is_ascii_digit()).collect();
+            let mut said = SAID.lock().unwrap();
+            if said.len() < 16 && !said.contains(&key) {
+                said.push(key);
+                crate::warn(format_args!("an indirect {kind:?} command from title memory at {:#x} is not drawn: {why}", plan.args.va + k * stride as u64));
+            }
+            refused.push(format!("command {k}: {why}"));
+        }
+    }
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if LOGGED.fetch_add(1, Relaxed) < 24 {
+        crate::warn(format_args!("indirect {kind:?} arguments from title memory at {:#x}: first command {first:?}, {} commands, {} refused", plan.args.va, plan.max, refused.len()));
+    }
+    let refused = if refused.is_empty() { String::new() } else { format!(" (not drawn: {})", refused.join("; ")) };
+    format!("first command {first:?}{refused}")
+}
+
 pub unsafe fn record_constants_patch(l: &ID3D12GraphicsCommandList, patch: &ID3D12Resource, ring: &ID3D12Resource, blocks: &[(u64, u64, u64, u64)], args: &IndirectSource, pair: u64) {
     unsafe {
         l.ResourceBarrier(&[crate::present::barrier(patch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
         for (from, at, bytes, bv) in blocks {
             l.CopyBufferRegion(patch, *at, ring, *from, *bytes);
+            crate::sched::piece_other(windows::core::Interface::as_raw(l) as usize, "indirect-draw constants patch copy (bytes)", *bytes);
             l.CopyBufferRegion(patch, *at + *bv, &args.resource, args.offset + pair, 8);
         }
         l.ResourceBarrier(&[crate::present::barrier(patch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
@@ -2737,6 +2873,10 @@ fn launch(list: *mut Header, launch: Launch) {
                 "the indirect arguments could not be placed"
             })?),
         };
+        let checked = match (&plan, &indirect) {
+            (Some(plan), Some(call)) => check_ring_args(pc, plan, call.kind, call.stride),
+            _ => String::new(),
+        };
         let patch = match (&plan, indirect.and_then(|c| draw_start_pair(c.kind))) {
             (Some(plan), Some(pair)) => {
                 if plan.max != 1 {
@@ -2836,7 +2976,7 @@ fn launch(list: *mut Header, launch: Launch) {
                 if !to.is_empty() {
                     l.ResourceBarrier(&to);
                 }
-                let described = plan.as_ref().map(|p| format!("{}; ", p.describe())).unwrap_or_default();
+                let described = plan.as_ref().map(|p| format!("{}{}{checked}; ", p.describe(), if checked.is_empty() { "" } else { ", " })).unwrap_or_default();
                 match ib {
                     Some(v) => {
                         l.IASetIndexBuffer(Some(&v));
@@ -3049,7 +3189,16 @@ pub fn execute_indirect(list: *mut Header, sig: *mut Header, max: u32, args: *mu
             INDIRECT_EMPTY.fetch_add(1, Relaxed);
         }
         Ok(c) if c.kind == crate::signature::IndirectKind::Dispatch => dispatch_as(list, DispatchHow::Indirect(c)),
-        Ok(_) if !indirect_draws_on() => execute_indirect_not_run(list, "an indirect draw (off by default since run 114's device loss; BLACKBEBE_INDIRECT_DRAWS=1)"),
+        Ok(c) if !indirect_draws_on() => {
+            let at = if crate::framenotes::on() {
+                let va = unsafe { crate::resource::state(c.args) }.va + c.args_offset;
+                let gpu = is_gpu_written(c.args) || crate::resource::buffer_objects_containing(va).into_iter().any(|(r, _, _)| is_gpu_written(r));
+                format!(", args at title va {va:#x} ({})", if gpu { "GPU-written buffer" } else { "title memory" })
+            } else {
+                String::new()
+            };
+            execute_indirect_not_run(list, &format!("an indirect draw ({:?}, stride {}{at}; off by default since run 114's device loss; BLACKBEBE_INDIRECT_DRAWS=1)", c.kind, c.stride))
+        }
         Ok(c) => {
             let _t = crate::timing::timed(crate::timing::DRAW);
             launch(list, Launch::Indirect(c));
@@ -3148,7 +3297,7 @@ impl IndirectPlan {
     }
 }
 
-fn indirect_source(pc: &Pc, list: &crate::list::State, obj: *mut Header, offset: u64, bytes: u64) -> Result<IndirectSource, String> {
+fn indirect_source(pc: &Pc, list: &crate::list::State, obj: *mut Header, offset: u64, bytes: u64, refresh: bool) -> Result<IndirectSource, String> {
     let st = unsafe { crate::resource::state(obj) };
     if st.desc.dimension != crate::resource::DIMENSION_BUFFER {
         return Err("an indirect argument or count buffer that is not a buffer".into());
@@ -3171,7 +3320,7 @@ fn indirect_source(pc: &Pc, list: &crate::list::State, obj: *mut Header, offset:
         let resource = unsafe { crate::resource::pc_resource(r) }.ok_or("a GPU-written buffer with no PC resource")?;
         return Ok(IndirectSource { resource, offset: va - start, transition: true, va, from: "GPU-written buffer" });
     }
-    let at = pc.upload_for(list, va, bytes).ok_or("indirect arguments too big for the ring")?;
+    let at = if refresh { pc.upload_for(list, va, bytes) } else { pc.upload(va, bytes) }.ok_or("indirect arguments too big for the ring")?;
     Ok(IndirectSource { resource: pc.ring.clone(), offset: at, transition: false, va, from: "title memory via the ring" })
 }
 
@@ -3191,8 +3340,9 @@ fn indirect_plan(pc: &Pc, list: &crate::list::State, call: &IndirectCall) -> Res
         }
     }
     let bytes = (max as u64 - 1) * stride + arg;
-    let args = indirect_source(pc, list, call.args, call.args_offset, bytes)?;
-    let count = if call.count.is_null() { None } else { Some(indirect_source(pc, list, call.count, call.count_offset, 4)?) };
+    let refresh = call.kind == crate::signature::IndirectKind::Dispatch;
+    let args = indirect_source(pc, list, call.args, call.args_offset, bytes, refresh)?;
+    let count = if call.count.is_null() { None } else { Some(indirect_source(pc, list, call.count, call.count_offset, 4, refresh)?) };
     Ok(IndirectPlan { signature, max, args, count })
 }
 
@@ -3712,6 +3862,9 @@ fn dispatch_as(list: *mut Header, how: DispatchHow) {
                 }
                 capture_note(kind, pso, &d, &notes);
                 crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, true, pso, notes);
+                if let DispatchHow::Direct(x, y, z) = how {
+                    crate::sched::piece_last_groups(windows::core::Interface::as_raw(l) as usize, x, y, z);
+                }
                 if let (DispatchHow::Indirect(_), Some(plan)) = (&how, &plan) {
                     let piece = windows::core::Interface::as_raw(l) as usize;
                     crate::sched::piece_last_indirect(piece);
@@ -4160,6 +4313,7 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
                     (Some((plan, mid)), Some(a), Some(b)) => record_through_buffer(l, a, src.offset as u32, b, dst.offset as u32, (x, y, z), src_box, mid, plan),
                     _ => l.CopyTextureRegion(&dl, x, y, z, &sl, src_box.map(|b| b as *const _)),
                 }
+                crate::sched::piece_other(windows::core::Interface::as_raw(l) as usize, "CopyTextureRegion (title call)", 1);
                 if !back.is_empty() {
                     l.ResourceBarrier(&back);
                 }
@@ -4207,6 +4361,7 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
                     let recorded = crate::list::with_current(s, |l| unsafe {
                         l.ResourceBarrier(&[crate::present::barrier(&pc_buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                         l.CopyBufferRegion(&rb, 0, &pc_buffer, offset, bytes);
+                        crate::sched::piece_other(windows::core::Interface::as_raw(l) as usize, "read-back copy of a GPU buffer (bytes)", bytes);
                         l.ResourceBarrier(&[crate::present::barrier(&pc_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                     });
                     if recorded.is_some() {
@@ -4281,6 +4436,7 @@ pub fn copy_resource(list: *mut Header, dst: *mut Header, src: *mut Header, flag
                 if each.is_empty() {
                     l.CopyResource(&b, &a);
                 }
+                crate::sched::piece_other(windows::core::Interface::as_raw(l) as usize, "CopyResource (title call; subresources copied one by one)", each.len() as u64);
                 for (i, way) in &each {
                     match way {
                         Some((plan, mid)) => record_through_buffer(l, &a, *i, &b, *i, (0, 0, 0), None, mid, plan),
@@ -4342,6 +4498,7 @@ pub fn copy_buffer_gpu(list: *mut Header, dst: *mut Header, src: *mut Header) {
                 }
                 l.ResourceBarrier(&to);
                 l.CopyBufferRegion(&d, 0, &from, at, bytes);
+                crate::sched::piece_other(windows::core::Interface::as_raw(l) as usize, "buffer copy from the ring (bytes)", bytes);
                 l.ResourceBarrier(&back);
             }
         })
