@@ -58,6 +58,8 @@ fn hash(seed: u64, parts: &[&[u8]]) -> u64 {
 
 const MAGIC: &[u8; 8] = b"BBDXIL1\0";
 
+mod cache;
+
 pub static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -88,15 +90,7 @@ pub fn compile(source: &str, profile: &str) -> Result<Vec<u8>, String> {
     let _t = crate::timing::timed(crate::timing::DXC);
     let dxil = compile_bounded(source, profile, file.clone())?;
     if let Some(f) = &file {
-        let mut out = Vec::with_capacity(16 + source.len() + dxil.len());
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&(source.len() as u64).to_le_bytes());
-        out.extend_from_slice(source.as_bytes());
-        out.extend_from_slice(&dxil);
-        let tmp = f.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(&tmp, &out).is_ok() && std::fs::rename(&tmp, f).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
+        cache::write(f, source, &dxil);
     }
     Ok(dxil)
 }
@@ -178,15 +172,7 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
                             crate::warn(format_args!("dxc took {:.1} s for a {prof} shader of {} lines ({} bytes){}", took.as_secs_f64(), src.lines().count(), src.len(), if r.is_ok() { "" } else { ", and failed" }));
                         }
                         if let (Ok(d), Some(f)) = (&r, &file) {
-                            let mut b = Vec::with_capacity(16 + src.len() + d.len());
-                            b.extend_from_slice(MAGIC);
-                            b.extend_from_slice(&(src.len() as u64).to_le_bytes());
-                            b.extend_from_slice(src.as_bytes());
-                            b.extend_from_slice(d);
-                            let tmp = f.with_extension(format!("tmp{}b", std::process::id()));
-                            if std::fs::write(&tmp, &b).is_ok() && std::fs::rename(&tmp, f).is_err() {
-                                let _ = std::fs::remove_file(&tmp);
-                            }
+                            cache::write(f, &src, d);
                         }
                         *out.0.lock().unwrap() = Some(r);
                         out.1.notify_all();
