@@ -726,3 +726,47 @@ fn translated_u16_add_selects_halves() {
         }
     }
 }
+
+#[test]
+fn translated_byte_alignment_selects_bytes() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("byte alignment test needs a device") };
+    for wave32 in [false, true] {
+        for pattern in 0..4u32 {
+            let words = [0x7E0202FFu32, 0x12345678, 0x7E0402FF, 0x89ABCDEF, 0x7E060280, 0xD54F0004, 257 | (258 << 9) | (259 << 18), 0xBF810000];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code = bb_shader::decode::decode(&bytes).unwrap();
+            assert_eq!(code[3].name, "V_ALIGNBYTE_B32");
+            let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [256, 1, 1], wave32, false).unwrap();
+            let mut h = t.hlsl(0);
+            let hi = [0x12345678u32, 0, u32::MAX, 0x80000001][pattern as usize];
+            let lo = [0x89ABCDEFu32, u32::MAX, 0, 0x7FFFFFFE][pattern as usize];
+            assert!(h.contains("v1 = 305419896u;"));
+            assert!(h.contains("v2 = 2309737967u;"));
+            assert!(h.contains("v3 = 0u;"));
+            h = h.replace("v1 = 305419896u;", &format!("v1 = {hi}u ^ (bb_gidx * 0x01010101u);"));
+            h = h.replace("v2 = 2309737967u;", &format!("v2 = {lo}u;"));
+            h = h.replace("v3 = 0u;", "v3 = bb_gidx | ((bb_gidx & 1u) * 0xFFFFFF00u);");
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4(bb_gidx * 16u, uint4(v4, v1, v2, v3));\n}}", &h[..end]);
+            let values = unsafe { run(&dev, &queue, &h, 256, 1) }.expect("translated byte alignment executes");
+            for (lane, value) in values.iter().enumerate() {
+                let offset = lane as u32 | ((lane as u32 & 1) * 0xFFFFFF00);
+                let source = (u64::from(hi ^ (lane as u32 * 0x01010101)) << 32) | u64::from(lo);
+                let expected = (source >> ((offset & 3) * 8)) as u32;
+                assert_eq!(value[0], expected, "wave32 {wave32}, pattern {pattern}, offset {offset:#x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn byte_alignment_rejects_unmeasured_modifiers() {
+    for (word, bit) in (8..=15).map(|bit| (0, bit)).chain((59..=63).map(|bit| (1, bit - 32))) {
+        let mut words = [0xD54F0000u32, 0x04020500, 0xBF810000];
+        words[word] |= 1 << bit;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        assert_eq!(code[0].name, "V_ALIGNBYTE_B32");
+        assert!(bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], true, false).is_err(), "word {word}, bit {bit}");
+    }
+}

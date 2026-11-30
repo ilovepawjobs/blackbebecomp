@@ -593,7 +593,7 @@ fn branch_latches(code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Ve
     let mut latches = vec![None; hi - lo];
     for b in lo..hi {
         if is_branch(code[b].name) {
-            if let Some(target) = branch_target(index, &code[b]).filter(|&target| (lo..hi).contains(&target)) {
+            if let Some(target) = branch_target(index, &code[b]).filter(|&target| (lo..hi).contains(&target) && target <= b) {
                 latches[target - lo] = Some(b);
             }
         }
@@ -604,6 +604,25 @@ fn branch_latches(code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Ve
 #[cfg(test)]
 mod branch_latch_tests {
     use super::{branch_latches, At};
+
+    #[test]
+    fn loop_latches_match_backward_branch_search() {
+        for seed in 0..17usize {
+            let code: Vec<_> = (0..17usize).map(|n| {
+                let target = (n * 5 + seed) % 17;
+                let displacement = target as i32 - n as i32 - 1;
+                crate::decode::Instr { at: n * 4, format: crate::decode::Format::Sopp, op: 2, name: "S_BRANCH", words: vec![displacement as i16 as u16 as u32] }
+            }).collect();
+            let index: At = code.iter().enumerate().map(|(n, i)| (i.at, n)).collect();
+            for lo in 0..code.len() {
+                for hi in lo + 1..=code.len() {
+                    let indexed = branch_latches(&code, &index, lo, hi).unwrap();
+                    let searched: Vec<_> = (lo..hi).map(|k| (k..hi).rev().find(|&b| super::branch_target(&index, &code[b]) == Some(k))).collect();
+                    assert_eq!(indexed, searched, "seed {seed}, block {lo}..{hi}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn empty_and_inverted_ranges_have_no_latches() {
@@ -5383,7 +5402,7 @@ const C_OPS: &[&str] = &[
     "V_MAD_F32", "V_MAC_F32", "V_MADAK_F32", "V_PACK_B32_F16", "S_BARRIER", "V_BFM_B32", "V_FFBL_B32", "V_FFBH_U32", "V_FFBH_I32", "V_CUBEID_F32", "V_CUBESC_F32", "V_CUBETC_F32", "V_CUBEMA_F32", "V_LDEXP_F32",
     "V_ADD_F16", "V_SUB_F16", "V_SUBREV_F16", "V_MUL_F16", "V_MAX_F16", "V_MIN_F16", "V_RCP_F16", "V_PK_MUL_F16", "V_PK_ADD_F16", "V_PK_MAX_F16", "V_PK_MIN_F16",
     "S_SETREG_IMM32_B32", "S_LSHL_B64", "S_LSHR_B64", "S_ASHR_I64", "S_BCNT1_I32_B64", "S_FF1_I32_B64", "S_FLBIT_I32_B64",
-    "V_BCNT_U32_B32", "S_BITSET0_B32", "IMAGE_LOAD_MIP", "V_XAD_U32", "V_ALIGNBIT_B32", "S_CMOVK_I32", "S_ABSDIFF_I32",
+    "V_BCNT_U32_B32", "S_BITSET0_B32", "IMAGE_LOAD_MIP", "V_XAD_U32", "V_ALIGNBIT_B32", "V_ALIGNBYTE_B32", "S_CMOVK_I32", "S_ABSDIFF_I32",
 ];
 
 impl Tx {
@@ -5516,13 +5535,20 @@ impl Tx {
             n if n.starts_with("BUFFER_ATOMIC_") => self.buffer_atomic(i)?,
             n if n.starts_with("IMAGE_ATOMIC_") => self.image_atomic(i)?,
             "IMAGE_LOAD_MIP" => self.image_load_store(i)?,
-            "V_XAD_U32" | "V_ALIGNBIT_B32" => {
+            "V_XAD_U32" | "V_ALIGNBIT_B32" | "V_ALIGNBYTE_B32" => {
                 let (a, b, c, d) = self.vop_srcs(i);
                 if i.bits(14, 11) != 0 {
                     return err(format!("{} with OP_SEL is not written yet", i.name));
                 }
+                if i.name == "V_ALIGNBYTE_B32" && (i.bits(10, 8) != 0 || i.bits(15, 15) != 0 || i.bits(63, 59) != 0) {
+                    return err(format!("{} with ABS/NEG/OMOD/clamp is not written yet", i.name));
+                }
                 let (x, y, z) = (self.u(a)?, self.u(b)?, self.u(c)?);
-                let e = if i.name == "V_XAD_U32" { format!("({x} ^ {y}) + {z}") } else { format!("uint(((uint64_t({x}) << 32) | uint64_t({y})) >> ({z} & 31u))") };
+                let e = match i.name {
+                    "V_XAD_U32" => format!("({x} ^ {y}) + {z}"),
+                    "V_ALIGNBYTE_B32" => format!("uint(((uint64_t({x}) << 32) | uint64_t({y})) >> (({z} & 3u) * 8u))"),
+                    _ => format!("uint(((uint64_t({x}) << 32) | uint64_t({y})) >> ({z} & 31u))"),
+                };
                 let v = self.vgpr(d);
                 self.line(format!("{v} = {e};"));
             }
