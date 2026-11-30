@@ -2358,7 +2358,8 @@ fn launch(list: *mut Header, launch: Launch) {
         let dsv_format = if p.depth.is_some() { depth.as_ref().map(|x| x.2).unwrap_or(0) } else { 0 };
         let pc_pso = pc_ready(&p, &targets, d.topology, dsv_format)?;
         let user = user_data(&d);
-        let bv = if indexed { base_vertex as u32 } else { 0 };
+        // A plain draw's start vertex reaches the console shader as the base vertex it adds itself, with the vertex index counted from 0.
+        let bv = if indexed { base_vertex as u32 } else if !mesh && start > 0 { start } else { 0 };
         let vs_c = constants(pc, &p.vs, &d, &user, bv, s).ok_or("a vertex shader resource could not be resolved")?;
         let ps_c = constants(pc, &p.ps, &d, &user, bv, s).ok_or("a pixel shader resource could not be resolved")?;
         let mut parts: Vec<(u64, u32)> = Vec::new();
@@ -2458,7 +2459,7 @@ fn launch(list: *mut Header, launch: Launch) {
                         }
                         Err(e) => crate::warn(format_args!("the PC list has no ID3D12GraphicsCommandList6 (DispatchMesh): {e}")),
                     },
-                    None => l.DrawInstanced(count, instances, start, start_instance),
+                    None => l.DrawInstanced(count, instances, if indexed { start } else { 0 }, start_instance),
                 }
                 if !mesh {
                     let notes = take_bind_notes();
