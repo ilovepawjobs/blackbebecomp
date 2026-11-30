@@ -510,3 +510,30 @@ fn translated_reductions_read_overwritten_mask_halves() {
         }
     }
 }
+
+#[test]
+fn translated_exec_reads_overwritten_mask_halves() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    for source in [4u32, 106] {
+        for threshold in [0u32, 40, 64] {
+            for high in [true, false] {
+                for replacement in [0u32, 1, u32::MAX] {
+                    let dest = source + u32::from(high);
+                    let words = [0x7E04_02FF, 777, 0xD4C1_0000 | source, 0x0200_0100 | ((128 + threshold) << 9), 0xBE80_03FF | (dest << 16), replacement, 0xBEFE_0400 | source, 0x7E04_0289, 0xBEFE_04C1, 0xBF81_0000];
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let code = bb_shader::decode::decode(&bytes).unwrap();
+                    let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], false, false).unwrap();
+                    let h = t.hlsl(0);
+                    let end = h.rfind('}').unwrap();
+                    let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}\n", &h[..end]);
+                    let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+                    let original = if threshold == 64 { u64::MAX } else { (1u64 << threshold) - 1 };
+                    let mask = if high { (replacement as u64) << 32 | (original & 0xffff_ffff) } else { (original & 0xffff_ffff_0000_0000) | replacement as u64 };
+                    for (lane, value) in output.iter().enumerate() {
+                        assert_eq!(value[0], if mask >> lane & 1 != 0 { 9 } else { 777 }, "source {source}, threshold {threshold}, high {high}, replacement {replacement:#x}, lane {lane}");
+                    }
+                }
+            }
+        }
+    }
+}

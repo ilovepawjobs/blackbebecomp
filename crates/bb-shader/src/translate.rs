@@ -2678,7 +2678,7 @@ impl Tx {
             Operand::Int(-1) => self.set_exec("true".into(), true, true),
             Operand::Int(0) => self.set_exec_f("false".into(), true, false, MaskFacts::none())?,
             Operand::Literal(0xFFFF_FFFF) if self.wave32 => self.set_exec("true".into(), true, true),
-            Operand::VccLo | Operand::Sgpr(_) if self.is_mask(src) => {
+            Operand::VccLo | Operand::Sgpr(_) if self.is_mask(src) && self.mask_in(&self.s, if let Operand::Sgpr(n) = src { n as usize } else { 106 }).is_some() => {
                 let id = match src {
                     Operand::VccLo => match self.s[106] {
                         S::Mask(id) => id,
@@ -2702,6 +2702,14 @@ impl Tx {
             o if self.exec_source_const(i).is_some() => {
                 let c = self.exec_source_const(i).unwrap_or(0);
                 self.exec_const(c, &format!("{o:?}"))?
+            }
+            Operand::VccLo | Operand::Sgpr(_) if !self.wave32 && self.stage == Stage::Compute => {
+                self.pc_lanes("EXEC set from scalar register halves")?;
+                let (lo, hi) = self.pair(src)?;
+                let value = format!("em{}", i.at);
+                self.line(format!("uint2 {value} = uint2({lo}, {hi});"));
+                let lane = self.console_lane();
+                self.set_exec_f(format!("((((({lane} < 32u) ? {value}.x : {value}.y) >> ({lane} & 31u)) & 1u) != 0u)"), false, false, MaskFacts::default())?;
             }
             Operand::Sgpr(n) => return err(format!("EXEC set from {:?} is not written yet", self.s[n as usize])),
             o => return err(format!("EXEC set from {o:?} is not written yet")),
