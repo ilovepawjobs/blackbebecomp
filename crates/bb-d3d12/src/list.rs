@@ -166,15 +166,20 @@ unsafe extern "system" fn get_type(this: *mut Header) -> u32 {
 unsafe extern "system" fn close(this: *mut Header) -> HRESULT {
     let s = unsafe { state(this) };
     let mut r = s.rec.lock().unwrap();
-    if r.barriers.error.is_some() {
-        return crate::E_INVALIDARG;
-    }
+    let invalid = r.barriers.error.is_some();
     if let Some(c) = r.current.take() {
         let mut open = std::mem::take(&mut r.open_queries);
         if let Err(e) = close_piece_with(&c, &mut open) {
             return e.code().0;
         }
-        r.push_piece(c);
+        if !invalid {
+            r.push_piece(c);
+        }
+    }
+    if invalid {
+        r.ops.clear();
+        r.barriers.resources.clear();
+        return crate::E_INVALIDARG;
     }
     if !r.barriers.resources.is_empty() {
         let resources = r.barriers.resources.clone();
@@ -189,14 +194,17 @@ unsafe extern "system" fn reset(this: *mut Header, allocator: *mut Header, _init
         return crate::E_INVALIDARG;
     }
     let (s, a) = unsafe { (state(this), crate::allocator::state(allocator).pc.clone()) };
-    let piece = new_piece(s.desc.list_type, &a);
     let mut r = s.rec.lock().unwrap();
+    if let Some(c) = r.current.take() {
+        let mut open = std::mem::take(&mut r.open_queries);
+        let _ = close_piece_with(&c, &mut open);
+    }
     r.ops.clear();
     r.open_queries.clear();
     r.barriers = Default::default();
+    r.current = new_piece(s.desc.list_type, &a);
     r.allocator = a;
     r.console_allocator = allocator as usize;
-    r.current = piece;
     if r.current.is_some() { S_OK } else { crate::E_FAIL }
 }
 
@@ -733,6 +741,38 @@ pub(crate) fn record_indirect(desc: ListDesc, pso: usize, draw: crate::draw::Dra
 
 #[cfg(test)]
 mod barrier_tests {
+    #[test]
+    #[ignore]
+    fn failed_barrier_close_releases_allocator_for_reset() {
+        use super::*;
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, S_OK);
+        let device = crate::device::device().unwrap();
+        let mut allocator = std::ptr::null_mut();
+        assert_eq!(unsafe { crate::allocator::create_command_allocator(device, 0, &slots::IID_D3D12_COMMAND_ALLOCATOR, &mut allocator) }, S_OK);
+        let allocator = allocator.cast::<Header>();
+        let mut list = std::ptr::null_mut();
+        let desc = ListDesc { list_type: 0, flags: 0, node_mask: 0, resource_barrier_batch_size: 0 };
+        assert_eq!(unsafe { create_command_list_x(device, &desc, allocator, std::ptr::null_mut(), &slots::IID_D3D12_GRAPHICS_COMMAND_LIST, &mut list) }, S_OK);
+        let list = list.cast::<Header>();
+        for _ in 0..3 {
+            crate::barriers::fail(list, "invalid barrier test".into());
+            assert_eq!(unsafe { close(list) }, crate::E_INVALIDARG);
+            {
+                let r = unsafe { state(list) }.rec.lock().unwrap();
+                assert!(r.current.is_none());
+                assert!(r.ops.is_empty());
+            }
+            assert_eq!(unsafe { reset(list, allocator, std::ptr::null_mut()) }, S_OK);
+            assert!(unsafe { state(list) }.rec.lock().unwrap().barriers.error.is_none());
+        }
+        assert_eq!(unsafe { close(list) }, S_OK);
+        assert_eq!(unsafe { reset(list, allocator, std::ptr::null_mut()) }, S_OK);
+        assert_eq!(unsafe { reset(list, allocator, std::ptr::null_mut()) }, S_OK);
+        assert_eq!(unsafe { close(list) }, S_OK);
+        crate::common::release(list);
+        crate::common::release(allocator);
+    }
+
     #[test]
     #[ignore]
     fn write_flags_preserve_literal_values_and_select_timestamps() {

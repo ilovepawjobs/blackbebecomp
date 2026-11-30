@@ -56,6 +56,27 @@ fn layout(layout: u32) -> Result<D3D12_BARRIER_LAYOUT, String> {
     }
 }
 
+fn validate_texture(b: &Texture) -> Result<(), String> {
+    validate_scope(b.sync_before, b.sync_after, b.access_before, b.access_after)?;
+    let before = layout(b.layout_before)?;
+    let after = layout(b.layout_after)?;
+    if b.flags & !1 != 0 {
+        return Err(format!("unsupported enhanced texture barrier flags {:#x}", b.flags));
+    }
+    if before != after {
+        if before == D3D12_BARRIER_LAYOUT_UNDEFINED && b.access_before != D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
+            return Err("an undefined previous layout requires no previous access".into());
+        }
+        if after == D3D12_BARRIER_LAYOUT_UNDEFINED && b.access_after != D3D12_BARRIER_ACCESS_NO_ACCESS.0 as u32 {
+            return Err("an undefined destination layout requires no subsequent access".into());
+        }
+    }
+    if b.flags & 1 != 0 && before != D3D12_BARRIER_LAYOUT_UNDEFINED {
+        return Err("texture discard requires an undefined previous layout".into());
+    }
+    Ok(())
+}
+
 fn subresources(range: D3D12_BARRIER_SUBRESOURCE_RANGE, mips: u32, arrays: u32, planes: u32) -> Result<Vec<u32>, String> {
     let total = mips.checked_mul(arrays).and_then(|n| n.checked_mul(planes)).ok_or("subresource count overflows")?;
     if range.NumMipLevels == 0 {
@@ -103,12 +124,8 @@ pub unsafe fn record(list: *mut Header, count: u32, groups: *const Group) -> Res
             }
             1 => {
                 for b in unsafe { std::slice::from_raw_parts(group.barriers.cast::<Texture>(), group.count as usize) } {
-                    validate_scope(b.sync_before, b.sync_after, b.access_before, b.access_after)?;
+                    validate_texture(b).map_err(|error| format!("{error}; resource {:p}, layouts {:#x}->{:#x}, access {:#x}->{:#x}, sync {:#x}->{:#x}, flags {:#x}", b.resource, b.layout_before, b.layout_after, b.access_before, b.access_after, b.sync_before, b.sync_after, b.flags))?;
                     let before = layout(b.layout_before)?;
-                    layout(b.layout_after)?;
-                    if b.layout_after == u32::MAX || b.flags & !1 != 0 {
-                        return Err("invalid enhanced texture barrier layout or flags".into());
-                    }
                     let r = resource(b.resource)?;
                     emit(list, std::slice::from_ref(&r), |c| {
                         let d = unsafe { r.GetDesc() };
@@ -219,6 +236,28 @@ mod tests {
     }
 
     #[test]
+    fn undefined_layouts_support_memory_barriers_and_resource_retirement() {
+        let mut b = Texture { sync_before: 0x40, sync_after: 0x80, access_before: 8, access_after: 0x80, layout_before: u32::MAX, layout_after: u32::MAX, resource: std::ptr::null_mut(), subresources: Default::default(), flags: 0 };
+        assert!(validate_texture(&b).is_ok());
+        b.layout_before = 2;
+        assert!(validate_texture(&b).is_err());
+        b.access_after = 0x8000_0000;
+        assert!(validate_texture(&b).is_ok());
+        b.layout_before = u32::MAX;
+        b.layout_after = 6;
+        assert!(validate_texture(&b).is_err());
+        b.access_before = 0x8000_0000;
+        b.access_after = 0x80;
+        b.flags = 1;
+        assert!(validate_texture(&b).is_ok());
+        b.layout_before = 0;
+        assert!(validate_texture(&b).is_err());
+        b.layout_before = u32::MAX;
+        b.flags = 2;
+        assert!(validate_texture(&b).is_err());
+    }
+
+    #[test]
     #[ignore]
     fn enhanced_texture_range_preserves_mip_contents() {
         use super::super::gpu_tests::*;
@@ -247,6 +286,11 @@ mod tests {
             let global = D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING, SyncAfter: D3D12_BARRIER_SYNC_COPY, AccessBefore: D3D12_BARRIER_ACCESS_SHADER_RESOURCE, AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE };
             let groups = [Group { kind: 1, count: 1, barriers: &barrier as *const _ as *const _ }, Group { kind: 0, count: 1, barriers: &global as *const _ as *const _ }];
             unsafe { super::record(list, groups.len() as u32, groups.as_ptr()) }.unwrap();
+            let memory = Texture { layout_before: u32::MAX, layout_after: u32::MAX, sync_before: 0x80, sync_after: 0x200, access_before: 0x80, access_after: 0x800, ..barrier };
+            let retire = Texture { layout_before: 7, layout_after: u32::MAX, sync_before: 0x200, sync_after: 0, access_before: 0x800, access_after: 0x8000_0000, ..barrier };
+            let barriers = [memory, retire];
+            let group = Group { kind: 1, count: barriers.len() as u32, barriers: barriers.as_ptr().cast() };
+            unsafe { super::record(list, 1, &group) }.unwrap();
             copy_texture(list, &texture, &output, footprint, 1);
         });
         execute(&device, ops);
