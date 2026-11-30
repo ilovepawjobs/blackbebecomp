@@ -253,6 +253,7 @@ impl Tx {
         if self.depth == 0 && self.ngg.alloc_pending && self.mesh_wave_level() {
             let n = self.numthreads[0];
             self.line("GroupMemoryBarrierWithGroupSync();".into());
+            self.ngg.lds_written = false;
             self.line(format!("bb_nv = min(bb_alloc & 0x3FFu, {n}u);"));
             self.line(format!("bb_np = min((bb_alloc >> 12) & 0x7FFu, {n}u);"));
             self.line("SetMeshOutputCounts(bb_nv, bb_np);".into());
@@ -275,7 +276,15 @@ impl Tx {
         if !write && !read {
             return err(format!("{name} is not written yet"));
         }
+        if matches!(name, "DS_WRITE_B8" | "DS_WRITE_B16") {
+            let bits = if name == "DS_WRITE_B8" { 8 } else { 16 };
+            let v = self.vgpr(d0);
+            self.line(format!("bb_lds_stn({a} + {o16}u, {v}, {bits}u);"));
+            self.ngg.lds_written = true;
+            return Ok(());
+        }
         let mut parts: Vec<(u32, u32)> = Vec::new();
+        let read_bits = match name { "DS_READ_U8" | "DS_READ_I8" => 8, "DS_READ_U16" | "DS_READ_I16" => 16, _ => 32 };
         let words = |n: &str| -> u32 { if n.ends_with("B128") { 4 } else if n.ends_with("B96") { 3 } else if n.ends_with("B64") { 2 } else { 1 } };
         let body = name.trim_start_matches("DS_WRITE").trim_start_matches("DS_READ");
         match body {
@@ -298,6 +307,7 @@ impl Tx {
                     }
                 }
             }
+            "_U8" | "_I8" | "_U16" | "_I16" if read => parts.push((o16, vdst)),
             _ => return err(format!("{name} is not written yet")),
         }
         self.line(format!("uint {t} = {a};"));
@@ -311,7 +321,14 @@ impl Tx {
             if self.ngg.lds_written {
                 return err("an LDS read after an LDS write with no barrier between (ordering inside one console wave) is not written yet".into());
             }
-            let loaded: Vec<String> = parts.iter().map(|(off, _)| format!("bb_lds_ld({t} + {off}u)")).collect();
+            let loaded: Vec<String> = parts.iter().map(|(off, _)| {
+                if read_bits == 32 {
+                    format!("bb_lds_ld({t} + {off}u)")
+                } else {
+                    let value = format!("bb_lds_ldn({t} + {off}u, {read_bits}u)");
+                    if matches!(name, "DS_READ_I8" | "DS_READ_I16") { format!("uint(int({value} << {}u) >> {}u)", 32 - read_bits, 32 - read_bits) } else { value }
+                }
+            }).collect();
             let names: Vec<String> = (0..parts.len()).map(|k| format!("{t}_{k}")).collect();
             for (n, l) in names.iter().zip(&loaded) {
                 self.line(format!("uint {n} = {l};"));
@@ -675,6 +692,12 @@ impl Translation {
         let _ = writeln!(h, "groupshared uint bb_h36_x[{}];", n.div_ceil(64).max(1));
         let _ = writeln!(h, "uint bb_lds_ld(uint a) {{ return a < {}u ? bb_lds[a >> 2] : 0u; }}", info.lds);
         let _ = writeln!(h, "void bb_lds_st(uint a, uint v) {{ if (a < {}u) bb_lds[a >> 2] = v; }}", info.lds);
+        if self.body.contains("bb_lds_ldn(") {
+            let _ = writeln!(h, "uint bb_lds_ldn(uint a, uint n) {{ return a < {}u && (a & (n / 8u - 1u)) == 0u ? (bb_lds[a >> 2] >> ((a & 3u) * 8u)) & ((1u << n) - 1u) : 0u; }}", info.lds);
+        }
+        if self.body.contains("bb_lds_stn(") {
+            let _ = writeln!(h, "void bb_lds_stn(uint a, uint v, uint n) {{ if (a >= {}u || (a & (n / 8u - 1u)) != 0u) return; uint s = (a & 3u) * 8u, m = ((1u << n) - 1u) << s, o = bb_lds[a >> 2]; [loop] for (;;) {{ uint p; InterlockedCompareExchange(bb_lds[a >> 2], o, (o & ~m) | ((v << s) & m), p); if (p == o) break; o = p; }} }}", info.lds);
+        }
         let clip: Vec<usize> = (0..4).filter(|k| info.clip >> k & 1 == 1).collect();
         let cull: Vec<usize> = (0..4).filter(|k| info.cull >> k & 1 == 1).collect();
         let extra = m.pos1 && !(clip.is_empty() && cull.is_empty());

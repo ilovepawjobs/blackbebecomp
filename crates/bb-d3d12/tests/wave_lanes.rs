@@ -592,3 +592,70 @@ fn translated_float_to_integer_conversions_saturate() {
         }
     }
 }
+
+fn mesh_readback(mut h: String, capture: &str) -> String {
+    let a = h.find("[outputtopology(").unwrap();
+    let b = a + h[a..].find('\n').unwrap() + 1;
+    h.replace_range(a..b, "");
+    let a = h.find("void main(").unwrap();
+    let b = a + h[a..].find(") {").unwrap() + 3;
+    h.replace_range(a..b, "void main(uint3 bb_gid : SV_GroupID, uint bb_gidx : SV_GroupIndex) {");
+    h = h.replace("SetMeshOutputCounts(bb_nv, bb_np);", "").replace("(bb_gid.x + bb_base_vertex)", "bb_gid.x");
+    h.truncate(h.find("    if (bb_wv && bb_gidx < bb_nv) {").unwrap());
+    format!("RWByteAddressBuffer o : register(u0);\n{h}    o.Store4(bb_gidx * 16u, {capture});\n}}\n")
+}
+
+#[test]
+fn translated_mesh_narrow_lds_preserves_packed_values() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    let words = [0xd7650000u32, 0x020100c1, 0xd7660000, 0x020200c1, 0x34020081, 0x4a0400ff, 0x00008000, 0xd87c0000, 0x00000201, 0xbf8a0000, 0xd8f00000, 0x04000001, 0xd8ec0000, 0x05000001, 0xd8e80001, 0x06000001, 0xd8e40001, 0x07000001, 0x4a0200ff, 0x00000080, 0x4a0400ff, 0x00000080, 0xd8780000, 0x00000201, 0xbf8a0000, 0xd8e80000, 0x08000001, 0xd8e40000, 0x09000001, 0xb07c0000, 0xbf900009, 0xbf810000];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code = bb_shader::decode::decode(&bytes).unwrap();
+    let info = bb_shader::translate::MeshInfo { group: 64, lds: 512, topology: 2, ..Default::default() };
+    let t = bb_shader::translate::translate_mesh(&code, &[], &info).unwrap();
+    for halfwords in [true, false] {
+        let h = mesh_readback(t.hlsl_mesh_depth().unwrap(), if halfwords { "uint4(v4, v5, v6, v7)" } else { "uint4(v8, v9, 0u, 0u)" });
+        let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated mesh LDS body executes");
+        for (lane, value) in output.iter().enumerate() {
+            let lane = lane as u32;
+            let expected = if halfwords { [0x8000 + lane, 0xffff_8000 + lane, 128, 0xffff_ff80] } else { [128 + lane, 0xffff_ff80 + lane, 0, 0] };
+            assert_eq!(*value, expected, "halfwords {halfwords}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn translated_native_mesh_outputs_match_source() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    let base = std::env::var("BLACKBEBE_ACO_PSO").expect("BLACKBEBE_ACO_PSO");
+    let code = std::fs::read(format!("{base}-mesh-mask15.gs.bin")).unwrap();
+    let packet = std::fs::read(format!("{base}-mesh-mask15.packet.bin")).unwrap();
+    let meta = std::fs::read(format!("{base}-mesh-mask15.gs.meta.bin")).unwrap();
+    let words: Vec<u32> = packet.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect();
+    let info = bb_shader::translate::MeshInfo::from_packet(&words).unwrap();
+    let ins = bb_shader::decode::decode(&code).unwrap();
+    let t = bb_shader::translate::translate_mesh(&ins, &bb_shader::translate::user_layout(&meta), &info).unwrap();
+    for positions in [true, false] {
+        let capture = if positions { "asuint(bb_o_pos)" } else { "uint4(bb_o_prim, (bb_wv ? 1u : 0u) | (bb_wp ? 2u : 0u), bb_nv, bb_np)" };
+        let h = mesh_readback(t.hlsl_mesh_depth().unwrap(), capture);
+        let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("native mesh body executes");
+        for (lane, value) in output.iter().enumerate() {
+            let expected = if positions {
+                match lane {
+                    0 => [(-1.0f32).to_bits(), (-1.0f32).to_bits(), 0, 1.0f32.to_bits()],
+                    1 => [1.0f32.to_bits(), (-1.0f32).to_bits(), 0, 1.0f32.to_bits()],
+                    2 => [0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()],
+                    _ => [0, 0, 0, 1.0f32.to_bits()],
+                }
+            } else {
+                match lane {
+                    0 => [1 << 10 | 2 << 20, 3, 3, 1],
+                    1 | 2 => [0, 1, 3, 1],
+                    _ => [0, 0, 3, 1],
+                }
+            };
+            assert_eq!(*value, expected, "positions {positions}, lane {lane}");
+        }
+    }
+}
