@@ -1,16 +1,17 @@
-# Scarlett graphics reference generation
+# Graphics reference generation
 
-This tool compiles the included procedural vertex, pixel and mesh shaders with Scarlett `xdxc.exe`, then calls the original `AcoOfflineSerializePipelineStateXEx`. It saves native GPU ISA, stage metadata and PSO packets. It also exports a corpus in the format consumed by `bb-shader`'s existing batch translator.
+This tool compiles the included procedural vertex, pixel and mesh shaders with the platform `xdxc.exe`, then calls the original `AcoOfflineSerializePipelineStateXEx`. It saves native GPU ISA, stage metadata and PSO packets. It also exports a corpus in the format consumed by `bb-shader`'s existing batch translator.
 
 The current matrix contains 160 PSOs: all 16 color write masks for VS/PS and mesh/PS, plus all 16 masks independently applied to each of eight render targets. It exercises both measured packet layouts. It does not reconstruct title HLSL, replace title shaders, or establish rendered correctness.
 
 ## Generate
 
-The tested environment is Linux, MinGW-w64, Proton and GDKX 10.0.26100.9661. `--sdk` points to the extracted **Microsoft GDK** directory containing `261000` and `bin`. Use a dedicated test compatibility directory, and an empty output directory outside the checkout.
+The tested environment is Linux, MinGW-w64 and Proton. `--compiler` points to the platform shader compiler, and `--include` to its matching graphics headers. Use a dedicated test compatibility directory, and an empty output directory outside the checkout.
 
 ```sh
 python3 tools/graphics-reference/generate.py \
-  --sdk '/path/to/Microsoft GDK' \
+  --compiler /path/to/platform/bin/xdxc.exe \
+  --include /path/to/platform/include \
   --proton '/path/to/Proton/proton' \
   --prefix /path/to/test-compatdata \
   --steam /path/to/SteamLibrary \
@@ -19,7 +20,7 @@ python3 tools/graphics-reference/generate.py \
 
 `manifest.json` records every case, compiler command, source hash, SDK header hash, compiler/DLL hash and generated binary hash. The tool fails if compilation or native serialization fails. Generated outputs and SDK files are not checked in.
 
-Graphics ACGS cooking and graphics PSO serialization are separate operations. For the tested SDK, standalone ACGS contains cooked NIR; the serializer links stages and produces the executable ISA. This tool obtains ISA from the documented serializer output rather than interpreting ACGS as compute ACCC or as raw instructions.
+Graphics ACGS cooking and graphics PSO serialization are separate operations. For the tested compiler, standalone ACGS contains cooked NIR; the serializer links stages and produces the executable ISA. This tool obtains ISA from the documented serializer output rather than interpreting ACGS as compute ACCC or as raw instructions.
 
 ## Compare the production decoder
 
@@ -29,10 +30,10 @@ Build the current Windows unit tests:
 cargo test -p bb-d3d12 --target x86_64-pc-windows-gnu --lib --no-run
 ```
 
-Run the emitted `bb_d3d12-*.exe` through the dedicated Proton prefix with `BLACKBEBE_ACO_PSO` set to the Windows path of the output's `aco-pso` basename and `BLACKBEBE_DXC_DIR` set to the SDK's `bin` directory:
+Run the emitted `bb_d3d12-*.exe` through the dedicated Proton prefix with `BLACKBEBE_GRAPHICS_REFERENCE` set to the Windows path of the output's `aco-pso` basename and `BLACKBEBE_DXC_DIR` set to the host DXC directory:
 
 ```text
-bb_d3d12-<hash>.exe native_aco --include-ignored --nocapture
+bb_d3d12-<hash>.exe serialized_ --include-ignored --nocapture
 ```
 
 The tests compare all 1,280 target masks against native inputs and feed the native VS/PS and mesh/PS packets, ISA and metadata through deserialization, translation and DXC compilation. They do not launch the title or render an image.
@@ -51,5 +52,5 @@ The corpus harness reports translation and compilation failures without making t
 - `d3d12_xs.h`: serialized stage/output structures, Xbox MS stream type 24, and color write bits.
 - `d3dx12_xs.h`: pointer-aligned pipeline stream subobjects.
 - Microsoft's `Graphics/HlslCompile/MyAcoCompiler` sample: offline graphics serialization followed by runtime deserialization of separate packets, ISA and metadata.
-- GDK `D3D12_RENDER_TARGET_BLEND_DESC`: the write mask controls writable color components. Its Markdown enum page displays `ALL=0`, while the SDK header defines the OR of RGBA bits (15); native output agrees with the header.
+- `D3D12_RENDER_TARGET_BLEND_DESC`: the write mask controls writable color components. Its Markdown enum page displays `ALL=0`, while the SDK header defines the OR of RGBA bits (15); native output agrees with the header.
 - AMD PAL `CB_TARGET_MASK`: eight four-bit target enables. Native comparisons locate this field at packet dword 51 for VS/PS and dword 72 for the measured mesh layout.

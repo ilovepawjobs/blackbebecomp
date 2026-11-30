@@ -1087,9 +1087,9 @@ mod tests {
 
     #[test]
     #[ignore]
-    fn texture_descriptors_match_native_gdk_views() {
+    fn texture_descriptors_match_reference_views() {
         use crate::descriptors::ViewDesc;
-        let path = std::env::var("BLACKBEBE_DESCRIPTOR_CASES").expect("native GDK descriptor cases");
+        let path = std::env::var("BLACKBEBE_DESCRIPTOR_CASES").expect("reference descriptor cases");
         let cases = std::fs::read_to_string(path).unwrap();
         let mut count = 0;
         let mut mismatches = Vec::new();
@@ -1121,12 +1121,12 @@ mod tests {
             assert_eq!(&words.known[..6], &[u32::MAX; 6], "native case {count}");
             for word in 0..8 {
                 if (words.w[word] ^ f[15 + word]) & words.known[word] != 0 {
-                    mismatches.push(format!("case {count} format {} dimension {} view {} kind {} mip {} word {word}: host {:08x}, GDK {:08x}, known {:08x}", f[5], f[0], f[7], f[6], f[9], words.w[word], f[15 + word], words.known[word]));
+                    mismatches.push(format!("case {count} format {} dimension {} view {} kind {} mip {} word {word}: host {:08x}, reference {:08x}, known {:08x}", f[5], f[0], f[7], f[6], f[9], words.w[word], f[15 + word], words.known[word]));
                 }
             }
             count += 1;
         }
-        println!("native GDK cases: {count}, mismatching words: {}", mismatches.len());
+        println!("reference cases: {count}, mismatching words: {}", mismatches.len());
         assert!(count >= 120);
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     }

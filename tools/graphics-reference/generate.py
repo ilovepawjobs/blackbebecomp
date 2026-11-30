@@ -16,8 +16,9 @@ def windows_path(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Generate native Scarlett ACO graphics reference fixtures")
-    parser.add_argument("--sdk", type=Path, required=True)
+    parser = argparse.ArgumentParser(description="Generate native graphics reference fixtures")
+    parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--include", type=Path, required=True)
     parser.add_argument("--proton", type=Path, required=True)
     parser.add_argument("--prefix", type=Path, required=True)
     parser.add_argument("--steam", type=Path, required=True)
@@ -26,10 +27,9 @@ def main():
     args = parser.parse_args()
     source = Path(__file__).resolve().parent
     output = args.output.resolve()
-    sdk = args.sdk.resolve()
-    include = sdk / "261000/GXDK/gameKit/Include/Scarlett"
-    binaries = sdk / "261000/GXDK/bin/Scarlett"
-    compiler = binaries / "xdxc.exe"
+    include = args.include.resolve()
+    compiler = args.compiler.resolve()
+    binaries = compiler.parent
     library = binaries / "aco_xbox.dll"
     headers = [include / name for name in ["aco_xbox.h", "d3d12_xs.h", "d3dx12_xs.h"]]
     for path in [compiler, library, *headers, args.proton]:
@@ -87,7 +87,7 @@ def main():
     }
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"Generated {len(cases)} native PSO cases in {output}")
-    print(f"BLACKBEBE_ACO_PSO={windows_path(output / 'aco-pso')}")
+    print(f"BLACKBEBE_GRAPHICS_REFERENCE={windows_path(output / 'aco-pso')}")
 
 
 if __name__ == "__main__":

@@ -628,7 +628,7 @@ fn translated_mesh_narrow_lds_preserves_packed_values() {
 #[ignore]
 fn translated_native_mesh_outputs_match_source() {
     let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
-    let base = std::env::var("BLACKBEBE_ACO_PSO").expect("BLACKBEBE_ACO_PSO");
+    let base = std::env::var("BLACKBEBE_GRAPHICS_REFERENCE").expect("BLACKBEBE_GRAPHICS_REFERENCE");
     let code = std::fs::read(format!("{base}-mesh-mask15.gs.bin")).unwrap();
     let packet = std::fs::read(format!("{base}-mesh-mask15.packet.bin")).unwrap();
     let meta = std::fs::read(format!("{base}-mesh-mask15.gs.meta.bin")).unwrap();

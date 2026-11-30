@@ -3983,8 +3983,8 @@ fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::
 #[cfg(test)]
 #[test]
 #[ignore]
-fn native_aco_color_write_masks_match() {
-    let base = std::env::var("BLACKBEBE_ACO_PSO").expect("BLACKBEBE_ACO_PSO");
+fn serialized_color_write_masks_match_reference() {
+    let base = std::env::var("BLACKBEBE_GRAPHICS_REFERENCE").expect("BLACKBEBE_GRAPHICS_REFERENCE");
     for mesh in [false, true] {
         for mask in 0..16u8 {
             let kind = if mesh { "-mesh" } else { "" };
@@ -4009,8 +4009,8 @@ fn native_aco_color_write_masks_match() {
 #[cfg(test)]
 #[test]
 #[ignore]
-fn native_aco_graphics_pipeline_translates() {
-    let input = std::env::var("BLACKBEBE_ACO_PSO").expect("BLACKBEBE_ACO_PSO");
+fn serialized_graphics_pipeline_translates() {
+    let input = std::env::var("BLACKBEBE_GRAPHICS_REFERENCE").expect("BLACKBEBE_GRAPHICS_REFERENCE");
     for (base, mesh) in [(input.clone(), false), (format!("{input}-mesh-mask15"), true)] {
         let read = |name: &str| std::fs::read(format!("{base}.{name}.bin")).unwrap();
         let packet = read("packet");
@@ -4029,7 +4029,7 @@ fn native_aco_graphics_pipeline_translates() {
         crate::dxc::WAIT_FULLY.with(|wait| wait.set(true));
         let pipeline = build(pso as usize);
         unsafe { crate::object::unkeep(pso.cast()) };
-        let pipeline = pipeline.unwrap_or_else(|e| panic!("native ACO pipeline: {e}"));
+        let pipeline = pipeline.unwrap_or_else(|e| panic!("reference pipeline: {e}"));
         assert!(!pipeline.vs_dxil.is_empty() && !pipeline.ps_dxil.is_empty());
         assert!(pipeline.vs.resources.is_empty() && pipeline.ps.resources.is_empty());
         assert_eq!(pipeline.depth.unwrap().DepthEnable.0, 0);
