@@ -2489,7 +2489,7 @@ fn launch(list: *mut Header, launch: Launch) {
                         }
                         Err(e) => crate::warn(format_args!("the PC list has no ID3D12GraphicsCommandList6 (DispatchMesh): {e}")),
                     },
-                    None => l.DrawInstanced(count, instances, start, start_instance),
+                    None => l.DrawInstanced(count, instances, 0, start_instance),
                 }
                 if !mesh {
                     let notes = take_bind_notes();

@@ -62,6 +62,8 @@ fn hash(seed: u64, parts: &[&[u8]]) -> u64 {
 
 const MAGIC: &[u8; 8] = b"BBDXIL1\0";
 
+mod cache;
+
 pub static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -143,22 +145,6 @@ fn pool() -> &'static Pool {
     })
 }
 
-fn write_cache(file: &std::path::Path, source: &str, dxil: &[u8]) -> bool {
-    let mut b = Vec::with_capacity(16 + source.len() + dxil.len());
-    b.extend_from_slice(MAGIC);
-    b.extend_from_slice(&(source.len() as u64).to_le_bytes());
-    b.extend_from_slice(source.as_bytes());
-    b.extend_from_slice(dxil);
-    let tmp = file.with_extension(format!("tmp{}_{:?}", std::process::id(), std::thread::current().id()));
-    if std::fs::write(&tmp, &b).is_ok() {
-        if std::fs::rename(&tmp, file).is_ok() {
-            return true;
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
-    false
-}
-
 fn run_job(job: Job) {
     let t = std::time::Instant::now();
     let r = compile_now(&job.source, &job.profile);
@@ -174,7 +160,7 @@ fn run_job(job: Job) {
         ));
     }
     let wrote_disk = match (&r, &job.file) {
-        (Ok(d), Some(f)) => write_cache(f, &job.source, d),
+        (Ok(d), Some(f)) => cache::write(f, &job.source, d),
         _ => false,
     };
     let should_evict = wrote_disk || r.is_err();

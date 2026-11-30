@@ -1,6 +1,6 @@
 
 use crate::opus;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;
 
 const S_OK: i32 = 0;
@@ -61,7 +61,25 @@ struct Client {
 
 unsafe impl Send for Client {}
 
-static CLIENTS: Mutex<Vec<Option<Client>>> = Mutex::new(Vec::new());
+struct ClientRegistry {
+    clients: BTreeMap<usize, Client>,
+    last_handle: usize,
+}
+
+impl ClientRegistry {
+    const fn new() -> Self {
+        Self { clients: BTreeMap::new(), last_handle: 0 }
+    }
+
+    fn insert(&mut self, client: Client) -> Result<usize, Client> {
+        let Some(handle) = self.last_handle.checked_add(1) else { return Err(client) };
+        self.clients.insert(handle, client);
+        self.last_handle = handle;
+        Ok(handle)
+    }
+}
+
+static CLIENTS: Mutex<ClientRegistry> = Mutex::new(ClientRegistry::new());
 
 fn read_u32(p: *const u8, at: usize) -> u32 {
     unsafe { (p.add(at) as *const u32).read_unaligned() }
@@ -113,8 +131,13 @@ pub unsafe extern "system" fn XApuConnect(params: *const ConnectInput, data: *mu
         completed: 0,
     };
     let mut clients = CLIENTS.lock().unwrap();
-    clients.push(Some(client));
-    let id = clients.len();
+    let id = match clients.insert(client) {
+        Ok(id) => id,
+        Err(client) => {
+            unsafe { std::alloc::dealloc(client.base, layout) };
+            return E_OUTOFMEMORY;
+        }
+    };
     let kind = ["", "DecodeOpus", "DecodeConvertOpus", "ConvertPCM"][p.process_type as usize];
     eprintln!(
         "xapu: XApuConnect({kind}, {} streams, {} commands each, {} bytes, options {:#x}) -> client {id}",
@@ -245,7 +268,7 @@ pub unsafe extern "system" fn XApuEnqueueCommand(handle: usize, command: *const 
         return E_INVALIDARG;
     }
     let mut clients = CLIENTS.lock().unwrap();
-    let Some(c) = clients.get_mut(handle.wrapping_sub(1)).and_then(|c| c.as_mut()) else { return E_INVALIDARG };
+    let Some(c) = clients.clients.get_mut(&handle) else { return E_INVALIDARG };
     let kind = read_u32(command, 0);
     let index = read_u32(command, 4) as usize;
     if !(ACTIVATE..=RESET).contains(&kind) {
@@ -269,7 +292,7 @@ pub unsafe extern "system" fn XApuEnqueueCommand(handle: usize, command: *const 
 
 pub unsafe extern "system" fn XApuGetResultCount(handle: usize, total: *mut u32) -> u32 {
     let clients = CLIENTS.lock().unwrap();
-    let Some(c) = clients.get(handle.wrapping_sub(1)).and_then(|c| c.as_ref()) else { return 0 };
+    let Some(c) = clients.clients.get(&handle) else { return 0 };
     if !total.is_null() {
         unsafe { total.write(c.completed + c.results.len() as u32) };
     }
@@ -281,7 +304,7 @@ pub unsafe extern "system" fn XApuDequeueResult(handle: usize, out: *mut u8) -> 
         return E_INVALIDARG;
     }
     let mut clients = CLIENTS.lock().unwrap();
-    let Some(c) = clients.get_mut(handle.wrapping_sub(1)).and_then(|c| c.as_mut()) else { return E_INVALIDARG };
+    let Some(c) = clients.clients.get_mut(&handle) else { return E_INVALIDARG };
     let Some(r) = c.results.pop_front() else { return XAPU_E_PENDING_RESULTS };
     let index = u32::from_le_bytes(r[4..8].try_into().unwrap()) as usize;
     if let Some(s) = c.streams.get_mut(index) {
@@ -294,7 +317,7 @@ pub unsafe extern "system" fn XApuDequeueResult(handle: usize, out: *mut u8) -> 
 
 pub unsafe extern "system" fn XApuDisconnect(handle: usize) -> i32 {
     let mut clients = CLIENTS.lock().unwrap();
-    let Some(c) = clients.get_mut(handle.wrapping_sub(1)).and_then(|c| c.take()) else { return E_INVALIDARG };
+    let Some(c) = clients.clients.remove(&handle) else { return E_INVALIDARG };
     let pending = !c.results.is_empty();
     unsafe { std::alloc::dealloc(c.base, std::alloc::Layout::from_size_align_unchecked(c.base_len, 16)) };
     if pending { XAPU_E_PENDING_RESULTS } else { S_OK }
@@ -314,6 +337,48 @@ pub fn export(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registry_client() -> Client {
+        Client {
+            process: CONVERT_PCM, queued_per_stream: 1, streams: Vec::new(), decoders: Vec::new(), options: 0,
+            results: VecDeque::new(), base: std::ptr::null_mut(), base_len: 0, submitted: 0, completed: 0,
+        }
+    }
+
+    #[test]
+    fn registry_removes_disconnected_records_without_reusing_handles() {
+        let mut registry = ClientRegistry::new();
+        let active = registry.insert(registry_client()).ok().unwrap();
+        let baseline = registry.clients.len();
+        let mut previous = active;
+        for _ in 0..4096 {
+            let handle = registry.insert(registry_client()).ok().unwrap();
+            assert!(handle > previous);
+            assert_eq!(registry.clients.len(), baseline + 1);
+            assert!(registry.clients.remove(&handle).is_some());
+            assert_eq!(registry.clients.len(), baseline);
+            assert!(registry.clients.contains_key(&active));
+            previous = handle;
+        }
+        registry.clients.remove(&active);
+        assert!(registry.clients.is_empty());
+        assert!(registry.insert(registry_client()).ok().unwrap() > previous);
+    }
+
+    #[test]
+    fn registry_handle_exhaustion_does_not_wrap_or_remove_live_clients() {
+        let mut registry = ClientRegistry::new();
+        registry.last_handle = usize::MAX - 1;
+        let handle = registry.insert(registry_client()).ok().unwrap();
+        assert_eq!(handle, usize::MAX);
+        assert!(registry.insert(registry_client()).is_err());
+        assert_eq!(registry.clients.len(), 1);
+        assert!(registry.clients.contains_key(&handle));
+        registry.clients.remove(&handle);
+        assert!(registry.insert(registry_client()).is_err());
+        assert!(registry.clients.is_empty());
+        assert_eq!(registry.last_handle, usize::MAX);
+    }
 
     struct PcmClient(usize);
 
