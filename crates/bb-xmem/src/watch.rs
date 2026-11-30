@@ -87,7 +87,7 @@ static MODE: AtomicU8 = AtomicU8::new(0);
 pub fn enabled() -> bool {
     match MODE.load(Relaxed) {
         0 => {
-            let on = std::env::var_os("BLACKBEBE_WRITE_WATCH").is_some_and(|v| v == "1");
+            let on = !std::env::var_os("BLACKBEBE_WRITE_WATCH").is_some_and(|v| v == "0");
             MODE.store(if on { 2 } else { 1 }, Relaxed);
             on
         }

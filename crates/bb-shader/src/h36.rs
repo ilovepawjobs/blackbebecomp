@@ -15,7 +15,7 @@ pub(super) fn watch() -> Option<usize> {
 
 pub(super) fn mbcnt_on() -> bool {
     static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    MBCNT.with(|o| o.get()) || *ENV.get_or_init(|| std::env::var("BLACKBEBE_H36_MBCNT").as_deref() == Ok("1"))
+    MBCNT.with(|o| o.get()) || *ENV.get_or_init(|| std::env::var("BLACKBEBE_H36_MBCNT").as_deref() != Ok("0"))
 }
 
 #[cfg(test)]

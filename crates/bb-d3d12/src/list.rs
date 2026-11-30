@@ -102,6 +102,7 @@ fn new_piece(list_type: u32, allocator: &ID3D12CommandAllocator) -> Option<ID3D1
     let r: windows::core::Result<ID3D12GraphicsCommandList> = unsafe { crate::device::state(device).pc.CreateCommandList(0, crate::queue::pc_type(list_type), allocator, None) };
     match r {
         Ok(l) => {
+            crate::sched::piece_new(windows::core::Interface::as_raw(&l) as usize);
             if crate::diagnose::dred_on() {
                 let n = crate::diagnose::new_piece(windows::core::Interface::as_raw(&l) as usize);
                 let _ = unsafe { l.SetName(&windows::core::HSTRING::from(format!("bb-piece-{n}"))) };

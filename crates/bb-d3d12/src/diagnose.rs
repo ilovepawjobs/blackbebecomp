@@ -160,6 +160,7 @@ pub fn new_piece(list: usize) -> u64 {
 }
 
 pub fn piece_record(list: usize, compute: bool, pso: usize, bindings: String) {
+    crate::sched::piece_op(list, compute, pso);
     removed_in_operation(compute, pso, &bindings);
     if !dred_on() {
         return;

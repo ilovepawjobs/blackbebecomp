@@ -190,7 +190,7 @@ mod tests {
         ]);
         let ins = crate::decode::decode(&code).unwrap();
         let h = translate_compute_wave(&ins, 138, [64, 1, 1], false, false).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
-        assert!(h.contains("v3 = (v3 & 0xFFFF0000u) | (f32tof16(bb_fma16(f16tof32(v1 & 0xFFFFu), f16tof32(v2 & 0xFFFFu), f16tof32(v3 & 0xFFFFu))) & 0xFFFFu);"), "{h}");
+        assert!(h.contains("v3 = (v3 & 0xFFFF0000u) | bb_f16_rne(bb_fma16(f16tof32(v1 & 0xFFFFu), f16tof32(v2 & 0xFFFFu), f16tof32(v3 & 0xFFFFu)));"), "{h}");
         assert!(h.contains("bb_fma16(f16tof32(v0 >> 16), f16tof32(v1 >> 16), f16tof32(v2 >> 16))"), "{h}");
         assert!(h.contains("float bb_fma16(float a, float b, float c)"), "{h}");
         dxc(&h, "fma16");

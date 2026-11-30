@@ -93,6 +93,9 @@ pub fn presented(n: u64) {
         ));
         if n % 300 == 0 {
             crate::overlay::log_memory(n);
+            crate::memcensus::at_frame(n);
+            crate::bigalloc::report(n);
+            crate::draw::memo_report(n);
         }
     }
 }

@@ -84,7 +84,7 @@ impl Tx {
         true
     }
 
-    fn h34_in_quads(&self, e: u32, a: u32, depth: u32) -> bool {
+    pub(super) fn h34_in_quads(&self, e: u32, a: u32, depth: u32) -> bool {
         if self.mfacts[e as usize].known.is_some() || self.mfacts[a as usize].known.is_some() {
             return false;
         }
@@ -253,7 +253,7 @@ mod tests {
         let Some(r) = corpus_with("018052", words) else { return };
         let h = r.unwrap();
         compiles("018052", &h);
-        let e = super::without(|| corpus_with("018052", words)).unwrap().unwrap_err();
+        let e = super::without(|| crate::translate::h57::without(|| corpus_with("018052", words))).unwrap().unwrap_err();
         assert!(e.contains("+0xfc0 S_CSELECT_B32") && e.contains("SCC of a lane mask that differs between threads is read"), "{e}");
     }
 

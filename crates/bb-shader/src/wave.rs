@@ -39,6 +39,9 @@ impl Tx {
             return err(format!("S_MOV_B64 from VCC into special register {d} is not written yet"));
         }
         let (lo, hi) = (self.s[106].clone(), self.s[107].clone());
+        if self.h47_mov64_vcc(&lo, &hi) {
+            return self.mov64_values(d, 106, &lo, &hi);
+        }
         let carried = |v: &S| !matches!(v, S::Value | S::Mask(_) | S::MaskHi(_));
         if !matches!(lo, S::Mask(_) | S::MaskHi(_)) && !matches!(hi, S::Mask(_) | S::MaskHi(_)) && (lo == S::Value || hi == S::Value) {
             return self.mov64_values(d, 106, &lo, &hi);

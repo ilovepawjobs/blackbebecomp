@@ -30,6 +30,7 @@ impl MeshInfo {
 pub(super) struct NggState {
     pub info: MeshInfo,
     pub inner: bool,
+    pub inner_copy: bool,
     pub waterfall: bool,
     pub loads_copy: bool,
     pub moved: BTreeMap<u32, Option<u64>>,
@@ -43,6 +44,8 @@ pub(super) struct NggState {
     pub lds_written: bool,
     pub pos1: bool,
     pub ex_key: (bool, Option<u32>, usize, usize),
+    pub h40: super::h40::Prov,
+    pub h44: super::h44::Cross,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -70,6 +73,7 @@ impl NggState {
         self.first.clear();
         self.moved.clear();
         self.epoch = fresh();
+        self.h44.reset();
         self.clone()
     }
 
@@ -92,6 +96,8 @@ impl NggState {
         }
         self.first = self.first.iter().filter(|(k, v)| other.first.get(k) == Some(v)).map(|(k, v)| (*k, *v)).collect();
         self.moved = self.moved.iter().filter(|(k, v)| other.moved.get(k) == Some(v)).map(|(k, v)| (*k, *v)).collect();
+        self.h40.join(&other.h40);
+        self.h44.join(&other.h44);
         self.l0_used.extend(other.l0_used.iter().copied());
         self.lane0_masks.extend(other.lane0_masks.iter().copied());
         self.alloc_pending |= other.alloc_pending;
@@ -117,10 +123,8 @@ type Iface = Vec<(u32, bool, bool, bool)>;
 
 pub fn translate_mesh(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Translation, Error> {
     let h6 = || super::h6::retry(mesh_tx(code, user, info), || mesh_tx(code, user, info));
-    if super::h18::off() {
-        return h6();
-    }
-    super::h9::retry(h6(), h6)
+    let chain = || if super::h18::off() { h6() } else { super::h9::retry(h6(), h6) };
+    super::h40::retry(chain(), chain)
 }
 
 fn mesh_tx(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Translation, Error> {
@@ -198,7 +202,7 @@ impl Tx {
                 if self.uniform.get(n as usize).copied().unwrap_or(false) {
                     return Ok(false);
                 }
-                if d >= 106 {
+                if d >= 106 && !self.h44_vcc_dest(d) {
                     return err(format!("V_READFIRSTLANE_B32 into special register {d} is not written yet"));
                 }
                 if self.ngg.valid(n as u32, self.masked) {
@@ -210,6 +214,7 @@ impl Tx {
                     self.line("GroupMemoryBarrierWithGroupSync();".into());
                     self.line(format!("s{d} = bb_h36_x[bb_gidx / 64u];"));
                     self.declare_s(d);
+                } else if self.h40_first_lane(n as u32, d) {
                 } else {
                     return err("V_READFIRSTLANE_B32 of a value that differs between the lanes of a mesh shader wave is not written yet".into());
                 }
@@ -415,6 +420,9 @@ impl Tx {
         if let Some(n) = super::h36::watch() {
             eprintln!("watch +{:#x} {} s{n} = {:?}", i.at, i.name, self.s[n]);
         }
+        let h40_mark = self.swrites.len();
+        let h40 = self.h40_pre(i);
+        let h44 = self.h44_pre(i);
         self.sync_exec();
         let lane0 = self.ngg.ex_lane0 && self.guards.is_empty() && self.allow.is_empty();
         let mode = (self.masked && !self.ngg.waterfall && self.lane0_sources(i).is_some()).then(|| if lane0 { None } else { Some(self.ngg.epoch) });
@@ -426,6 +434,9 @@ impl Tx {
         let r = self.exec(i);
         self.ngg.inner = false;
         r?;
+        let h40_dests = self.mesh_dests(i);
+        self.h40_post(h40, h40_mark, &h40_dests);
+        self.h44_post(i, h44, h40_mark, &h40_dests);
         if i.name.starts_with("V_MBCNT") && super::h36::mbcnt_on() {
             for d in self.mesh_dests(i) {
                 if let Some(u) = self.uniform.get_mut(d as usize) {
@@ -474,7 +485,7 @@ impl Tx {
         self.guards.is_empty() && self.allow.is_empty() && self.discarding == 0 && !self.divergent_here()
     }
 
-    fn mesh_dests(&self, i: &Instr) -> Vec<u32> {
+    pub(super) fn mesh_dests(&self, i: &Instr) -> Vec<u32> {
         if matches!(i.name, "V_READFIRSTLANE_B32" | "V_READLANE_B32") && !super::h36::off() {
             return Vec::new();
         }
@@ -535,7 +546,9 @@ impl Tx {
             self.line(format!("uint v{n} = bb_q{n};"));
         }
         self.masked = false;
+        self.ngg.inner_copy = true;
         let r = self.step(i);
+        self.ngg.inner_copy = false;
         (self.s, self.uniform, self.masked, self.ex_uniform, self.scc_bad, self.cur_uniform, self.ngg.lds_written) = keep;
         r?;
         for &d in &dests {
@@ -558,6 +571,7 @@ impl Tx {
             return Ok(false);
         }
         let (Some(b1), Some(b2)) = (one(k + 1, t - 1), one(t, j)) else { return Ok(false) };
+        self.h44_split(code, index, k, t, j, b1, b2);
         let at = code[k].at;
         let falls = |f: super::Flow| -> Result<(), Error> {
             match f {
@@ -600,7 +614,9 @@ impl Tx {
         let f = self.block(code, index, b2 + 1, j)?;
         falls(f)?;
         let else2 = self.path();
+        let h44 = (then2.ngg.0.h44.clone(), else2.ngg.0.h44.clone());
         let (_, fix, after) = self.join_n(&[then2, else2], None, None, u32::MAX)?;
+        self.h44_split_end(&h44.0, &h44.1);
         if !fix[0].is_empty() {
             let text: String = fix[0].iter().map(|l| format!("    {l}\n")).collect();
             self.body.insert_str(then_at, &text);
@@ -691,6 +707,7 @@ impl Translation {
         let words = (info.lds / 4).max(1);
         let _ = writeln!(h, "groupshared uint bb_lds[{words}];\ngroupshared uint bb_alloc;");
         let _ = writeln!(h, "groupshared uint bb_h36_x[{}];", n.div_ceil(64).max(1));
+        let _ = writeln!(h, "groupshared uint bb_h40_any[{n}];\ngroupshared uint bb_h40_val[{n}];");
         let _ = writeln!(h, "uint bb_lds_ld(uint a) {{ return a < {}u ? bb_lds[a >> 2] : 0u; }}", info.lds);
         let _ = writeln!(h, "void bb_lds_st(uint a, uint v) {{ if (a < {}u) bb_lds[a >> 2] = v; }}", info.lds);
         if self.body.contains("bb_lds_ldn(") {

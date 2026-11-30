@@ -68,6 +68,7 @@ pub enum Kind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
+    pub generation: u64,
     pub base: usize,
     pub size: usize,
     pub xmem_flags: u64,
@@ -105,7 +106,9 @@ pub fn region_at(address: usize) -> Option<Region> {
     r.range(..=address).next_back().map(|(_, r)| *r).filter(|r| address < r.base + r.size)
 }
 
-pub(crate) fn register(region: Region) {
+pub(crate) fn register(mut region: Region) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    region.generation = NEXT.fetch_add(1, Relaxed);
     REGIONS.lock().unwrap().insert(region.base, region);
 }
 
@@ -279,7 +282,7 @@ unsafe fn xmem_virtual_alloc(base: *mut c_void, size: usize, allocation_type: u3
         watch::changed(p, rounded);
     }
     if reserve {
-        register(Region { base: p, size: rounded, xmem_flags, protect, page, kind: Kind::Virtual });
+        register(Region { generation: 0, base: p, size: rounded, xmem_flags, protect, page, kind: Kind::Virtual });
     }
     if allocation_type & MEM_COMMIT != 0 {
         charge(rounded as u64, gpu_optimal(xmem_flags));

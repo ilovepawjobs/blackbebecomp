@@ -121,6 +121,18 @@ pub fn buffer_object_containing(va: u64) -> Option<(*mut Header, u64, u64)> {
     None
 }
 
+pub fn buffer_objects_containing(va: u64) -> Vec<(*mut Header, u64, u64)> {
+    let m = BY_ADDRESS.lock().unwrap();
+    let mut out = Vec::new();
+    for ((start, p), _) in m.range(..=(va, usize::MAX)).rev().take(64) {
+        let d = unsafe { state(*p as *const Header) }.desc;
+        if d.dimension == 1 && va < start + d.width {
+            out.push((*p as *mut Header, *start, d.width));
+        }
+    }
+    out
+}
+
 pub fn describe_address(va: u64) -> String {
     let mapped = crate::gpupages::translate(va).is_some();
     let m = BY_ADDRESS.lock().unwrap();
@@ -240,6 +252,13 @@ pub unsafe extern "system" fn create_placed_resource_x1(_device: *mut Header, va
     make(va, d, initial_layout, riid, out)
 }
 
+pub unsafe fn pc_made(resource: *mut Header) -> bool {
+    if resource.is_null() || object::kind_of(resource).map(|k| k.name) != Some("ID3D12Resource") {
+        return false;
+    }
+    unsafe { state(resource) }.pc.lock().unwrap().is_some()
+}
+
 pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
@@ -299,6 +318,10 @@ pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
     };
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let device = crate::device::device()?;
+    if let Some(m) = cast_group(resource, s, &desc, flags) {
+        *pc = Some(m.clone());
+        return Some(m);
+    }
     let mut made: Option<ID3D12Resource> = None;
     let r = unsafe { crate::device::state(device).pc.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
     match (r, made) {
@@ -318,6 +341,137 @@ pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
             None
         }
     }
+}
+
+fn cast32(format: u32) -> bool {
+    matches!(format, 24..=26 | 28..=32 | 34..=38 | 41..=43 | 67 | 87 | 88 | 91 | 93)
+}
+
+type CastKey = (u64, u32, u64, u32, u16, u16, u32);
+static CAST_GROUPS: Mutex<BTreeMap<CastKey, (ID3D12Resource, Vec<u32>)>> = Mutex::new(BTreeMap::new());
+
+pub static CAST_MEMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn cast_key(s: &State) -> CastKey {
+    let d = s.desc;
+    (s.va, d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.sample_count.max(1))
+}
+
+fn cast_partners(resource: *mut Header, s: &State, own: u32) -> Vec<(usize, u32, u32)> {
+    if s.desc.dimension == DIMENSION_BUFFER || !cast32(own) || s.desc.flags & 0x2 != 0 {
+        return Vec::new();
+    }
+    let key = cast_key(s);
+    let mut out = Vec::new();
+    for p in at_address(s.va) {
+        if p == resource {
+            continue;
+        }
+        let ps = unsafe { state(p) };
+        let f = crate::formats::resource_format(ps.desc.format);
+        if cast_key(ps) == key && ps.desc.flags & 0x2 == 0 && cast32(f) && f != own && !out.iter().any(|(_, g, _)| *g == f) {
+            out.push((p as usize, f, ps.desc.flags));
+        }
+    }
+    out
+}
+
+fn relaxed_casting() -> bool {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FEATURE_D3D12_OPTIONS12, D3D12_FEATURE_DATA_D3D12_OPTIONS12};
+    static R: OnceLock<bool> = OnceLock::new();
+    *R.get_or_init(|| {
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        crate::device::device().is_some_and(|d| {
+            unsafe { crate::device::state(d).pc.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &mut o as *mut _ as *mut _, std::mem::size_of_val(&o) as u32) }.is_ok() && o.RelaxedFormatCastingSupported.as_bool()
+        })
+    })
+}
+
+fn cast_group(resource: *mut Header, s: &State, desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, flags: u32) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    static OFF: OnceLock<bool> = OnceLock::new();
+    if *OFF.get_or_init(|| !std::env::var_os("BLACKBEBE_CAST_GROUPS").is_some_and(|v| v == "1") || std::env::var_os("BLACKBEBE_NO_CAST_GROUPS").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    let own = desc.Format.0 as u32;
+    let partners = cast_partners(resource, s, own);
+    let key = cast_key(s);
+    let mut groups = CAST_GROUPS.lock().unwrap();
+    if let Some((r, formats)) = groups.get(&key) {
+        if formats.contains(&own) {
+            CAST_MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Some(r.clone());
+        }
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            crate::warn(format_args!("cast group at {:#x} ({}x{}) has formats {formats:?}, not {own}: this title resource gets a PC resource of its own (its writes are not seen through the others)", s.va, s.desc.width, s.desc.height));
+        }
+        return None;
+    }
+    if partners.is_empty() || !relaxed_casting() {
+        return None;
+    }
+    let mut formats = vec![own];
+    formats.extend(partners.iter().map(|p| p.1));
+    let wanted = partners.iter().fold(flags, |a, p| a | (p.2 & 0x3F)) & !(0x2 | 0x8);
+    let any = |bit: u32| formats.iter().any(|f| crate::formats::support(*f) & bit != 0);
+    let mut group_flags = wanted;
+    if !any(crate::formats::SUPPORT_RENDER_TARGET) {
+        group_flags &= !0x1;
+    }
+    if !any(crate::formats::SUPPORT_TYPED_UAV) {
+        group_flags &= !0x4;
+    }
+    let desc1 = D3D12_RESOURCE_DESC1 {
+        Dimension: desc.Dimension,
+        Alignment: 0,
+        Width: desc.Width,
+        Height: desc.Height,
+        DepthOrArraySize: desc.DepthOrArraySize,
+        MipLevels: desc.MipLevels,
+        Format: desc.Format,
+        SampleDesc: desc.SampleDesc,
+        Layout: desc.Layout,
+        Flags: D3D12_RESOURCE_FLAGS(group_flags as i32),
+        SamplerFeedbackMipRegion: Default::default(),
+    };
+    let castable: Vec<DXGI_FORMAT> = formats[1..].iter().map(|f| DXGI_FORMAT(*f as i32)).collect();
+    let device = crate::device::device()?;
+    let dev10: ID3D12Device10 = windows::core::Interface::cast(&unsafe { crate::device::state(device) }.pc).ok()?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut made: Option<ID3D12Resource> = None;
+    let r = unsafe { dev10.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc1, D3D12_BARRIER_LAYOUT_COMMON, None, None::<&ID3D12ProtectedResourceSession>, Some(castable.as_slice()), &mut made) };
+    static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    match (r, made) {
+        (Ok(()), Some(m)) => {
+            let plain = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAGS(group_flags as i32), ..*desc };
+            let info = unsafe { crate::device::state(device).pc.GetResourceAllocationInfo(0, &[plain]) };
+            PC_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            PC_BYTES.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
+            CAST_MEMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                crate::warn(format_args!("cast group: the title's {}x{}x{} textures at {:#x} of formats {formats:?} are one PC resource (flags {group_flags:#x}; {} partner(s))", s.desc.width, s.desc.height, s.desc.depth_or_array_size, s.va, partners.len()));
+            }
+            groups.insert(key, (m.clone(), formats));
+            Some(m)
+        }
+        (r, _) => {
+            if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 24 {
+                crate::warn(format_args!("cast group at {:#x} ({}x{}, formats {formats:?}, flags {group_flags:#x}) not made: {r:?}; each title resource gets its own", s.va, s.desc.width, s.desc.height));
+            }
+            None
+        }
+    }
+}
+
+pub unsafe fn cast_group_written(resource: *mut Header) -> bool {
+    let s = unsafe { state(resource) };
+    if !CAST_GROUPS.lock().unwrap().contains_key(&cast_key(s)) {
+        return false;
+    }
+    let own = crate::formats::resource_format(s.desc.format);
+    cast_partners(resource, s, own).iter().any(|p| p.2 & 0x5 != 0)
 }
 
 static INTERNAL: Mutex<BTreeMap<(u64, [u8; 56]), usize>> = Mutex::new(BTreeMap::new());

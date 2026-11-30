@@ -48,10 +48,14 @@ mod h33;
 
 #[path = "h35.rs"]
 mod h35;
+#[path = "h41.rs"]
+mod h41;
 #[path = "h34.rs"]
 mod h34;
 #[path = "h36.rs"]
 mod h36;
+#[path = "h40.rs"]
+mod h40;
 
 #[path = "h30.rs"]
 pub mod h30;
@@ -59,6 +63,42 @@ pub mod h30;
 pub mod h32;
 #[path = "h37.rs"]
 pub mod h37;
+#[path = "h39.rs"]
+mod h39;
+#[path = "h43.rs"]
+pub mod h43;
+#[path = "h47.rs"]
+mod h47;
+#[path = "h45.rs"]
+pub mod h45;
+#[path = "h46.rs"]
+mod h46;
+#[path = "h44.rs"]
+mod h44;
+#[path = "h54.rs"]
+mod h54;
+#[path = "h58.rs"]
+pub mod h58;
+#[path = "h57.rs"]
+mod h57;
+#[path = "h59.rs"]
+pub mod h59;
+#[path = "h60.rs"]
+mod h60;
+#[path = "h61.rs"]
+mod h61;
+#[path = "h63.rs"]
+mod h63;
+#[path = "h64.rs"]
+pub mod h64;
+#[path = "h65.rs"]
+mod h65;
+#[path = "h70.rs"]
+mod h70;
+#[path = "h68.rs"]
+mod h68;
+#[path = "h71.rs"]
+mod h71;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -85,6 +125,8 @@ pub enum Resource {
     StaticSamplerCmp([u32; 4]),
     TableSamplerCmp { user: u8, offset: u32, index: Index },
     TableWords { user: u8, offset: u32, index: Index },
+    RootAccelStruct { user: u8 },
+    TableAccelStruct { user: u8, offset: u32, index: Index },
 }
 
 impl Resource {
@@ -99,7 +141,8 @@ impl Resource {
             | Resource::TableRwTyped { index, .. }
             | Resource::TableImageAtomic { index, .. }
             | Resource::TableSamplerCmp { index, .. }
-            | Resource::TableWords { index, .. } => Some(index),
+            | Resource::TableWords { index, .. }
+            | Resource::TableAccelStruct { index, .. } => Some(index),
             _ => None,
         }
     }
@@ -312,6 +355,7 @@ struct Tx {
     masks: Vec<bool>,
     uniform: Vec<bool>,
     h30: h30::Entry,
+    h43: h43::Entry,
     numthreads: [u32; 3],
     group_sgprs: Vec<u32>,
     tid_count: u32,
@@ -359,6 +403,7 @@ struct Tx {
     slots: BTreeMap<(u32, u32), u32>,
     wave_branches: bool,
     h4: h4::H4,
+    h46_stores: Vec<usize>,
     wrap_at: usize,
     h6: bool,
     h9: h9::H9,
@@ -369,6 +414,15 @@ struct Tx {
     h33: h33::H33,
     h35: h35::H35,
     h34: h34::H34,
+    h40: h40::H40,
+    h44: h44::H44,
+    h41: h41::H41,
+    h45: h45::H45,
+    h54: h54::H54,
+    h57: h57::H57,
+    h60: h60::H60,
+    h65: h65::H65,
+    h70: h70::H70,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -493,6 +547,9 @@ struct PathEnd {
     rtz: Option<bool>,
     ngg: ngg::NggPath,
     h23: Vec<(u32, u32, u32)>,
+    h54: h54::H54,
+    h57: Vec<u32>,
+    h60: h60::Tags,
 }
 
 impl Default for ExState {
@@ -877,6 +934,7 @@ impl Tx {
 
     fn line(&mut self, l: String) {
         if l.starts_with("scc = ") {
+            self.h54_scc_written();
             self.scc_bad = false;
             self.scc_mask = None;
             self.ex_none_scc = None;
@@ -890,6 +948,8 @@ impl Tx {
     fn sset(&mut self, d: u32, v: S) {
         if (d as usize) < self.s.len() {
             self.swrites.push(d);
+            self.h60_logged(self.swrites.len() - 1);
+            self.h54_write(d);
             if let (S::Const(c), true) = (&v, d < 108 || d >= wave::SLOT_BASE as u32) {
                 self.body.push_str(&format!("    s{d} = {c}u;\n"));
                 self.sgprs_used = self.sgprs_used.max(d + 1);
@@ -951,6 +1011,9 @@ impl Tx {
         if self.h10_step(i)? {
             return Ok(());
         }
+        if let Some(r) = self.h46_step(i) {
+            return r;
+        }
         match i.name {
             "V_NOP" | "S_NOP" | "S_INST_PREFETCH" | "S_SETPRIO" | "S_WAITCNT" | "S_CLAUSE" | "S_ENDPGM" | "S_WAITCNT_DEPCTR" => {}
             "S_SWAPPC_B64" => self.fetch(i)?,
@@ -996,6 +1059,9 @@ impl Tx {
                 self.f16_rtz = Some(m >> 2 == 3);
             }
             "V_MBCNT_LO_U32_B32" | "V_MBCNT_HI_U32_B32" => {
+                if self.h60_mbcnt(i)? {
+                    return Ok(());
+                }
                 if self.stage != Stage::Compute && self.stage != Stage::Mesh {
                     return err(format!("{} outside a compute shader is not written yet", i.name));
                 }
@@ -1023,12 +1089,13 @@ impl Tx {
             n if self.wave32 && n.ends_with("_SAVEEXEC_B32") => self.saveexec(i)?,
             "S_ANDN1_WREXEC_B64" | "S_ANDN2_WREXEC_B64" | "S_ANDN1_WREXEC_B32" | "S_ANDN2_WREXEC_B32" => self.wrexec(i)?,
             "S_BCNT1_I32_B32" | "S_FF1_I32_B32" if self.wave32 && self.is_mask(i.src(7, 0)) => self.mask_count(i)?,
+            "S_FLBIT_I32_B32" if self.h47_flbit32_here(i) => self.h47_flbit32(i)?,
             "S_AND_B32" | "S_OR_B32" | "S_XOR_B32" | "S_ANDN2_B32" | "S_ORN2_B32" | "S_NAND_B32" | "S_NOR_B32" | "S_XNOR_B32"
-                if self.wave32 && (self.is_mask(i.src(7, 0)) || self.is_mask(i.src(15, 8)) || matches!(i.bits(22, 16), 106 | 126)) =>
+                if self.wave32 && !self.h47_numbers_into_vcc_lo(i) && !self.h70_numbers_into_vcc_lo(i) && (self.is_mask(i.src(7, 0)) || self.is_mask(i.src(15, 8)) || matches!(i.bits(22, 16), 106 | 126)) =>
             {
                 self.mask_op(i)?
             }
-            "S_CSELECT_B32" if self.wave32 && (self.is_mask(i.src(7, 0)) || self.is_mask(i.src(15, 8)) || matches!(i.bits(22, 16), 106 | 126)) => self.cselect_mask(i)?,
+            "S_CSELECT_B32" if self.wave32 && !self.h47_numbers_into_vcc_lo(i) && (self.is_mask(i.src(7, 0)) || self.is_mask(i.src(15, 8)) || matches!(i.bits(22, 16), 106 | 126)) => self.cselect_mask(i)?,
             "S_NOT_B32" if self.wave32 && (self.is_mask(i.src(7, 0)) || matches!(i.bits(22, 16), 106 | 126)) => self.not_mask(i)?,
             "S_MOV_B32" if self.wave32 && (i.bits(22, 16) == 126 || matches!(i.src(7, 0), Operand::ExecLo)) => self.mov_mask(i)?,
             "S_MOVK_I32" => {
@@ -1223,6 +1290,7 @@ impl Tx {
                     }
                 }
                 self.h34_wqm(from, made);
+                self.h57_wqm(from, made);
                 self.h15_wqm_scc(i, made);
             }
             "V_READFIRSTLANE_B32" => {
@@ -1249,6 +1317,8 @@ impl Tx {
                 let d = i.bits(22, 16);
                 let src = i.src(7, 0);
                 let v = self.sval(src);
+                let h54 = self.h54_before_mov(d, src);
+                self.h44_vcc_mov(d, &v);
                 match (d, &v) {
                     (124, _) => {}
                     (126, _) | (127, _) => {
@@ -1256,7 +1326,9 @@ impl Tx {
                         self.scalar_exec(d, &e)?;
                     }
                     (_, _) if self.h18_vcc_copy(d, src) => {}
-                    (_, _) if d < 106 && matches!(src, Operand::Scc) => {
+                    (_, _) if self.h39_vcc_copy(d, src) => {}
+                    (_, _) if self.h70_vcc_copy(d, src) => {}
+                    (_, _) if (d < 106 || self.h47_scc_into_vcc(d) || self.h45_vcc(d)) && matches!(src, Operand::Scc) => {
                         self.check_scc()?;
                         self.line(format!("s{d} = scc;"));
                         self.declare_s(d);
@@ -1268,6 +1340,7 @@ impl Tx {
                     }
                     _ => self.sset(d, v),
                 }
+                self.h54_after_mov(d, h54);
             }
             "S_MOV_B64" => {
                 let d = i.bits(22, 16);
@@ -1284,13 +1357,17 @@ impl Tx {
                     Operand::Literal(l) => (S::Const(l), S::Const(0)),
                     o => return err(format!("S_MOV_B64 from {o:?} is not written yet")),
                 };
+                let h63 = self.h63_before_mov64(d, src);
                 if let Operand::Sgpr(n) = src {
                     if d < 108 && (lo == S::Value || hi == S::Value) {
-                        return self.mov64_values(d, n as u32, &lo, &hi);
+                        self.mov64_values(d, n as u32, &lo, &hi)?;
+                        self.h63_after_mov64(d, h63);
+                        return Ok(());
                     }
                 }
                 self.sset(d, lo);
                 self.sset(d + 1, hi);
+                self.h63_after_mov64(d, h63);
             }
             "S_BFE_U32" if matches!(self.sval(i.src(7, 0)), S::VbTable(true) | S::Table(_)) => {
                 let d = i.bits(22, 16);
@@ -1322,6 +1399,7 @@ impl Tx {
                 let op = match &i.name[6..8] { "EQ" => "==", "LG" => "!=", "GT" => ">", "GE" => ">=", "LT" => "<", _ => "<=" };
                 let e = if signed { format!("int({a}) {op} int({b})") } else { format!("{a} {op} {b}") };
                 self.line(format!("scc = ({e}) ? 1u : 0u;"));
+                self.h54_cmp(i);
             }
             "S_LOAD_DWORD" | "S_LOAD_DWORDX2" | "S_LOAD_DWORDX4" | "S_LOAD_DWORDX8" | "S_LOAD_DWORDX16" => {
                 let n = match i.name { "S_LOAD_DWORD" => 1, "S_LOAD_DWORDX2" => 2, "S_LOAD_DWORDX4" => 4, "S_LOAD_DWORDX8" => 8, _ => 16 };
@@ -1353,6 +1431,7 @@ impl Tx {
                             self.sset(d + k, S::Desc { table: Box::new(t.clone()), offset: off, i: k as u8, index });
                         }
                     }
+                    (S::User(u), S::User(h)) if *h == *u + 1 && index.is_none() && self.h46_load_root_address(*u, off, n, d) => {}
                     _ => return err(format!("{} from an address made of {lo:?}:{hi:?} is not written yet", i.name)),
                 }
             }
@@ -1700,7 +1779,7 @@ impl Tx {
                 }
                 let carry = if add { format!("(({t} >> 32) != 0)") } else { format!("({t} > uint64_t({p}))") };
                 let (carry, uniform) = if self.masked { (format!("(bb_ex && {carry})"), uniform_in && cu && self.ex_uniform) } else { (carry, uniform_in && cu) };
-                if sdst >= 106 && sdst != 106 && !(self.wave32 && sdst == 107) {
+                if sdst == 126 || sdst >= 106 && sdst != 106 && !(self.wave32 && sdst == 107) {
                     return err(format!("{} carry into special register {sdst} is not written yet", i.name));
                 }
                 let id = self.new_mask(uniform);
@@ -1836,6 +1915,9 @@ impl Tx {
             if let Some((v, scc)) = const_sop2(i.name, *x, *y) {
                 if pack_exec {
                     return self.scalar_exec(d, &format!("{v}u"));
+                }
+                if self.h47_const_into_exec(i.name, d) {
+                    return self.exec_const(v as u64, &format!("{} {v:#x}", i.name));
                 }
                 if d >= 108 {
                     return err(format!("{} into special register {d} is not written yet", i.name));
@@ -2025,6 +2107,7 @@ impl Tx {
         self.masks.push(uniform);
         self.mfacts.push(MaskFacts::default());
         self.mdef.push(MDef::Opaque);
+        self.h65_made();
         (self.masks.len() - 1) as u32
     }
 
@@ -2107,16 +2190,17 @@ impl Tx {
                 Ok((e, u))
             }
             Operand::VccLo => match self.s[106] {
-                S::Mask(id) if self.wave32 => Ok((format!("lm{id}"), self.masks[id as usize])),
+                S::Mask(id) if self.wave32 || self.h44_vcc_whole(id) => Ok((format!("lm{id}"), self.masks[id as usize])),
                 S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) => self.mask_expr_raw(Operand::Sgpr(106)),
                 ref other => err(format!("VCC holds {other:?} where a lane mask is read")),
             },
             Operand::VccHi if self.wave32 && self.stage == Stage::Compute && matches!(self.s[107], S::Const(_)) => self.mask_expr_raw(Operand::Sgpr(107)),
             Operand::Sgpr(n) => match self.s[n as usize] {
-                S::Mask(id) if self.wave32 => Ok((format!("lm{id}"), self.masks[id as usize])),
+                S::Mask(id) if self.wave32 || self.h51_sgpr_whole(n as u32, id) => Ok((format!("lm{id}"), self.masks[id as usize])),
                 S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) => self.mask_value_in(&self.s, n as usize).map(|(e, u, _)| (e, u)).ok_or_else(|| Error(format!("s{n} does not contain a complete lane-mask value"))),
                 ref other => err(format!("s{n} holds {other:?} where a lane mask is read")),
             },
+            Operand::Int(_) | Operand::Literal(_) if self.h47_const_mask(o).is_some() => Ok((self.h47_const_mask(o).unwrap(), false)),
             o => err(format!("lane mask operand {o:?} is not written yet")),
         }
     }
@@ -2259,6 +2343,9 @@ impl Tx {
         if self.stage == Stage::Mesh && !self.ngg.inner {
             return self.mesh_exec(i);
         }
+        self.h65_trace(i);
+        self.h60_reads(i)?;
+        self.h41_dead_check(i)?;
         self.lane_checks(i)?;
         self.h23_write(i);
         if matches!(i.format, Format::Vop1 | Format::Vop2) && i.bits(8, 0) == 250 {
@@ -2331,6 +2418,7 @@ impl Tx {
                 }
             }
         }
+        self.h60_after(i, r.is_ok());
         r
     }
 
@@ -2369,7 +2457,7 @@ impl Tx {
                 let ex = if masked { self.ex_id.map(|e| format!("lm{e}")).unwrap_or("?".into()) } else { "every lane".into() };
                 return err(format!("{} runs in lanes outside lm{g}, which a branch on some lane of it may have left (EXEC {ex}): not written yet", i.name));
             }
-            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a))) && !self.cndmask_within(i, *a)) {
+            if let Some((_, a)) = self.allow.iter().find(|(_, a)| !(masked && (f.lies_within(*a) || self.ex_within(*a) || self.h34_quads_of(*a) || self.h57_quads_in_loop(*a))) && !self.cndmask_within(i, *a)) {
                 return err(format!("{} runs in lanes outside lm{a} after a jump forward taken when no lane of it is on: not written yet", i.name));
             }
             if !(masked && f.none) {
@@ -2521,6 +2609,7 @@ impl Tx {
     }
 
     fn mask_op(&mut self, i: &Instr) -> Result<(), Error> {
+        let h60_mark = self.swrites.len();
         let d = i.bits(22, 16);
         let (a, b) = (i.src(7, 0), i.src(15, 8));
         let (x, ux, fx) = self.mask_any(a)?;
@@ -2587,6 +2676,8 @@ impl Tx {
                 f.split = Some((e, u));
             }
         }
+        self.h60_andn2(op, a, &fx, &fy, &mut f);
+        self.h65_refine(op, ra, rb, &fx, &fy, &mut f);
         let all = match op {
             "S_OR" => self.all_of(a) || self.all_of(b),
             "S_AND" => self.all_of(a) && self.all_of(b),
@@ -2616,17 +2707,18 @@ impl Tx {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
         self.set_mask(d, id);
+        self.h60_or_accumulate(op, d, a, b, h60_mark);
         Ok(())
     }
 
     fn some_lane(&self, id: u32) -> Option<Option<u32>> {
-        let sure = |m: u32| self.nonempty.iter().any(|g| self.mask_within(*g, m)) || self.h34_sure(m);
+        let sure = |m: u32| self.nonempty.iter().any(|g| self.mask_within(*g, m)) || self.h34_sure(m) || self.h57_sure(m);
         if sure(id) {
             return Some(None);
         }
         match self.mfacts[id as usize].split {
             Some((e, u)) if sure(e) => Some(Some(u)),
-            _ => None,
+            _ => self.h40_some_lane(id),
         }
     }
 
@@ -2640,6 +2732,7 @@ impl Tx {
             }
             (None, None) if self.h24_own(id) => self.line(format!("scc = lm{id} ? 1u : 0u;")),
             (known, _) => {
+                self.h57_trace("scc_of_mask", id);
                 self.scc_bad = true;
                 self.scc_mask = if known.is_none() { Some(id) } else { None };
             }
@@ -2775,6 +2868,9 @@ impl Tx {
         if depth > 8 {
             return MRef::Other;
         }
+        if let Some(v) = self.h70_outside(c, m, first, depth) {
+            return v;
+        }
         let o = |x| self.outside(x, m, first, depth + 1);
         match self.mdef[c as usize].clone() {
             MDef::Phi(sides) => {
@@ -2869,7 +2965,7 @@ impl Tx {
     fn mask_lanes(&self, o: Operand) -> Result<String, Error> {
         let (e, _, f) = self.mask_any(o)?;
         if let Some(g) = f.known {
-            if !(g != u32::MAX && self.ex_within(g)) {
+            if !(g != u32::MAX && self.ex_within(g)) && !self.h65_read(o, true) {
                 self.h35_trace_read(o, g);
                 return err(format!("{o:?} holds a lane mask known only on some lanes where a vector instruction reads it in other lanes: not written yet"));
             }
@@ -3252,7 +3348,7 @@ impl Tx {
     fn to_f16(&self, x: &str) -> Result<String, Error> {
         match self.f16_rtz {
             Some(true) => Ok(format!("bb_f16_rtz({x})")),
-            Some(false) => Ok(format!("(f32tof16({x}) & 0xFFFFu)")),
+            Some(false) => Ok(format!("bb_f16_rne({x})")),
             None => err("an f16 result where the paths before it set different rounding modes is not written yet".into()),
         }
     }
@@ -3268,7 +3364,7 @@ impl Tx {
         match self.h18_norm(o) {
             Operand::ExecLo => true,
             Operand::VccLo => matches!(self.s[106], S::Mask(_)),
-            Operand::Sgpr(n) => matches!(self.s[n as usize], S::Mask(_)),
+            Operand::Sgpr(n) => matches!(self.s[n as usize], S::Mask(id) if self.h51_sgpr_whole(n as u32, id)),
             _ => false,
         }
     }
@@ -3307,6 +3403,9 @@ impl Tx {
 
     fn check_scc(&mut self) -> Result<(), Error> {
         if self.scc_bad && self.scc_wave_read() {
+            return Ok(());
+        }
+        if self.scc_bad && self.h40_scc() {
             return Ok(());
         }
         if self.scc_bad {
@@ -3509,8 +3608,9 @@ impl Tx {
                 }
                 _ => {}
             }
-            self.s[ra as usize] = sb;
-            self.s[rb as usize] = sa;
+            self.sset(ra, sb);
+            self.sset(rb, sa);
+            self.ngg.h44.reset();
         }
         self.skip_insns.insert(j1);
         self.skip_insns.insert(j2);
@@ -3844,12 +3944,29 @@ impl Tx {
                     _ => return err(format!("+{:#x} S_BRANCH outside an if/else is not written yet", i.at)),
                 }
             }
+            self.h60_reads(i).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))?;
             if self.h32_exec_or_none(code, index, k) || self.h34_exec_or_none32(code, index, k) {
                 k += 1;
                 continue;
             }
             if self.try_xor_swap(code, k, hi) {
                 k += 1;
+                continue;
+            }
+            if self.h41_step(code, index, k).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))? {
+                k += 1;
+                continue;
+            }
+            if self.h47_xor_spread(code, index, k).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))? {
+                k += 1;
+                continue;
+            }
+            if self.h70_scc_copy(code, index, k, hi) {
+                k += 1;
+                continue;
+            }
+            if self.h39_xor_swap(code, index, k).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)))? {
+                k += 3;
                 continue;
             }
             if !is_branch(i.name) {
@@ -3871,6 +3988,12 @@ impl Tx {
             if let Some(x) = self.h24_tail(code, index, k, t, hi)? {
                 k = x;
                 continue;
+            }
+            if t > k && t <= hi {
+                if let Some(x) = self.h40_block(code, index, k, t, hi)? {
+                    k = x;
+                    continue;
+                }
             }
             let cond = self.classify(i)?;
             if t > k && t <= hi {
@@ -3900,6 +4023,7 @@ impl Tx {
                     Cond::Any { id, if_some: false } => {
                         let b = k;
                         k = self.maybe_skipped(code, index, Inner::Code(k + 1, t), id, None, i)?;
+                        self.h39_nand_skipped(code, index, b, t, id);
                         self.h26_landed(code, index, b, t);
                         continue;
                     }
@@ -3938,7 +4062,9 @@ impl Tx {
             };
             if let (true, true, Cond::Uniform(c), Stage::Pixel | Stage::Compute) = (t > hi && to_end, none_when_taken || self.stage == Stage::Compute, &cond, self.stage) {
                 let end = if self.stage == Stage::Pixel { "discard; return (PsOut)0;" } else { "return;" };
+                let fell = self.h57_fall_mask(i);
                 self.line(format!("if (!({c})) {{ {end} }}"));
+                self.h57_fell(fell);
                 k += 1;
                 continue;
             }
@@ -3963,7 +4089,10 @@ impl Tx {
                     Cond::Uniform(if if_some { format!("!{e}") } else { e })
                 }
                 None if self.h24_own(id) => Cond::Uniform(if if_some { format!("!lm{id}") } else { format!("lm{id}") }),
-                None => Cond::Any { id, if_some },
+                None => {
+                    self.h57_trace("branch", id);
+                    Cond::Any { id, if_some }
+                }
             },
             c => c,
         })
@@ -4015,7 +4144,7 @@ impl Tx {
     }
 
     fn path(&self) -> PathEnd {
-        PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex: self.ex_state(), rtz: self.f16_rtz, ngg: ngg::NggPath(self.ngg.clone()), h23: self.h23.cur.clone() }
+        PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex: self.ex_state(), rtz: self.f16_rtz, ngg: ngg::NggPath(self.ngg.clone()), h23: self.h23.cur.clone(), h54: self.h54.clone(), h57: self.h57.on.clone(), h60: self.h60.tags.clone() }
     }
 
     fn set_path(&mut self, p: &PathEnd) {
@@ -4024,6 +4153,9 @@ impl Tx {
         self.s = p.s.clone();
         self.uniform = p.u.clone();
         self.h23.cur = p.h23.clone();
+        self.h54 = p.h54.clone();
+        self.h57.on = p.h57.clone();
+        self.h60.tags = p.h60.clone();
         self.set_ex_state(&p.ex);
         self.f16_rtz = p.rtz;
     }
@@ -4033,8 +4165,13 @@ impl Tx {
         let then_end = if else_end.is_some() && t <= hi { t - 1 } else { hi.min(t) };
         let before = self.path();
         let h33_plain = skip.is_none() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
+        let fell = if skip.is_none() { self.h57_fall_mask(&code[k]) } else { None };
         self.depth += 1;
+        let cond = self.h40_cond(cond, skip.is_none());
+        self.h44_if(&code[k], skip.is_none());
         self.line(format!("if ({cond}) {{"));
+        self.h57_fell(fell);
+        let h40 = self.h40_then();
         let then_live = match skip {
             None => match self.block(code, index, k + 1, then_end)? {
                 Flow::Falls => true,
@@ -4044,6 +4181,10 @@ impl Tx {
                     true
                 }
                 Flow::Jumps(j) if else_end.is_some_and(|end| j == end || (j > end && goes_to(code, index, end, j))) => true,
+                Flow::Jumps(j) if else_end.is_none() && self.h47_jump_to_end(code, index, t, hi, j) => {
+                    else_end = Some(hi);
+                    true
+                }
                 Flow::Jumps(_) => return err(format!("+{:#x} a jump out of more than one loop is not written yet", code[k].at)),
             },
             Some(m) => {
@@ -4051,6 +4192,7 @@ impl Tx {
                 true
             }
         };
+        self.h40_then_end(h40);
         let then_at = self.body.len();
         let after_then = self.path();
         self.set_path(&before);
@@ -4060,13 +4202,17 @@ impl Tx {
             here_live = self.block(code, index, t, j)?.live(code[k].at)?;
         }
         let here = self.path();
+        self.h44_else_end();
         let next = else_end.unwrap_or(t);
         match (then_live, here_live) {
             (true, true) => {
                 let (after_then, here) = self.h9_one_sided(code[k].at, after_then, here);
+                let here = self.h39_nand_join(code, index, k, t, skip.is_none() && else_end.is_none(), &after_then, here);
                 self.h33.joining = h33_plain;
+                self.h65.joining = skip.is_some() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
                 let joined = self.join_n(&[after_then, here], None, None, u32::MAX);
                 self.h33.joining = false;
+                self.h65.joining = false;
                 let (_, fix, after) = joined?;
                 if !fix[0].is_empty() {
                     let text: String = fix[0].iter().map(|l| format!("    {l}\n")).collect();
@@ -4093,6 +4239,7 @@ impl Tx {
             (false, false) => {
                 self.line("}".into());
                 self.depth -= 1;
+                self.h40_if_end(h40);
                 if next != hi {
                     return err(format!("+{:#x} code after an if whose paths both jump out of a loop is not written yet", code[k].at));
                 }
@@ -4100,17 +4247,20 @@ impl Tx {
             }
         }
         self.depth -= 1;
+        self.h40_if_end(h40);
         Ok(Some(next))
     }
 
     fn maybe_skipped(&mut self, code: &[Instr], index: &At, inner: Inner, m: u32, alt: Option<(usize, usize)>, i: &Instr) -> Result<usize, Error> {
         let start = self.path();
+        self.h54_enter();
         let start_within = self.ex_within(m);
         let wmark = self.swrites.len();
         self.h26_enter(index, &inner, i);
         let first = self.masks.len() as u32;
         let glen = self.guards.len();
         self.guards.push(m);
+        self.h65_block(true);
         let nlen = self.nonempty.len();
         self.nonempty.push(m);
         self.depth += 1;
@@ -4120,6 +4270,7 @@ impl Tx {
             Inner::Loop(head, latch, hi) => self.lp(code, index, head, head, latch, hi).map(|next| (true, next)),
         };
         self.guards.truncate(glen);
+        self.h65_block(false);
         self.nonempty.truncate(nlen);
         let (live, next) = r?;
         if !live {
@@ -4149,6 +4300,7 @@ impl Tx {
         let mut lines = Vec::new();
         let mut h26_last = Vec::new();
         let h33_end = self.s.clone();
+        let mut h54_kept = Vec::new();
         for &n in &written {
             let n = n as usize;
             if n >= self.s.len() {
@@ -4156,6 +4308,10 @@ impl Tx {
             }
             let (a, b) = (start.s[n].clone(), self.s[n].clone());
             if a == b && !matches!(b, S::Value) && alt_end.as_ref().is_none_or(|e| e.s[n] == a) {
+                continue;
+            }
+            if self.h54_restored(n, &a, &b, alt_end.is_some()) {
+                h54_kept.push(n);
                 continue;
             }
             self.s[n] = match b {
@@ -4211,6 +4367,8 @@ impl Tx {
         }
         self.line("}".into());
         self.depth -= 1;
+        self.h54_close(&start, &written, &h54_kept);
+        self.h57_skipped_end(&start, &h33_end, &written, alt_end.as_ref());
         Ok(next)
     }
 
@@ -4218,12 +4376,15 @@ impl Tx {
         let within = self.ex_within(m);
         let (mark, first, s) = (self.swrites.len(), self.masks.len() as u32, self.s.clone());
         self.h33_short(t, m, &s);
+        self.h65_short(t, m, &s);
         let before = self.allow.iter().find(|(u, _)| *u == t).map(|(_, a)| *a);
         self.skip_to(m, t, SkipMark { mark, others: vec![s], within, first });
+        self.h57_not_taken(m);
         self.h34_not_taken(m, t, before);
     }
 
     fn skip_to(&mut self, m: u32, t: usize, sm: SkipMark) {
+        self.h57_jump(t);
         let a = match self.allow.iter().position(|(u, _)| *u == t) {
             None => m,
             Some(p) => {
@@ -4268,11 +4429,13 @@ impl Tx {
         }
         let within = end.ex.masked && end.ex.ex_id.is_some_and(|e| self.mask_within(e, m));
         self.h33_short(far, m, &end.s);
+        self.h65_short(far, m, &end.s);
         self.skip_to(m, far, SkipMark { mark, others: vec![end.s], within, first });
         Ok(())
     }
 
     fn close_skip(&mut self, k: usize) -> Result<(), Error> {
+        self.h57_close(k);
         let Some(p) = self.allow.iter().position(|(u, _)| *u == k) else { return Ok(()) };
         if !self.loops.is_empty() || self.discarding > 0 {
             return err(format!("instruction {k}: a jump forward on no lane of a mask to code inside a loop is not written yet"));
@@ -4296,6 +4459,11 @@ impl Tx {
                     let here = self.outside(MRef::Id(c), a, sm.first, 0);
                     let same = here != MRef::Other && sm.others.iter().all(|o| self.outside(self.mref_in(o, lo), a, sm.first, 0) == here);
                     let same = same || self.h33_close(k, lo, c);
+                    if !same && !copies.contains_key(&c) {
+                        if let Some(p) = self.h65_close(k, lo, c, a, &mut lines) {
+                            copies.insert(c, Some(p));
+                        }
+                    }
                     let p = match copies.get(&c) {
                         Some(p) => *p,
                         None => {
@@ -4393,9 +4561,9 @@ impl Tx {
                 Err(_) => *self = snap,
                 ok => return ok,
             }
-            return self.lp_at(code, index, head, entry, latch, hi);
+            return self.h45_lp_at(code, index, head, entry, latch, hi);
         }
-        self.lp_at(code, index, head, head, latch, hi)
+        self.h45_lp_at(code, index, head, head, latch, hi)
     }
 
     fn lp_at(&mut self, code: &[Instr], index: &At, head: usize, entry: usize, latch: usize, hi: usize) -> Result<usize, Error> {
@@ -4405,6 +4573,7 @@ impl Tx {
         let wmark = self.swrites.len();
         let r = self.lp_in(code, index, head, entry, latch, cut);
         let l = self.loops.pop().unwrap();
+        self.h45_loop_end(l.divergent);
         let out = r?;
         let b = &code[latch];
         if l.divergent {
@@ -4501,7 +4670,8 @@ impl Tx {
             let mut written: Vec<u32> = self.swrites[wmark.min(self.swrites.len())..].to_vec();
             written.sort();
             written.dedup();
-            let keep = self.exit_masks(&l, &out, wmark, exit_mark, normal_end.as_ref(), cut);
+            let mut keep = self.exit_masks(&l, &out, wmark, exit_mark, normal_end.as_ref(), cut);
+            keep.extend(self.h60_keep(wmark));
             for &n in &written {
                 let n = n as usize;
                 if n < self.s.len() && matches!(self.s[n], S::Value | S::Mask(_) | S::MaskHi(_)) && !keep.contains(&n) {
@@ -4575,6 +4745,7 @@ impl Tx {
     fn lp_in(&mut self, code: &[Instr], index: &At, head: usize, enter_at: usize, latch: usize, cut: u32) -> Result<LoopOut, Error> {
         let b = &code[latch];
         let uncond = b.name == "S_BRANCH";
+        self.h40_loop(code, head, latch);
         let ngg_entry = self.ngg.loop_entry();
         let entry = self.path();
         let mut phis: BTreeMap<usize, u32> = BTreeMap::new();
@@ -4655,6 +4826,7 @@ impl Tx {
             Some(Cond::Uniform(c)) => Some(c.clone()),
             Some(Cond::Any { id, .. }) => Some(format!("!lm{id}")),
         };
+        let leave = self.h68_leave(leave, &cond, b.at, latch);
         if let Some(c) = leave {
             self.line(format!("if ({c}) {{"));
             self.line(latch_marker);
@@ -4663,6 +4835,7 @@ impl Tx {
         }
         self.loop_tail(code, index, head, enter_at, latch)?;
         let back = self.path();
+        self.h70_loop(&phis, &head_s, &entry, &back, ex_phi);
         for l in self.fixups_to(&back.s, &head_s)? {
             self.line(l);
         }
@@ -4682,6 +4855,7 @@ impl Tx {
     }
 
     fn loop_pass_reset(&mut self) {
+        self.h23.cur.clear();
         let l = self.loops.last_mut().unwrap();
         l.breaks.clear();
         l.nbreaks.clear();
@@ -4692,6 +4866,7 @@ impl Tx {
     }
 
     fn latch_decision(&mut self, cond: &Option<Cond>, b: &Instr) -> Result<(), Error> {
+        self.h23.cur.clear();
         match cond {
             Some(Cond::Any { id, if_some: true }) => {
                 let ex = if self.masked { self.ex_id } else { None };
@@ -4837,6 +5012,7 @@ impl Tx {
         for p in &paths[1..] {
             self.merge_into(&p.s, &p.u, Some(&mut *phis));
         }
+        self.h54_join(paths);
         let side = |tx: &Tx, s: &[S], n: usize| -> Side {
             match (tx.mask_in(s, n), &s[n]) {
                 (Some(_), S::Mask(id)) => Side::Id(*id),
@@ -4908,6 +5084,7 @@ impl Tx {
                 Side::Other => MRef::Other,
             }).collect());
         }
+        self.h65_join(&joined.iter().map(|(p, _)| *p).collect::<Vec<_>>(), paths.len());
         for (p, sides) in &joined {
             let quad = sides.iter().all(|x| match x {
                 Side::None | Side::All => true,
@@ -4929,6 +5106,8 @@ impl Tx {
                 }
             }
         }
+        self.h57_join(paths, &joined);
+        self.h60.tags = Tx::h60_join(&paths.iter().map(|p| p.h60.clone()).collect::<Vec<_>>());
         let first = &paths[0].ex;
         let ex = ExState {
             masked: any_masked,
@@ -4947,7 +5126,7 @@ impl Tx {
         for p in &paths[1..] {
             ngg.join(&p.ngg.0);
         }
-        let out = PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex, rtz, ngg: ngg::NggPath(ngg), h23: self.h23.cur.clone() };
+        let out = PathEnd { s: self.s.clone(), u: self.uniform.clone(), ex, rtz, ngg: ngg::NggPath(ngg), h23: self.h23.cur.clone(), h54: self.h54.clone(), h57: self.h57.on.clone(), h60: self.h60.tags.clone() };
         let mut fix = Vec::new();
         for p in paths {
             let mut f = self.fixups_to(&p.s, &out.s)?;
@@ -5587,7 +5766,11 @@ impl Tx {
         let body = match dim {
             0 => 1,
             1 | 4 => 2,
-            2 | 3 | 5 => 3,
+            2 | 5 => 3,
+            3 => {
+                self.h45_cube_check(i, suffix, gather, a16)?;
+                3
+            }
             d => return err(format!("{} of dimension {d} is not written yet", i.name)),
         };
         if dim == 3 && (grad || gather) {
@@ -5615,8 +5798,7 @@ impl Tx {
         };
         let vecn = |n: u32, parts: Vec<String>| format!("{}({})", ["float", "float2", "float3"][n as usize - 1], parts.join(", "));
         let coords: Vec<String> = (before..before + body).map(|k| comp(self, k)).collect();
-        let c = vecn(body, coords);
-        let c = if dim == 3 { format!("bb_cube_dir({c})") } else { c };
+        let c = if dim == 3 { self.h45_cube(i, &coords) } else { vecn(body, coords) };
         let t = self.table_texture(srsrc, dim, d16)?;
         let samp: Vec<S> = (0..4).map(|k| self.s[(ssamp + k) as usize].clone()).collect();
         let sm = self.sampler_kind(&samp, cmp)?;
@@ -6007,13 +6189,20 @@ impl Tx {
                 };
                 let u = uni(self, a) && uni(self, b);
                 let (e, uniform) = if self.masked { (format!("bb_ex && ({e})"), u && self.ex_uniform) } else { (e, u) };
+                let h65 = self.h65_cmp_facts()?;
                 if cmpx {
-                    self.set_exec(format!("({e})"), uniform, false);
+                    match h65 {
+                        Some(f) => self.set_exec_f(format!("({e})"), uniform, false, f)?,
+                        None => self.set_exec(format!("({e})"), uniform, false),
+                    }
                 } else {
                     if d >= 106 && d != 106 {
                         return err(format!("{n} into special register {d} is not written yet"));
                     }
                     let id = self.new_mask(uniform);
+                    if let Some(f) = h65 {
+                        self.mfacts[id as usize] = f;
+                    }
                     self.line(format!("lm{id} = {e};"));
                     self.set_mask(d, id);
                 }
@@ -6029,6 +6218,9 @@ impl Tx {
                 if self.is_mask(src) {
                     if matches!(i.name, "S_BCNT1_I32_B64" | "S_FF1_I32_B64" | "S_FLBIT_I32_B64") {
                         return self.mask_count(i);
+                    }
+                    if let Some(r) = self.h47_flbit(i) {
+                        return r;
                     }
                     return err(format!("{} on a lane mask is not written yet", i.name));
                 }
@@ -6799,6 +6991,7 @@ fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Opt
         s[0] = S::VbTable(false);
         s[1] = S::VbTable(true);
         s[2] = S::Value;
+        s[3] = S::Value;
     }
     let user_base = user.iter().filter(|(_, n)| *n != 0).map(|(sgpr, _)| *sgpr).min().unwrap_or(8).min(8);
     for &(sgpr, n) in user {
@@ -6827,13 +7020,18 @@ fn exports_tx_opts(stage: Stage, code: &[Instr], user: &[(u8, u8)], exports: Opt
             uniform[*v as usize] = false;
         }
     }
+    let entry43 = if stage == Stage::Vertex { h43::entry(code)? } else { h43::Entry::default() };
+    if entry43.instance {
+        uniform[3] = false;
+    }
     let mut tx = new_tx(stage, s, uniform, 8);
     tx.exports = exports;
     tx.wave32 = wave32;
     tx.h4.aon = aon;
-    tx.vgprs = entry.loads.iter().map(|(v, _)| v + 1).max().unwrap_or(0);
+    tx.vgprs = entry.loads.iter().map(|(v, _)| v + 1).max().unwrap_or(0).max(if entry43.instance { 4 } else { 0 });
     tx.h30 = entry;
     tx.wave_branches = wave_branches;
+    tx.h43 = entry43;
     run(tx, code)
 }
 
@@ -6859,8 +7057,16 @@ pub fn translate_with_inputs(code: &[Instr], inputs: &[VertexInput]) -> Result<T
     let mut uniform = vec![true; 256];
     uniform[0] = false;
     uniform[1] = false;
+    let entry43 = h43::entry_fetch(code)?;
+    if entry43.instance {
+        uniform[3] = false;
+    }
     let mut tx = new_tx(Stage::Vertex, s, uniform, 8);
     tx.inputs = Some(inputs.to_vec());
+    if entry43.instance {
+        tx.vgprs = tx.vgprs.max(4);
+    }
+    tx.h43 = entry43;
     run(tx, code)
 }
 
@@ -7104,6 +7310,8 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         masks: Vec::new(),
         uniform,
         h30: h30::Entry::default(),
+        h43: h43::Entry::default(),
+        h44: h44::H44::default(),
         numthreads: [1, 1, 1],
         group_sgprs: Vec::new(),
         tid_count: 0,
@@ -7151,6 +7359,7 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         slots: BTreeMap::new(),
         wave_branches: false,
         h4: Default::default(),
+        h46_stores: Vec::new(),
         wrap_at: 0,
         h6: h6::mode(),
         h9: h9::H9::new(),
@@ -7161,6 +7370,14 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         h33: h33::H33::new(h9::H9::new().on),
         h35: h35::H35::new(h9::H9::new().on),
         h34: h34::H34::default(),
+        h40: h40::H40::default(),
+        h41: h41::H41::new(),
+        h45: h45::H45::default(),
+        h54: h54::H54::default(),
+        h57: h57::H57::default(),
+        h60: h60::H60::default(),
+        h65: h65::H65::new(h9::H9::new().on),
+        h70: h70::H70::default(),
     }
 }
 
@@ -7173,6 +7390,7 @@ fn run(mut tx: Tx, code: &[Instr]) -> Result<Translation, Error> {
     tx.branch_targets = code.iter().filter(|i| is_branch(i.name)).filter_map(|i| branch_target(&index, i)).collect();
     tx.lane_vgprs_init(code);
     tx.h4.prepare(code, &index);
+    tx.h46_stores = h46::stores(code);
     tx.h9.prepare(code);
     tx.h24_prepare(code, &index);
     let what = format!("{:?} wave32 {} wave_branches {} h6 {} h9 {}", tx.stage, tx.wave32, tx.wave_branches, tx.h6, tx.h9.on);
@@ -7300,11 +7518,12 @@ fn emit(tx: Tx) -> Translation {
         }
         let _ = match r {
             Resource::TableWords { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}]; // bb_words: a descriptor's console dwords"),
+            Resource::RootAccelStruct { .. } | Resource::TableAccelStruct { .. } => writeln!(decl, "    RaytracingAccelerationStructure r{k} = ResourceDescriptorHeap[{idx}]; // bb_as: the PC structure for the console TLAS (h59.rs)"),
             Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::RootRwBuffer { .. } => writeln!(decl, "    RWByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableTyped { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableBuffer { .. } | Resource::VertexBuffer { .. } | Resource::RootBuffer { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableTexture { dim, .. } => {
-                let shape = match dim { 0 => "1D", 2 => "3D", 3 => "Cube", 4 => "1DArray", 5 => "2DArray", _ => "2D" };
+                let shape = match dim { 0 => "1D", 2 => "3D", 3 => "CubeArray", 4 => "1DArray", 5 => "2DArray", _ => "2D" };
                 writeln!(decl, "    Texture{shape}<float4> r{k} = ResourceDescriptorHeap[{idx}];")
             }
             Resource::StaticSampler(_) | Resource::TableSampler { .. } => writeln!(decl, "    SamplerState r{k} = SamplerDescriptorHeap[{idx}];"),
@@ -7328,6 +7547,7 @@ fn emit(tx: Tx) -> Translation {
     regs.push_str("    uint scc = 0u;
 ");
     regs.push_str(&tx.h30.hlsl());
+    regs.push_str(&tx.h43.hlsl(&tx.body));
     let mut named = vec![false; tx.masks.len()];
     let b = tx.body.as_bytes();
     for (k, _) in tx.body.match_indices("lm") {
@@ -7388,11 +7608,12 @@ fn hlsl_type(r: &Resource) -> String {
     match r {
         Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::RootRwBuffer { .. } => "RWByteAddressBuffer".into(),
         Resource::TableTyped { .. } | Resource::TableBuffer { .. } | Resource::VertexBuffer { .. } | Resource::RootBuffer { .. } | Resource::TableWords { .. } => "ByteAddressBuffer".into(),
-        Resource::TableTexture { dim, .. } => format!("Texture{}<float4>", tex(*dim)),
+        Resource::TableTexture { dim, .. } => format!("Texture{}<float4>", if *dim == 3 { "CubeArray" } else { tex(*dim) }),
         Resource::StaticSampler(_) | Resource::TableSampler { .. } => "SamplerState".into(),
         Resource::StaticSamplerCmp(_) | Resource::TableSamplerCmp { .. } => "SamplerComparisonState".into(),
         Resource::TableImage { dim, uav, .. } => format!("{}Texture{}<float4>", if *uav { "RW" } else { "" }, tex(*dim)),
         Resource::TableImageAtomic { dim, wide, .. } => format!("RWTexture{}<{}>", tex(*dim), if *wide { "uint64_t" } else { "uint" }),
+        Resource::RootAccelStruct { .. } | Resource::TableAccelStruct { .. } => "RaytracingAccelerationStructure".into(),
     }
 }
 
@@ -7577,6 +7798,11 @@ impl Translation {
         if self.body.contains("bb_fma16(") {
             let _ = writeln!(h, "{}", h10::FMA16_HLSL);
         }
+        if self.body.contains("bb_exp16(") {
+            let _ = writeln!(h, "{}", h46::exp16_hlsl());
+        } else if self.body.contains("bb_f16_rne(") {
+            let _ = writeln!(h, "{}", h46::F16_RNE_HLSL);
+        }
         if self.body.contains("bb_pknorm") {
             let _ = writeln!(h, "uint bb_norm16(uint b, uint k) {{ uint e = (b >> 23) & 0xFFu, s = 150u - e; if (e == 255u && (b & 0x7FFFFFu) != 0u) return 0u; if (e >= 127u) return k; if (e == 0u || s > 63u) return 0u; uint64_t X = uint64_t((b & 0x7FFFFFu) | 0x800000u) * uint64_t(k); return uint((X + (uint64_t(1) << (s - 1u))) >> s); }}");
             let _ = writeln!(h, "uint bb_pknorm_u16(float x) {{ uint b = asuint(x); return (b >> 31) != 0u ? 0u : bb_norm16(b, 65535u); }}");
@@ -7644,7 +7870,8 @@ impl Translation {
                     }
                     h.push_str("[WaveSize(32)]\n");
                 }
-                let _ = writeln!(h, "[numthreads({x}, {y}, {z})]\nvoid main(uint3 bb_gid : SV_GroupID, uint3 bb_tid : SV_GroupThreadID, uint bb_gidx : SV_GroupIndex) {{\n{}{}    uint m0 = 0u;", self.decl, self.regs);
+                let (params, quad) = h64::entry(&self.body, self.numthreads).unwrap_or_else(|| ("uint3 bb_gid : SV_GroupID, uint3 bb_tid : SV_GroupThreadID, uint bb_gidx : SV_GroupIndex".into(), String::new()));
+                let _ = writeln!(h, "[numthreads({x}, {y}, {z})]\nvoid main({params}) {{\n{quad}{}{}    uint m0 = 0u;", self.decl, self.regs);
                 if self.wave_lanes {
                     h.push_str(&wave::lane_prologue(lmap, lballot));
                     let bad = wave::lane_bad(threads);

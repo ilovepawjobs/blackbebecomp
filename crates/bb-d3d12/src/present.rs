@@ -197,6 +197,16 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
             save_frame(queue, &back, chain.width, chain.height, file.clone().into_os_string(), false, PRESENTS.load(Relaxed) + 1);
             crate::warn(format_args!("screenshot saved: {}", file.display()));
         }
+        {
+            static AT: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+            let at = AT.get_or_init(|| std::env::var("BLACKBEBE_SHOT_AT").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default());
+            let (frame, start) = (PRESENTS.load(Relaxed) + 1, crate::framenotes::scene_start());
+            if !at.is_empty() && start != 0 && at.iter().any(|n| start + n == frame) {
+                let file = crate::draw::crash_dir().join(format!("scene-{frame}-plus{}.bmp", frame - start));
+                save_frame(queue, &back, chain.width, chain.height, file.clone().into_os_string(), false, frame);
+                crate::warn(format_args!("scene picture saved: {}", file.display()));
+            }
+        }
         if std::env::var_os("BLACKBEBE_CAPTURE_SCREEN").is_some() && source.is_some() {
             capture(queue, &back, chain.width, chain.height);
         }

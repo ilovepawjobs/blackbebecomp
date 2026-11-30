@@ -20,6 +20,7 @@ struct Sample {
     gpu: Option<(f64, String)>,
     vram: Option<(u64, u64)>,
     ram: u64,
+    committed: u64,
 }
 
 static SAMPLE: Mutex<Option<Sample>> = Mutex::new(None);
@@ -84,8 +85,8 @@ fn text(render: (u64, u32), window: (u32, u32)) -> String {
     };
     let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
     t += &match s.vram {
-        Some((used, budget)) => format!("VRAM {:.1} / {:.1} GB   RAM {:.1} GB\n", gb(used), gb(budget), gb(s.ram)),
-        None => format!("RAM  {:.1} GB\n", gb(s.ram)),
+        Some((used, budget)) => format!("VRAM {:.1} GB used (budget {:.1})   RAM {:.1} GB in use, {:.1} GB committed\n", gb(used), gb(budget), gb(s.ram), gb(s.committed)),
+        None => format!("RAM  {:.1} GB in use, {:.1} GB committed\n", gb(s.ram), gb(s.committed)),
     };
     t += &format!("{}x{} -> window {}x{}", render.0, render.1, window.0, window.1);
     t
@@ -171,7 +172,8 @@ fn sampler() {
             }
             let mut pm = PROCESS_MEMORY_COUNTERS { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
             if K32GetProcessMemoryInfo(me, &mut pm, pm.cb).as_bool() {
-                s.ram = pm.PagefileUsage as u64;
+                s.ram = pm.WorkingSetSize as u64;
+                s.committed = pm.PagefileUsage as u64;
             }
             *SAMPLE.lock().unwrap() = Some(s);
         }
@@ -185,6 +187,16 @@ fn adapter() -> Option<IDXGIAdapter3> {
         let f: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
         f.EnumAdapterByLuid(luid).ok()
     }
+}
+
+pub(crate) fn vram_room(fraction: f64) -> bool {
+    static ADAPTER: std::sync::OnceLock<Option<IDXGIAdapter3>> = std::sync::OnceLock::new();
+    let Some(a) = ADAPTER.get_or_init(adapter).as_ref() else { return true };
+    let mut m = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    if unsafe { a.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut m) }.is_err() || m.Budget == 0 {
+        return true;
+    }
+    (m.CurrentUsage as f64) < fraction * m.Budget as f64
 }
 
 struct Overlay {

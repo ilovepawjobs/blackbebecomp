@@ -50,6 +50,27 @@ pub struct State {
     pub derived: Vec<Vec<u8>>,
     pub meta: Vec<(String, Vec<u8>)>,
     pub inputs: Vec<InputElement>,
+    pub topology_type: u32,
+}
+
+pub const TOPOLOGY_TYPE_RECT: u32 = 19;
+pub const TOPOLOGY_TYPE_QUAD: u32 = 32;
+
+pub fn serialized_topology_type(meta: &[u8]) -> Option<u32> {
+    let w = |i: usize| u32::from_le_bytes([meta[4 * i], meta[4 * i + 1], meta[4 * i + 2], meta[4 * i + 3]]);
+    if meta.len() < 80 || w(1) != 0x1000 || w(7) != u32::MAX || meta[39] != 0 {
+        return None;
+    }
+    Some(meta[38] as u32)
+}
+
+impl State {
+    pub fn primitive_topology_type(&self) -> Option<u32> {
+        match self.meta.iter().find(|(n, _)| n == "meta") {
+            Some((_, m)) => serialized_topology_type(m),
+            None => Some(self.topology_type).filter(|t| *t != 0),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -152,7 +173,7 @@ fn make(s: State, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
 
 unsafe fn compute(desc: *const ComputeDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     let Some(d) = (unsafe { desc.as_ref() }) else { return crate::E_INVALIDARG };
-    make(State { compute: true, root_signature: d.root_signature, shaders: vec![("cs", d.cs.bytes())], derived: Vec::new(), meta: Vec::new(), inputs: Vec::new() }, riid, out)
+    make(State { compute: true, root_signature: d.root_signature, shaders: vec![("cs", d.cs.bytes())], derived: Vec::new(), meta: Vec::new(), inputs: Vec::new(), topology_type: 0 }, riid, out)
 }
 
 unsafe fn graphics(desc: *const GraphicsDescStart, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
@@ -173,7 +194,8 @@ unsafe fn graphics(desc: *const GraphicsDescStart, riid: *const Guid, out: *mut 
         ]
     };
     let inputs = unsafe { input_layout(base.add(std::mem::offset_of!(G, InputLayout))) };
-    make(State { compute: false, root_signature: d.root_signature, shaders, derived, meta: Vec::new(), inputs }, riid, out)
+    let topology_type = unsafe { (base.add(std::mem::offset_of!(G, PrimitiveTopologyType)) as *const u32).read_unaligned() };
+    make(State { compute: false, root_signature: d.root_signature, shaders, derived, meta: Vec::new(), inputs, topology_type }, riid, out)
 }
 
 unsafe fn state_record(ty: u32, at: *const u8, size: usize) -> Vec<u8> {
@@ -224,6 +246,7 @@ pub unsafe extern "system" fn create_pipeline_state(_device: *mut Header, desc: 
     let mut compute = false;
     let mut derived = Vec::new();
     let mut inputs = Vec::new();
+    let mut topology_type = 0;
     while at + 4 <= d.size {
         let t = unsafe { (d.stream.add(at) as *const u32).read_unaligned() };
         let Some(&(_, off, size)) = SUBOBJECTS.iter().find(|s| s.0 == t) else {
@@ -253,12 +276,13 @@ pub unsafe extern "system" fn create_pipeline_state(_device: *mut Header, desc: 
             8 => derived.push(unsafe { state_record(2, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>()) }),
             11 | 21 => derived.push(unsafe { state_record(0, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC>()) }),
             12 => inputs = unsafe { input_layout(payload) },
+            14 => topology_type = unsafe { (payload as *const u32).read_unaligned() },
             10 => derived.push(unsafe { state_record(1, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC>()) }),
             _ => {}
         }
         at += size;
     }
-    make(State { compute, root_signature, shaders, derived, meta: Vec::new(), inputs }, riid, out)
+    make(State { compute, root_signature, shaders, derived, meta: Vec::new(), inputs, topology_type }, riid, out)
 }
 
 #[repr(C)]
@@ -308,7 +332,7 @@ unsafe fn deserialize(compute: bool, desc: *const DeserializeDesc, riid: *const 
             shaders.push((*n, code));
         }
     }
-    let state = State { compute, root_signature: d.root_signature, shaders, derived: Vec::new(), meta, inputs: Vec::new() };
+    let state = State { compute, root_signature: d.root_signature, shaders, derived: Vec::new(), meta, inputs: Vec::new(), topology_type: 0 };
     let n = MADE.fetch_add(1, Relaxed);
     if n < 4 || n % 500 == 0 {
         crate::trace(format_args!("serialized pipeline state {n} ({}): packet {} bytes, metadata {} bytes", if compute { "compute" } else { "graphics" }, packet.len(), metadata.len()));
@@ -337,7 +361,7 @@ pub unsafe extern "system" fn create_derived_graphics_pipeline_state_x(_device: 
     for i in 0..count as usize {
         derived.push(unsafe { std::slice::from_raw_parts(descs.add(i * DERIVED_DESC_SIZE), DERIVED_DESC_SIZE) }.to_vec());
     }
-    let s = State { compute: src.compute, root_signature: src.root_signature, shaders: src.shaders.clone(), derived, meta: src.meta.clone(), inputs: src.inputs.clone() };
+    let s = State { compute: src.compute, root_signature: src.root_signature, shaders: src.shaders.clone(), derived, meta: src.meta.clone(), inputs: src.inputs.clone(), topology_type: src.topology_type };
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     unsafe { crate::common::hand_out(object, riid, out) }

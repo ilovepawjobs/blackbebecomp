@@ -177,9 +177,9 @@ impl Tx {
         let comps: Vec<char> = (0..4).filter(|c| dmask >> c & 1 == 1).map(|c| ['x', 'y', 'z', 'w'][c as usize]).collect();
         for (k, pair) in comps.chunks(2).enumerate() {
             let v = self.vgpr(vdata + k as u32);
-            let lo = format!("(f32tof16({out}.{}) & 0xFFFFu)", pair[0]);
+            let lo = format!("bb_f16_rne({out}.{})", pair[0]);
             match pair.get(1) {
-                Some(c) => self.line(format!("{v} = {lo} | ((f32tof16({out}.{c}) & 0xFFFFu) << 16);")),
+                Some(c) => self.line(format!("{v} = {lo} | (bb_f16_rne({out}.{c}) << 16);")),
                 None => self.line(format!("{v} = ({v} & 0xFFFF0000u) | {lo};")),
             }
         }
@@ -271,7 +271,7 @@ mod tests {
         let e = with_d16_sample(false, || translate_compute(&ins, RSRC2, [64, 1, 1])).err().expect("refused").0;
         assert!(e.contains("with D16, TFE or LWE is not written yet"), "{e}");
         let h = with_d16_sample(true, || translate_compute(&ins, RSRC2, [64, 1, 1])).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
-        assert!(h.contains("v4 = (f32tof16(c20.x) & 0xFFFFu) | ((f32tof16(c20.y) & 0xFFFFu) << 16);") && h.contains("v5 = (f32tof16(c20.z) & 0xFFFFu) | ((f32tof16(c20.w) & 0xFFFFu) << 16);"), "{h}");
+        assert!(h.contains("v4 = bb_f16_rne(c20.x) | (bb_f16_rne(c20.y) << 16);") && h.contains("v5 = bb_f16_rne(c20.z) | (bb_f16_rne(c20.w) << 16);"), "{h}");
         dxc(&h, "cs_6_6", "d16s");
     }
 

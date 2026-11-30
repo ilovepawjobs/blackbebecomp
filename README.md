@@ -24,21 +24,23 @@ What it does today:
 
 - Loads the title's executable and runs it from its entry point into its render loop.
 - Start screens, menus, the intro video, the loading screen and the title's own interface text draw.
-- A picture of the 3D scene now reaches the screen, but it is badly wrong (see below).
+- A picture of the 3D scene now reaches the screen, but it is badly wrong (see below). The first lit world
+  geometry (part of one building) now shows; most of the scene is still black.
 - Saving works: the title's own autosaves and settings are written and read back.
 - Keyboard input as a virtual controller (off by default, see below).
 
 What does not work:
 
-- **The 3D picture is broken.** The frame is cut along the screen's diagonal (a rectangle pass is drawn as one
-  triangle; cause found, fix in progress), brightness is wrong, and most of the scene's geometry and shading
-  is missing.
-- About 29 % of the title's shader pipelines do not translate yet (20,050 of 28,139 do). Every draw or compute
+- **The 3D picture is broken.** Most of the scene's geometry and shading is missing, lighting is blocky because
+  the depth buffer is mostly unwritten (indirect draws are switched off after a graphics-device loss), and
+  brightness is wrong.
+- About 22 % of the title's shader pipelines do not translate yet (about 22,070 of 28,139 do). Every draw or compute
   job whose shader does not translate, or whose resources cannot be bound, is skipped. A translated shader is
   not yet a verified one.
-- It is very slow: 3 to 14 frames per second in the scene. The cost is in moving the title's buffers to the
-  graphics card every frame; that work has only started.
-- No ray tracing. Audio is partial.
+- It is very slow: 3 to 7 frames per second in the scene in the latest runs, with the graphics card mostly
+  idle: the cost is on the processor side (moving the title's buffers to the card, keeping descriptor tables in
+  step). Reading the title's memory in place on the card is being built.
+- No ray tracing yet (a builder on the PC's own ray tracing exists but is off). Audio is partial.
 - It can lose the graphics device or hang.
 - It has only been run on one PC with one NVIDIA card. Nothing else is tested.
 
@@ -99,7 +101,9 @@ These are for finding out why the picture is wrong; none of them makes it right.
 
 Keyboard controls and the first window-close handling were contributed by @aidenhrld (pull request 1).
 Bounds checks in the executable reader and launcher start-up error reporting with its tests were contributed by
-@NoobDeveloper2021 (pull requests 2 and 3).
+@NoobDeveloper2021 (pull requests 2 and 3). The audio converter's start-frame fix, audio client clean-up and
+separate shader-cache temporary files are by @NoobDeveloper2021 (pull requests 9, 14 and 15); the plain-draw
+start-vertex fix is by @User139391 (pull request 11).
 
 ## License
 
