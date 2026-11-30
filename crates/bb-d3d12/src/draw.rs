@@ -807,43 +807,26 @@ impl Pc {
         let mut g = RESIDENT.lock().unwrap();
         let map = g.get_or_insert_with(HashMap::new);
         if !map.contains_key(&(va, bytes)) {
-            let total: u64 = map.keys().map(|k| k.1).sum::<u64>() * RESIDENT_COPIES as u64;
-            if total + bytes * RESIDENT_COPIES as u64 > RESIDENT_BUDGET {
-                return Err(format!("resident copies would pass {} MB", RESIDENT_BUDGET >> 20));
-            }
-            let device = crate::device::device().ok_or("no device")?;
-            let copies = unsafe {
-                let dev = &crate::device::state(device).pc;
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes.next_multiple_of(65536), Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
-                let mut v = Vec::new();
-                for _ in 0..RESIDENT_COPIES {
-                    let mut r: Option<ID3D12Resource> = None;
-                    dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r).map_err(|e| format!("a resident copy of {bytes} bytes: {e}"))?;
-                    let r = r.ok_or("no resource")?;
-                    let mut p = std::ptr::null_mut();
-                    r.Map(0, None, Some(&mut p)).map_err(|e| format!("mapping a resident copy: {e}"))?;
-                    v.push((r, p as usize, Vec::new()));
-                }
-                v
-            };
-            map.insert((va, bytes), Arc::new(Mutex::new(Resident { copies, versions: Default::default(), hashed: u64::MAX })));
-            RESIDENT_BYTES.fetch_add(bytes * RESIDENT_COPIES as u64, Relaxed);
+            map.insert((va, bytes), Arc::new(Mutex::new(Resident { copies: Default::default(), versions: Default::default(), hashed: u64::MAX })));
         }
         let view = map.get(&(va, bytes)).unwrap().clone();
         drop(g);
         let mut rg = view.lock().unwrap();
         let r = &mut *rg;
+        if r.copies[copy].is_none() {
+            let device = crate::device::device().ok_or("no device")?;
+            r.copies[copy] = Some(ResidentCopy::new(unsafe { &crate::device::state(device).pc }, bytes)?);
+        }
         if r.hashed != frame {
             let t = std::time::Instant::now();
             r.versions.update(va, bytes);
             r.hashed = frame;
             RESIDENT_HASH_US.fetch_add(t.elapsed().as_micros() as u64, Relaxed);
         }
-        let (res, cpu, held) = &mut r.copies[copy];
-        let copied = unsafe { r.versions.bring(va, bytes, *cpu as *mut u8, held) };
+        let snapshot = r.copies[copy].as_mut().unwrap();
+        let copied = unsafe { r.versions.bring(va, bytes, snapshot.cpu as *mut u8, &mut snapshot.versions) };
         RESIDENT_COPIED.fetch_add(copied, Relaxed);
-        let res = res.clone();
+        let res = snapshot.resource.clone();
         drop(rg);
         self.raw_view_of(&res, 0, bytes, false).map(|v| v.0)
     }
@@ -927,6 +910,15 @@ struct Pipeline {
 
 unsafe impl Send for Pipeline {}
 unsafe impl Sync for Pipeline {}
+
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        let address = self as *const Self as usize;
+        if let Some(refused) = PC_REFUSED.lock().unwrap().as_mut() {
+            refused.retain(|key| key.0 != address);
+        }
+    }
+}
 
 fn pending_mark(e: String) -> String {
     if e.contains(crate::dxc::PENDING) {
@@ -1062,9 +1054,18 @@ impl Drop for BuildSpent {
     }
 }
 
+static PIPELINES: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
+static COMPUTE_PIPELINES: Mutex<Option<HashMap<usize, Result<Arc<ComputePipeline>, String>>>> = Mutex::new(None);
+
+pub(crate) fn release_pipeline(pso: usize) {
+    let graphics = PIPELINES.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
+    let compute = COMPUTE_PIPELINES.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
+    drop(graphics);
+    drop(compute);
+}
+
 fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
-    static CACHE: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
-    if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
+    if let Some(r) = PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
         if !retry_now(r) {
             return r.clone();
         }
@@ -1084,7 +1085,7 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
                         crate::census::dump_refused(pso, e);
                     }
                 }
-                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
+                PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
                 if let Some(b) = BUILDING.lock().unwrap().as_mut() {
                     b.remove(&pso);
                 }
@@ -1110,7 +1111,7 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
             crate::census::dump_refused(pso, e);
         }
     }
-    CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    PIPELINES.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
     r
 }
 
@@ -2690,9 +2691,47 @@ const RESIDENT_COPIES: usize = 4;
 const RESIDENT_BUDGET: u64 = 6 << 30;
 
 struct Resident {
-    copies: Vec<(ID3D12Resource, usize, Vec<u64>)>,
+    copies: [Option<ResidentCopy>; RESIDENT_COPIES],
     versions: crate::watched::Versions,
     hashed: u64,
+}
+
+struct ResidentCopy {
+    resource: ID3D12Resource,
+    cpu: usize,
+    versions: Vec<u64>,
+    bytes: u64,
+}
+
+impl ResidentCopy {
+    fn new(device: &ID3D12Device, bytes: u64) -> Result<Self, String> {
+        let bytes = bytes.checked_next_multiple_of(65536).ok_or("resident copy size overflow")?;
+        RESIDENT_BYTES.fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes).filter(|total| *total <= RESIDENT_BUDGET))
+            .map_err(|_| format!("resident copies would pass {} MB", RESIDENT_BUDGET >> 20))?;
+        let allocated = unsafe {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut resource: Option<ID3D12Resource> = None;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut resource)
+                .map_err(|e| format!("a resident copy of {bytes} bytes: {e}"))
+                .and_then(|_| {
+                    let resource = resource.ok_or("no resource")?;
+                    let mut cpu = std::ptr::null_mut();
+                    resource.Map(0, None, Some(&mut cpu)).map_err(|e| format!("mapping a resident copy: {e}"))?;
+                    Ok(Self { resource, cpu: cpu as usize, versions: Vec::new(), bytes })
+                })
+        };
+        if allocated.is_err() {
+            RESIDENT_BYTES.fetch_sub(bytes, Relaxed);
+        }
+        allocated
+    }
+}
+
+impl Drop for ResidentCopy {
+    fn drop(&mut self) {
+        RESIDENT_BYTES.fetch_sub(self.bytes, Relaxed);
+    }
 }
 
 unsafe impl Send for Resident {}
@@ -2891,8 +2930,7 @@ fn compute_root() -> Option<&'static ID3D12RootSignature> {
 }
 
 fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
-    static CACHE: Mutex<Option<HashMap<usize, Result<Arc<ComputePipeline>, String>>>> = Mutex::new(None);
-    if let Some(r) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
+    if let Some(r) = COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
         if !retry_now(r) {
             return r.clone();
         }
@@ -2910,7 +2948,7 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
                     Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
                     Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
                 }
-                CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
+                COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
                 if let Some(b) = BUILDING.lock().unwrap().as_mut() {
                     b.remove(&pso);
                 }
@@ -2934,7 +2972,7 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
         Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
         Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
     }
-    CACHE.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    COMPUTE_PIPELINES.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
     r
 }
 
@@ -4222,5 +4260,108 @@ mod view_range_tests {
             assert!(view_range_at(at, 64, 1000, false).unwrap_err().contains("multiple of 16"), "{at}");
         }
         assert!(view_range_at(u64::MAX - 3, 64, 1000, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod pipeline_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn pipeline_cache_follows_the_final_source_reference() {
+        let code = bb_shader::decode::decode(&0xBF810000u32.to_le_bytes()).unwrap();
+        for _ in 0..128 {
+            let desc = crate::pso::ComputeDesc {
+                root_signature: std::ptr::null_mut(),
+                cs: crate::pso::Bytecode { code: std::ptr::null(), length: 0 },
+                node_mask: 0,
+                cached: crate::pso::Bytecode { code: std::ptr::null(), length: 0 },
+                flags: 0,
+            };
+            let mut source = std::ptr::null_mut();
+            let hr = unsafe { crate::pso::create_compute_pipeline_state(std::ptr::null_mut(), &desc, &crate::slots::IID_D3D12_PIPELINE_STATE, &mut source) };
+            assert_eq!(hr, crate::S_OK);
+            let source = source as *mut Header;
+            let key = source as usize;
+            let translated = Arc::new(ComputePipeline {
+                t: translate::translate_compute(&code, 0, [1, 1, 1]).unwrap(),
+                dxil: vec![0; 1024 * 1024],
+                pso: Mutex::new(None),
+                making: std::sync::atomic::AtomicU8::new(0),
+            });
+            let weak = Arc::downgrade(&translated);
+            COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Ok(translated));
+            PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Err("refused".into()));
+            unsafe { crate::object::keep(source) };
+            unsafe { crate::object::unkeep(source) };
+            assert!(weak.upgrade().is_some());
+            unsafe { crate::object::unkeep(source) };
+            assert!(weak.upgrade().is_none());
+            assert!(!COMPUTE_PIPELINES.lock().unwrap().as_ref().unwrap().contains_key(&key));
+            assert!(!PIPELINES.lock().unwrap().as_ref().unwrap().contains_key(&key));
+        }
+    }
+
+    #[test]
+    fn graphics_pipeline_releases_its_target_failures() {
+        let code = bb_shader::decode::decode(&0xBF810000u32.to_le_bytes()).unwrap();
+        let pipeline = Arc::new(Pipeline {
+            vs: translate::translate_compute(&code, 0, [1, 1, 1]).unwrap(),
+            ps: translate::translate_compute(&code, 0, [1, 1, 1]).unwrap(),
+            vs_dxil: Vec::new(),
+            ps_dxil: Vec::new(),
+            count: 0,
+            blend: D3D12_BLEND_DESC::default(),
+            rasterizer: None,
+            depth: None,
+            rect_gs: OnceLock::new(),
+            by_targets: Mutex::new(HashMap::new()),
+            mesh: false,
+        });
+        let key = (Arc::as_ptr(&pipeline) as usize, vec![28], 4);
+        PC_REFUSED.lock().unwrap().get_or_insert_with(Default::default).insert(key.clone());
+        drop(pipeline);
+        assert!(!PC_REFUSED.lock().unwrap().as_ref().unwrap().contains(&key));
+    }
+}
+
+#[cfg(test)]
+mod resident_cache_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+
+    #[test]
+    fn resident_cache_allocates_only_the_used_snapshot() {
+        unsafe {
+            assert_eq!(crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), crate::S_OK);
+            let pc = pc().unwrap();
+            let bytes = 65540u64;
+            let source = VirtualAlloc(std::ptr::null(), bytes as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
+            assert_ne!(source, 0);
+            (source as *mut u32).write(0x12345678);
+            let before = RESIDENT_BYTES.load(Relaxed);
+            for _ in 0..128 {
+                pc.resident_view(source, bytes).unwrap();
+            }
+            let entry = RESIDENT.lock().unwrap().as_ref().unwrap().get(&(source, bytes)).unwrap().clone();
+            {
+                let resident = entry.lock().unwrap();
+                assert_eq!(resident.copies.iter().filter(|r| r.is_some()).count(), 1);
+                let snapshot = resident.copies.iter().flatten().next().unwrap();
+                assert_eq!(snapshot.bytes, 131072);
+                assert_eq!(snapshot.resource.GetDesc().Width, 131072);
+                assert_eq!((snapshot.cpu as *const u32).read(), 0x12345678);
+            }
+            assert_eq!(RESIDENT_BYTES.load(Relaxed), before + 131072);
+            let device = crate::device::device().unwrap();
+            let device = &crate::device::state(device).pc;
+            assert!(ResidentCopy::new(device, RESIDENT_BUDGET + 1).is_err());
+            assert!(ResidentCopy::new(device, u64::MAX).is_err());
+            assert_eq!(RESIDENT_BYTES.load(Relaxed), before + 131072);
+            drop(entry);
+            RESIDENT.lock().unwrap().as_mut().unwrap().remove(&(source, bytes));
+            assert_eq!(RESIDENT_BYTES.load(Relaxed), before);
+            assert_ne!(VirtualFree(source as *mut _, 0, MEM_RELEASE), 0);
+        }
     }
 }

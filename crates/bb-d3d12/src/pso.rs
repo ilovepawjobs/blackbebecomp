@@ -105,6 +105,7 @@ fn dump_as(n: u32, kind: &str, bytes: &[u8]) {
 }
 
 unsafe fn destroy(this: *mut Header) {
+    crate::draw::release_pipeline(this as usize);
     unsafe {
         drop(Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read()));
         object::free_object(this, SIZE);
