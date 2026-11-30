@@ -809,6 +809,10 @@ fn texture_layout_words(mut words: Words, resource: &crate::resource::ResourceDe
             }
             let word5 = if matches!(desc, ViewDesc::Uav(_)) { raw[5] & !0x0070_0000 } else { raw[5] };
             words.set(5, 8, 24, word5 >> 8);
+            if resource.sample_count == 1 && resource.flags & 0x400002 == 0 && raw[6] == 0 && raw[7] == 0 {
+                words.set(6, 0, 32, raw[6]);
+                words.set(7, 0, 32, raw[7]);
+            }
         }
     }
     words
@@ -1095,8 +1099,10 @@ mod tests {
         let mut mismatches = Vec::new();
         for line in cases.lines().filter(|l| l.starts_with("case ")) {
             let f: Vec<u32> = line.split_whitespace().skip(1).map(|v| v.parse().unwrap()).collect();
-            assert_eq!(f.len(), 23);
-            let r = crate::resource::ResourceDesc { dimension: f[0], width: f[1] as u64, height: f[2], depth_or_array_size: f[3] as u16, mip_levels: f[4] as u16, format: f[5], sample_count: 1, layout: f[14], flags: 4, ..Default::default() };
+            assert!(matches!(f.len(), 23 | 26));
+            let flags = f.get(23).copied().unwrap_or(4);
+            let address = if f.len() == 26 { f[24] as u64 | (f[25] as u64) << 32 } else { 0x123450000 };
+            let r = crate::resource::ResourceDesc { dimension: f[0], width: f[1] as u64, height: f[2], depth_or_array_size: f[3] as u16, mip_levels: f[4] as u16, format: f[5], sample_count: 1, layout: f[14], flags, ..Default::default() };
             let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f[5] as i32);
             let desc = if f[6] == 0 {
                 let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format, ViewDimension: D3D12_SRV_DIMENSION(f[7] as i32), Shader4ComponentMapping: f[8], ..Default::default() };
@@ -1117,8 +1123,8 @@ mod tests {
                 }
                 ViewDesc::Uav(v)
             };
-            let words = view_words(0x123450000, r, desc).unwrap();
-            assert_eq!(&words.known[..6], &[u32::MAX; 6], "native case {count}");
+            let words = view_words(address, r, desc).unwrap();
+            assert_eq!(words.known, [u32::MAX; 8], "native case {count}");
             for word in 0..8 {
                 if (words.w[word] ^ f[15 + word]) & words.known[word] != 0 {
                     mismatches.push(format!("case {count} format {} dimension {} view {} kind {} mip {} word {word}: host {:08x}, reference {:08x}, known {:08x}", f[5], f[0], f[7], f[6], f[9], words.w[word], f[15 + word], words.known[word]));
@@ -1148,6 +1154,8 @@ mod tests {
             assert_eq!(after.known[3], u32::MAX);
             assert_eq!(after.w[5] & 0xffff_ff00, sdk[5] & 0xffff_ff00);
             assert_eq!(after.known[5], u32::MAX);
+            assert_eq!(&after.w[6..], &[0; 2]);
+            assert_eq!(&after.known[6..], &[u32::MAX; 2]);
             let mut restored = after;
             assert_eq!(after.w[3] & 0xfff, sdk[3] & 0xfff);
             assert_eq!(after.w[3] >> 28, sdk[3] >> 28);
@@ -1155,6 +1163,8 @@ mod tests {
             restored.known[3] = before.known[3];
             restored.w[5] &= 0xff;
             restored.known[5] &= 0xff;
+            restored.w[6..].copy_from_slice(&before.w[6..]);
+            restored.known[6..].copy_from_slice(&before.known[6..]);
             assert_eq!(restored, before);
             view.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0);
             assert_eq!(texture_layout_words(before, &resource, ViewDesc::Srv(view)), before);
