@@ -130,7 +130,8 @@ fn mesh_tx(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Transla
     if !matches!(info.topology, 1 | 2) {
         return err(format!("mesh output primitive type {} is not written yet", info.topology));
     }
-    let mut s = vec![S::Unknown; 128];
+    let mut s = vec![S::Uninit; 108];
+    s.resize(128, S::Unknown);
     s[3] = S::WaveInfo;
     for &(sgpr, n) in user {
         for k in 0..n {
@@ -141,7 +142,7 @@ fn mesh_tx(code: &[Instr], user: &[(u8, u8)], info: &MeshInfo) -> Result<Transla
         }
     }
     for n in 16..48u8 {
-        if matches!(s[n as usize], S::Unknown) {
+        if matches!(s[n as usize], S::Unknown | S::Uninit) {
             s[n as usize] = S::User(n - 16);
         }
     }

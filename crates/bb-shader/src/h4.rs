@@ -407,7 +407,7 @@ impl Tx {
             "S_LOAD_DWORD" | "S_LOAD_DWORDX2" | "S_LOAD_DWORDX4" | "S_LOAD_DWORDX8" | "S_LOAD_DWORDX16" if pc(self, i.bits(5, 0) * 2) => Some(self.pc_smem(i, false)),
             "S_BUFFER_LOAD_DWORD" | "S_BUFFER_LOAD_DWORDX2" | "S_BUFFER_LOAD_DWORDX4" | "S_BUFFER_LOAD_DWORDX8" | "S_BUFFER_LOAD_DWORDX16" if pc(self, i.bits(5, 0) * 2) => Some(self.pc_smem(i, true)),
             "BUFFER_LOAD_DWORD" | "BUFFER_LOAD_DWORDX2" | "BUFFER_LOAD_DWORDX3" | "BUFFER_LOAD_DWORDX4" if pc(self, i.bits(52, 48) * 4) => Some(self.pc_mubuf(i)),
-            "S_CSELECT_B32" if self.h4.aon && self.wave32 && i.bits(22, 16) < 106 && matches!(i.src(7, 0), Operand::Int(-1) | Operand::Int(0)) && matches!(i.src(15, 8), Operand::Int(-1) | Operand::Int(0)) => {
+            "S_CSELECT_B32" if self.h4.aon && self.wave32 && i.bits(22, 16) < 108 && matches!(i.src(7, 0), Operand::Int(-1) | Operand::Int(0)) && matches!(i.src(15, 8), Operand::Int(-1) | Operand::Int(0)) => {
                 Some(self.cselect_mask(i))
             }
             _ => None,

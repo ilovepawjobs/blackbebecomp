@@ -1,11 +1,13 @@
 
 use super::*;
 
-const NULL_KINDS: u32 = 7;
+const NULL_KINDS: u32 = 8;
 pub(super) const PAGE_SLOTS: u32 = 2048;
 const SAMPLER_RING_MIN: u32 = 256;
 const FILLS_PER_SYNC: usize = 64;
 pub(super) const VIEWS_MAX: u32 = 1_000_000;
+const META_HEADER: u32 = 16;
+const META_SLOT: u32 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Layout {
@@ -23,11 +25,15 @@ pub(super) struct Layout {
 
 impl Layout {
     pub fn views_total(&self) -> u32 {
-        self.page_table + 2
+        self.page_table + 3
     }
 
     pub fn words_view(&self) -> u32 {
         self.page_table + 1
+    }
+
+    pub fn typed_meta_view(&self) -> u32 {
+        self.page_table + 2
     }
 
     pub fn pool_slots(&self) -> u32 {
@@ -62,7 +68,7 @@ pub(super) fn plan(heaps: &[(u64, usize, u32)], visible: &[u64], ring_views: u32
         Some((b, bytes, _)) if (bytes / 16) as u32 + 1 + SAMPLER_RING_MIN <= samplers_total => (b, (bytes / 16) as u32),
         _ => (0, 0),
     };
-    let room = views_max.checked_sub(ring_views + NULL_KINDS + 2)? / PAGE_SLOTS;
+    let room = views_max.checked_sub(ring_views + NULL_KINDS + 3)? / PAGE_SLOTS;
     let pool_pages = view_slots.div_ceil(PAGE_SLOTS).min(room);
     if pool_pages == 0 {
         return None;
@@ -106,6 +112,15 @@ pub(super) fn make_nulls(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_
 }
 
 fn write_null(dev: &ID3D12Device, h: D3D12_CPU_DESCRIPTOR_HANDLE, k: u32) {
+    if k == 7 {
+        let u = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+        };
+        unsafe { dev.CreateUnorderedAccessView(None, None, Some(&u), h) };
+        return;
+    }
     let mut d = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
     unsafe {
         match k {
@@ -152,7 +167,8 @@ pub(super) fn null_index(m: &Layout, r: &Resource) -> Result<u32, String> {
         _ => 3,
     };
     Ok(match r {
-        Resource::TableBuffer { .. } => m.nulls,
+        Resource::TableBuffer { .. } | Resource::TableTyped { .. } => m.nulls,
+        Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } => m.nulls + 7,
         Resource::TableTexture { dim, .. } => m.nulls + if *dim == 3 { 3 } else { tex(*dim) },
         Resource::TableImage { dim, uav: false, .. } => m.nulls + tex(*dim),
         Resource::TableSampler { .. } | Resource::TableSamplerCmp { .. } => m.null_sampler,
@@ -161,13 +177,20 @@ pub(super) fn null_index(m: &Layout, r: &Resource) -> Result<u32, String> {
     })
 }
 
+#[derive(Clone, Copy, Default)]
+struct SlotMeta {
+    typed_srv_bad: bool,
+    typed_uav_fmt: u16,
+    typed_uav_bad: bool,
+}
+
 #[derive(Default)]
 pub(super) struct SyncState {
     views: Vec<[u64; 3]>,
     samplers: Vec<[u64; 2]>,
     frame: Option<u64>,
     unfilled: Vec<usize>,
-    buffer_slots: HashMap<u64, D3D12_CPU_DESCRIPTOR_HANDLE>,
+    buffer_slots: HashMap<u64, (D3D12_CPU_DESCRIPTOR_HANDLE, u32)>,
     pub cpu_buffers: u64,
     pub uav_textures: u64,
     pub other: u64,
@@ -181,6 +204,13 @@ pub(super) struct SyncState {
     words_unknown: Vec<bool>,
     pub words_unknown_slots: u64,
     words_unknown_why: String,
+    typed_meta: Option<(ID3D12Resource, usize)>,
+    slot_meta: Vec<SlotMeta>,
+    typed_srv_bad: u64,
+    typed_srv_bad_why: String,
+    typed_uav_bad: u64,
+    typed_uav_bad_why: String,
+    typed_uav_formats: std::collections::BTreeMap<u32, u32>,
 }
 
 pub(super) fn make_page_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_size: u32, m: &Layout) -> Option<SyncState> {
@@ -204,7 +234,41 @@ pub(super) fn make_page_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, 
         let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + (m.page_table * view_size) as usize };
         dev.CreateShaderResourceView(&res, Some(&v), h);
         let words = make_words_table(dev, views, view_size, m);
-        Some(SyncState { page_of: vec![u32::MAX; pages as usize], page_table: Some((res, p as usize)), words, words_unknown: vec![false; m.pool_slots() as usize], ..Default::default() })
+        let typed_meta = make_typed_meta_table(dev, views, view_size, m);
+        Some(SyncState {
+            page_of: vec![u32::MAX; pages as usize],
+            page_table: Some((res, p as usize)),
+            words,
+            words_unknown: vec![false; m.pool_slots() as usize],
+            typed_meta,
+            slot_meta: vec![SlotMeta::default(); m.pool_slots() as usize],
+            ..Default::default()
+        })
+    }
+}
+
+fn make_typed_meta_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, view_size: u32, m: &Layout) -> Option<(ID3D12Resource, usize)> {
+    let bytes = (META_HEADER as u64 + m.pool_slots() as u64 * META_SLOT as u64).next_multiple_of(256);
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: bytes, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+    let mut res: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut res).ok()?;
+        let res = res?;
+        let mut p = std::ptr::null_mut();
+        res.Map(0, None, Some(&mut p)).ok()?;
+        std::ptr::write_bytes(p as *mut u8, 0, bytes as usize);
+        (p as *mut u32).write(m.pool_first);
+        (p as *mut u32).add(1).write(m.pool_slots());
+        let v = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (bytes / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+        };
+        let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + (m.typed_meta_view() * view_size) as usize };
+        dev.CreateShaderResourceView(&res, Some(&v), h);
+        Some((res, p as usize))
     }
 }
 
@@ -269,6 +333,62 @@ fn write_slot_words(st: &mut SyncState, q: u32, slot: u64) {
     }
 }
 
+fn write_slot_meta(st: &mut SyncState, q: u32, word: u32, size: u32, meta: SlotMeta, why: Option<String>) {
+    if let Some(p) = st.typed_meta.as_ref().map(|m| m.1) {
+        let pair = [word, size];
+        unsafe { std::ptr::copy_nonoverlapping(pair.as_ptr() as *const u8, (p as *mut u8).add((META_HEADER + q * META_SLOT) as usize), 8) };
+    }
+    let Some(old) = st.slot_meta.get(q as usize).copied() else { return };
+    st.slot_meta[q as usize] = meta;
+    match (old.typed_srv_bad, meta.typed_srv_bad) {
+        (false, true) => {
+            st.typed_srv_bad += 1;
+            if let Some(w) = why.as_ref() {
+                st.typed_srv_bad_why = w.clone();
+            }
+        }
+        (true, false) => st.typed_srv_bad -= 1,
+        _ => {}
+    }
+    match (old.typed_uav_bad, meta.typed_uav_bad) {
+        (false, true) => {
+            st.typed_uav_bad += 1;
+            if let Some(w) = why.as_ref() {
+                st.typed_uav_bad_why = w.clone();
+            }
+        }
+        (true, false) => st.typed_uav_bad -= 1,
+        _ => {}
+    }
+    if old.typed_uav_fmt != meta.typed_uav_fmt {
+        if old.typed_uav_fmt != 0 {
+            if let Some(c) = st.typed_uav_formats.get_mut(&(old.typed_uav_fmt as u32)) {
+                *c -= 1;
+                if *c == 0 {
+                    st.typed_uav_formats.remove(&(old.typed_uav_fmt as u32));
+                }
+            }
+        }
+        if meta.typed_uav_fmt != 0 {
+            *st.typed_uav_formats.entry(meta.typed_uav_fmt as u32).or_insert(0) += 1;
+        }
+    }
+}
+
+fn mirror_raw_range(at: u64, bytes: u64, width: u64) -> Option<(u64, u32, u32)> {
+    if bytes == 0 || at >= width || at.saturating_add(bytes) > width {
+        return None;
+    }
+    let rem = (at % 16) as u32;
+    let lo = at - rem as u64;
+    let n = ((bytes + rem as u64).next_multiple_of(4) / 4).max(1);
+    if lo + n * 4 > width || lo / 4 + n > RAW_SRV_END_MAX {
+        return None;
+    }
+    let elements = u32::try_from(n).ok()?;
+    Some((lo, elements, rem))
+}
+
 pub(super) fn changed_slots<const N: usize>(mem: &[u8], stride: usize, cache: &mut Vec<[u64; N]>) -> Vec<u32> {
     let slots = mem.len() / stride;
     if cache.len() < slots {
@@ -310,8 +430,9 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
         let start = unsafe { pc.views.GetCPUDescriptorHandleForHeapStart() }.ptr;
         let write = |st: &mut SyncState, k: u32, base: u32| {
             let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((base + k % PAGE_SLOTS) * pc.view_size) as usize };
-            mirror_view(pc, list, dev, m.view_base + k as u64 * 32, dst, st);
-            write_slot_words(st, base + k % PAGE_SLOTS - m.pool_first, m.view_base + k as u64 * 32);
+            let q = base + k % PAGE_SLOTS - m.pool_first;
+            mirror_view(pc, list, dev, m.view_base + k as u64 * 32, dst, q, st);
+            write_slot_words(st, q, m.view_base + k as u64 * 32);
         };
         for k in changed {
             let page = (k / PAGE_SLOTS) as usize;
@@ -341,9 +462,9 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
         }
     }
     if alive(m.view_base, view_bytes) {
-        for (slot, dst) in buffer_slots {
+        for (slot, (dst, q)) in buffer_slots {
             if !st.buffer_slots.contains_key(&slot) {
-                mirror_view(pc, list, dev, slot, dst, &mut st);
+                mirror_view(pc, list, dev, slot, dst, q, &mut st);
             }
         }
     }
@@ -383,45 +504,82 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     }
 }
 
-fn mirror_view(pc: &Pc, list: &crate::list::State, dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, st: &mut SyncState) {
+fn mirror_view(pc: &Pc, list: &crate::list::State, dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, q: u32, st: &mut SyncState) {
     use crate::descriptors::*;
     let null = |k: u32| write_null(dev, dst, k);
     let rec = unsafe { read_record(slot) };
-    let raw = |va: u64, bytes: u64, upload: bool| -> bool {
+    let raw_srv = |va: u64, bytes: u64, upload: bool| -> Option<(u32, u32)> {
         let gpu = crate::resource::buffer_object_containing(va).filter(|(r, _, _)| is_gpu_written(*r));
-        let (res, offset, bytes) = match gpu {
+        let (res, lo, elements, rem, size) = match gpu {
             Some((r, start, width)) => {
-                if (va - start) % 4 != 0 { return false; }
-                let Some(res) = (unsafe { crate::resource::pc_resource(r) }) else { return false };
-                let bytes = bytes.min(width - (va - start));
-                if bytes == 0 || bytes % 4 != 0 { return false; }
-                (res, va - start, bytes)
+                let res = unsafe { crate::resource::pc_resource(r) }?;
+                let bytes = bytes.min(width.saturating_sub(va - start));
+                let (lo, elements, rem) = mirror_raw_range(va - start, bytes, width)?;
+                (res, lo, elements, rem, bytes.min(u32::MAX as u64) as u32)
             }
             None if upload => {
-                if bytes == 0 { return false; }
-                let Some(at) = pc.upload_for(list, va, bytes) else { return false };
+                if bytes == 0 {
+                    return None;
+                }
+                let at = pc.upload_for(list, va, bytes)?;
                 let padded = bytes.next_multiple_of(4);
                 unsafe { std::ptr::write_bytes((pc.ring_cpu as *mut u8).add((at + bytes) as usize), 0, (padded - bytes) as usize) };
-                (pc.ring.clone(), at, padded)
+                let elements = u32::try_from(padded / 4).ok()?;
+                (pc.ring.clone(), at, elements, 0u32, bytes.min(u32::MAX as u64) as u32)
             }
-            None => return false,
+            None => return None,
         };
-        let Ok(elements) = u32::try_from(bytes / 4) else { return false };
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: offset / 4, NumElements: elements, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: lo / 4, NumElements: elements, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
         };
         unsafe { dev.CreateShaderResourceView(&res, Some(&desc), dst) };
-        true
+        Some((rem, size))
+    };
+    let raw_uav = |r: *mut Header, off: u64, bytes: u64| -> Option<(u32, u32)> {
+        let pc_res = unsafe { crate::resource::pc_resource(r) }?;
+        let d = unsafe { pc_res.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            return None;
+        }
+        let (lo, elements, rem) = mirror_raw_range(off, bytes, d.Width)?;
+        let owned = pc.gpu_own(r, list).ok()?;
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: lo / 4, NumElements: elements, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
+        };
+        unsafe { dev.CreateUnorderedAccessView(&owned, None, Some(&desc), dst) };
+        Some((rem, bytes.min(u32::MAX as u64) as u32))
     };
     let copy = |src: D3D12_CPU_DESCRIPTOR_HANDLE| unsafe { dev.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+    let mut word = 0u32;
+    let mut size = 0u32;
+    let mut meta = SlotMeta::default();
+    let mut why = None;
     match rec {
         Some((KIND_SRV, n)) => match buffer_view(n) {
             Some((va, bytes)) => {
-                st.buffer_slots.insert(slot, dst);
-                if !raw(va, bytes, true) {
+                st.buffer_slots.insert(slot, (dst, q));
+                if let Some((rem, sz)) = raw_srv(va, bytes, true) {
+                    size = sz;
+                    if let Some((fmt, stride)) = buffer_format(KIND_SRV, n) {
+                        if fmt != 0 && fmt != 39 {
+                            if translate::typed_format_ok(fmt) && stride <= 0xFFFF {
+                                word = stride | (fmt << 16) | (rem << 24);
+                            } else {
+                                meta.typed_srv_bad = true;
+                                why = Some(format!("typed SRV format {fmt} stride {stride}"));
+                            }
+                        } else {
+                            word = stride.min(0xFFFF) | (rem << 24);
+                        }
+                    } else {
+                        word = rem << 24;
+                    }
+                } else {
                     st.cpu_buffers += 1;
                     null(0);
                 }
@@ -441,21 +599,40 @@ fn mirror_view(pc: &Pc, list: &crate::list::State, dev: &ID3D12Device, slot: u64
         },
         Some((KIND_UAV, n)) => match (uav_buffer_view(n), uav_resource(n)) {
             (Some((off, bytes)), Some(r)) => {
-                let va = unsafe { crate::resource::state(r as *mut Header) }.va + off;
-                if !raw(va, bytes, false) {
+                if let Some((rem, sz)) = raw_uav(r as *mut Header, off, bytes) {
+                    size = sz;
+                    if let Some((fmt, stride)) = buffer_format(KIND_UAV, n) {
+                        if fmt != 0 && fmt != 39 {
+                            if stride <= 0xFFFF && fmt <= 0xFF {
+                                word = stride | (fmt << 16) | (rem << 24);
+                                meta.typed_uav_fmt = fmt as u16;
+                            } else {
+                                meta.typed_uav_bad = true;
+                                why = Some(format!("typed UAV format {fmt} stride {stride}"));
+                            }
+                        } else {
+                            word = stride.min(0xFFFF) | (rem << 24);
+                        }
+                    } else {
+                        word = rem << 24;
+                    }
+                } else {
                     st.cpu_buffers += 1;
-                    null(0);
+                    null(7);
                 }
             }
+            (None, None) => null(7),
             _ => {
                 st.uav_textures += 1;
                 null(3);
             }
         },
         Some((KIND_CBV, n)) => {
-            st.buffer_slots.insert(slot, dst);
-            let ok = cbv(n).is_some_and(|(va, size)| raw(va, size as u64, true));
-            if !ok {
+            st.buffer_slots.insert(slot, (dst, q));
+            if let Some((rem, sz)) = cbv(n).and_then(|(va, sz)| raw_srv(va, sz as u64, true)) {
+                word = rem << 24;
+                size = sz;
+            } else {
                 st.cpu_buffers += 1;
                 null(0);
             }
@@ -466,6 +643,7 @@ fn mirror_view(pc: &Pc, list: &crate::list::State, dev: &ID3D12Device, slot: u64
         }
         None => null(3),
     }
+    write_slot_meta(st, q, word, size, meta, why);
 }
 
 pub(super) fn heap_rows(pc: &Pc, d: &DrawState, t: &Translation, list: &crate::list::State) -> Result<[u32; 8], String> {
@@ -491,7 +669,38 @@ pub(super) fn heap_rows(pc: &Pc, d: &DrawState, t: &Translation, list: &crate::l
             return Err(format!("a shader reads the size words of descriptors at run-time addresses and pages of the title's heap with descriptors are not mirrored ({} times no room)", st.pages_refused));
         }
     }
-    Ok([m.view_base as u32, m.view_slots, 0, m.page_table, m.sampler_base as u32, m.sampler_slots, m.sampler_first, 0])
+    let dyn_typed_read = t.resources.iter().any(|r| r.is_dynamic() && matches!(r, Resource::TableTyped { .. }));
+    let dyn_typed_write = t.resources.iter().any(|r| r.is_dynamic() && matches!(r, Resource::TableRwTyped { .. }));
+    let dyn_rw_buf = t.resources.iter().any(|r| r.is_dynamic() && matches!(r, Resource::TableRwBuffer { .. }));
+    if dyn_typed_read || dyn_typed_write || dyn_rw_buf {
+        let st = pc.mirror_state.lock().unwrap();
+        if st.typed_meta.is_none() {
+            return Err("a shader indexes typed or writable buffers at run-time addresses and no metadata table could be made".into());
+        }
+        if st.pages_refused > 0 {
+            return Err(format!("a shader indexes typed or writable buffers at run-time addresses and pages of the title's heap with descriptors are not mirrored ({} times no room)", st.pages_refused));
+        }
+        if dyn_typed_read && st.typed_srv_bad > 0 {
+            return Err(format!("a shader reads typed buffers at run-time addresses and {} mirrored slots hold unsupported typed SRV formats (the last: {})", st.typed_srv_bad, st.typed_srv_bad_why));
+        }
+        if dyn_typed_write {
+            if st.typed_uav_bad > 0 {
+                return Err(format!("a shader writes typed buffers at run-time addresses and {} mirrored slots hold unsupported typed UAV formats (the last: {})", st.typed_uav_bad, st.typed_uav_bad_why));
+            }
+            for r in &t.resources {
+                if let Resource::TableRwTyped { stores, .. } = r {
+                    if r.is_dynamic() {
+                        for (&fmt, &count) in &st.typed_uav_formats {
+                            if count > 0 && (!translate::typed_store_ok(fmt, *stores) || (*stores == 0 && !translate::typed_format_ok(fmt))) {
+                                return Err(format!("typed buffer stores {stores:#x} at run-time addresses into mirrored DXGI format {fmt} are not written yet"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok([m.view_base as u32, m.view_slots, 0, m.page_table, m.sampler_base as u32, m.sampler_slots, m.sampler_first, m.typed_meta_view()])
 }
 
 pub(super) fn resolve_dynamic(pc: &Pc, r: &Resource) -> Result<(u32, u32), String> {
@@ -1155,7 +1364,7 @@ mod tests {
         assert_eq!((m.view_base, m.view_slots, m.pages()), (0x8000_0000, 1_245_184, 608));
         assert_eq!((m.pool_first, m.pool_pages), (1 << 19, 232));
         assert_eq!(m.nulls, (1 << 19) + 232 * 2048);
-        assert_eq!(m.page_table, m.nulls + 7);
+        assert_eq!(m.page_table, m.nulls + 8);
         assert!(m.views_total() <= VIEWS_MAX);
         assert_eq!((m.sampler_base, m.sampler_slots, m.sampler_first, m.null_sampler), (0x8b90_0000, 128, 2048 - 129, 2047));
         let mut pt = vec![u32::MAX; 608];
@@ -1174,8 +1383,9 @@ mod tests {
         assert_eq!(plan(&[], &[], 1 << 19, 2048, VIEWS_MAX), None);
         assert_eq!(plan(&heaps, &[], 1 << 19, 2048, VIEWS_MAX), None);
         assert_eq!(plan(&heaps, &[0x8000_0000], 1 << 19, 2048, (1 << 19) + 100), None);
-        assert_eq!(m.with_pool(10).views_total(), (1 << 19) + 10 * 2048 + 9);
+        assert_eq!(m.with_pool(10).views_total(), (1 << 19) + 10 * 2048 + 11);
         assert_eq!(m.with_pool(10).words_view(), m.with_pool(10).page_table + 1);
+        assert_eq!(m.with_pool(10).typed_meta_view(), m.with_pool(10).page_table + 2);
     }
 
     #[test]
@@ -1414,7 +1624,7 @@ mod tests {
     fn words_table_entries_follow_the_page_pool() {
         use bb_shader::translate::h37::{HEADER, SLOT};
         let m = plan(&[(0x4000_0000, 1_245_184 * 32, 0)], &[0x4000_0000], 1 << 19, 2048, VIEWS_MAX).unwrap();
-        assert_eq!((m.words_view(), m.views_total()), (m.page_table + 1, m.page_table + 2));
+        assert_eq!((m.words_view(), m.typed_meta_view(), m.views_total()), (m.page_table + 1, m.page_table + 2, m.page_table + 3));
         assert!(m.views_total() <= VIEWS_MAX);
         let mut table = vec![u32::MAX; m.pages() as usize];
         table[3] = m.pool_first + PAGE_SLOTS;
@@ -1496,5 +1706,35 @@ mod tests {
         assert!(part.check(&translate::WordReads { zero: vec![(1, 0xC000_FFFF)], ..Default::default() }).is_ok(), "address bit 32 is a known 1");
         part.w[1] &= !0xFFFF;
         assert!(part.check(&translate::WordReads { zero: vec![(1, 0xC000_FFFF)], ..Default::default() }).is_err(), "all known bits 0, two unknown");
+    }
+
+    #[test]
+    fn typed_mirror_null_indices_and_raw_ranges() {
+        let m = plan(&[(0x4000_0000, 1_245_184 * 32, 0)], &[0x4000_0000], 1 << 19, 2048, VIEWS_MAX).unwrap();
+        let ix = Some((bb_shader::translate::Src::Run(0), 1));
+        assert_eq!(null_index(&m, &Resource::TableBuffer { user: 0, offset: 0, index: ix }).unwrap(), m.nulls);
+        assert_eq!(null_index(&m, &Resource::TableTyped { user: 0, offset: 0, index: ix }).unwrap(), m.nulls);
+        assert_eq!(null_index(&m, &Resource::TableRwBuffer { user: 0, offset: 0, index: ix }).unwrap(), m.nulls + 7);
+        assert_eq!(null_index(&m, &Resource::TableRwTyped { user: 0, offset: 0, index: ix, stores: 1 }).unwrap(), m.nulls + 7);
+        assert_eq!(mirror_raw_range(0, 16, 64), Some((0, 4, 0)));
+        assert_eq!(mirror_raw_range(6, 10, 64), Some((0, 4, 6)));
+        assert_eq!(mirror_raw_range(3, 5, 64), Some((0, 2, 3)));
+        assert_eq!(mirror_raw_range(20, 12, 64), Some((16, 4, 4)));
+        assert_eq!(mirror_raw_range(0, 0, 64), None);
+        assert_eq!(mirror_raw_range(60, 8, 64), None);
+        assert_eq!(mirror_raw_range(0, 10, 10), None);
+
+        let mut st = SyncState { slot_meta: vec![SlotMeta::default(); 4], ..Default::default() };
+        write_slot_meta(&mut st, 1, 0, 0, SlotMeta { typed_srv_bad: true, typed_uav_fmt: 0, typed_uav_bad: false }, Some("bad srv".into()));
+        assert_eq!(st.typed_srv_bad, 1);
+        write_slot_meta(&mut st, 1, 0, 0, SlotMeta { typed_srv_bad: false, typed_uav_fmt: 57, typed_uav_bad: false }, None);
+        assert_eq!(st.typed_srv_bad, 0);
+        assert_eq!(st.typed_uav_formats.get(&57), Some(&1));
+        write_slot_meta(&mut st, 2, 0, 0, SlotMeta { typed_srv_bad: false, typed_uav_fmt: 57, typed_uav_bad: false }, None);
+        assert_eq!(st.typed_uav_formats.get(&57), Some(&2));
+        write_slot_meta(&mut st, 1, 0, 0, SlotMeta::default(), None);
+        assert_eq!(st.typed_uav_formats.get(&57), Some(&1));
+        write_slot_meta(&mut st, 2, 0, 0, SlotMeta::default(), None);
+        assert!(!st.typed_uav_formats.contains_key(&57));
     }
 }

@@ -466,7 +466,20 @@ impl Tx {
         }
         let fi = i.bits(11, 11) == 1;
         let bc = i.bits(12, 12) == 1;
-        self.pc_lanes(i.name)?;
+        let pixel = match self.stage {
+            Stage::Compute => {
+                self.pc_lanes(i.name)?;
+                false
+            }
+            Stage::Pixel if self.wave32 => {
+                if self.divergent_here() {
+                    return err(format!("{} in a loop that lanes leave at different passes (the PC's threads there are divergent) is not written yet", i.name));
+                }
+                true
+            }
+            Stage::Pixel => return err(format!("{} in a wave64 pixel shader is not written yet", i.name)),
+            _ => return err(format!("{} outside a compute shader is not written yet", i.name)),
+        };
         let Operand::Vgpr(v) = i.src(40, 32) else { return err(format!("{} from {:?} (a VGPR expected)", i.name, i.src(40, 32))) };
         let (o1, o2) = (i.src(49, 41), i.src(58, 50));
         if matches!(o1, Operand::Vgpr(_)) || matches!(o2, Operand::Vgpr(_)) {
@@ -474,11 +487,19 @@ impl Tx {
         }
         let (s1, s2) = (self.u(o1)?, self.u(o2)?);
         let x = self.vgpr(v as u32);
-        let r = "(bb_gidx & 15u)";
-        let sel = format!("((({r} < 8u ? ({s1} >> ({r} * 4u)) : ({s2} >> (({r} - 8u) * 4u)))) & 15u)");
-        let row = if i.name == "V_PERMLANEX16_B32" { "((bb_gidx & 16u) ^ 16u)" } else { "(bb_gidx & 16u)" };
         let at = i.at;
-        let src_lane = format!("bb_pcl({row} | {sel})");
+        let src_lane = if pixel {
+            self.line(format!("uint pll{at} = WaveGetLaneIndex();"));
+            let r = format!("(pll{at} & 15u)");
+            let sel = format!("((({r} < 8u ? ({s1} >> ({r} * 4u)) : ({s2} >> (({r} - 8u) * 4u)))) & 15u)");
+            let row = if i.name == "V_PERMLANEX16_B32" { format!("((pll{at} & ~15u) ^ 16u)") } else { format!("(pll{at} & ~15u)") };
+            format!("({row} | {sel})")
+        } else {
+            let r = "(bb_gidx & 15u)";
+            let sel = format!("((({r} < 8u ? ({s1} >> ({r} * 4u)) : ({s2} >> (({r} - 8u) * 4u)))) & 15u)");
+            let row = if i.name == "V_PERMLANEX16_B32" { "((bb_gidx & 16u) ^ 16u)" } else { "(bb_gidx & 16u)" };
+            format!("bb_pcl({row} | {sel})")
+        };
         self.line(format!("uint pl{at} = WaveReadLaneAt({x}, {src_lane});"));
         let d = i.bits(7, 0);
         let vd = self.vgpr(d);
@@ -643,7 +664,7 @@ impl Tx {
                     self.sset(d, m);
                     return Ok(());
                 }
-                S::Unknown | S::Diverged => {}
+                S::Unknown | S::Uninit | S::Diverged => {}
                 other => {
                     self.sset(d, other);
                     return Ok(());
@@ -655,6 +676,16 @@ impl Tx {
         }
         if self.lanes_differ(v) {
             return err(format!("V_READLANE_B32 of v{v} lane {k:?}, whose lanes hold SGPR spills the PC keeps apart, is not written yet"));
+        }
+        if self.stage == Stage::Pixel && self.wave32 {
+            if self.divergent_here() {
+                return err("V_READLANE_B32 in a loop that lanes leave at different passes (the PC's threads there are divergent) is not written yet".into());
+            }
+            let x = self.vgpr(v);
+            let l = self.u(sel)?;
+            self.line(format!("s{d} = WaveReadLaneAt({x}, ({l}) & 31u);"));
+            self.declare_s(d);
+            return Ok(());
         }
         if self.stage != Stage::Compute {
             return err(format!("V_READLANE_B32 of a vector value in a {:?} shader (the console lane of a thread is not known there) is not written yet", self.stage));
@@ -1127,6 +1158,49 @@ mod tests {
         let h1 = run(&make(true), [32, 1, 1], true).unwrap();
         assert!(h1.contains("if (bb_ex) v0 = pe12 != 0u ? pl12 : 0u;"), "{h1}");
         compiles("permlane_fi0_bc1", &h1, "cs_6_6");
+    }
+
+    #[test]
+    fn permlane_pixel_wave32() {
+        let make = |op: u32, flags: u32, masked: bool| {
+            let mut w = vec![0x7e020285, 0x7e000289];
+            if masked {
+                w.extend([0x7d840281, 0xbe823c6a]);
+            }
+            w.extend([op | flags, 0x02010101]);
+            if masked {
+                w.push(0xbefe0302);
+            }
+            w.extend([0xf800080f, 0x00000000, 0xbf810000]);
+            w
+        };
+        let tr = |w: &[u32], ps32: Option<bool>| {
+            let bytes: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let ins = crate::decode::decode(&bytes).unwrap();
+            crate::translate::translate_exports_wave(Stage::Pixel, &ins, &[], None, ps32).map(|t| t.hlsl(0)).map_err(|e| e.0)
+        };
+        for (op, expect_row) in [(0xd7770000u32, "(pll8 & ~15u)"), (0xd7780000u32, "((pll8 & ~15u) ^ 16u)")] {
+            let w = make(op, 0, false);
+            assert!(tr(&w, Some(false)).is_err());
+            assert!(tr(&w, None).is_err());
+            let h = tr(&w, Some(true)).unwrap();
+            assert!(h.contains("WaveGetLaneIndex()") && h.contains(expect_row) && h.contains("WaveReadLaneAt(v1,"), "{h}");
+            compiles("ps_permlane", &h, "ps_6_6");
+        }
+        let h_fi0_bc0 = tr(&make(0xd7780000, 0, true), Some(true)).unwrap();
+        assert!(h_fi0_bc0.contains("if (bb_ex && pe16 != 0u) v0 = pl16;"), "{h_fi0_bc0}");
+        let h_fi0_bc1 = tr(&make(0xd7780000, 1 << 12, true), Some(true)).unwrap();
+        assert!(h_fi0_bc1.contains("if (bb_ex) v0 = pe16 != 0u ? pl16 : 0u;"), "{h_fi0_bc1}");
+        let h_fi1_bc0 = tr(&make(0xd7780000, 1 << 11, true), Some(true)).unwrap();
+        assert!(h_fi1_bc0.contains("if (bb_ex) v0 = pl16;") && !h_fi1_bc0.contains("pe16"), "{h_fi1_bc0}");
+        let h_reserved = tr(&make(0xd7780000, 1 << 13, false), Some(true));
+        assert!(h_reserved.is_err());
+        let rl = [0x7e020285, 0xd7780000, 0x02010101, 0xd7600008, 0x00013f00, 0x7e000208, 0xf800080f, 0x00000000, 0xbf810000];
+        assert!(tr(&rl, Some(false)).is_err());
+        assert!(tr(&rl, None).is_err());
+        let h_rl = tr(&rl, Some(true)).unwrap();
+        assert!(h_rl.contains("s8 = WaveReadLaneAt(v0, (31u) & 31u);"), "{h_rl}");
+        compiles("ps_permlane_readlane", &h_rl, "ps_6_6");
     }
 
     #[test]

@@ -259,11 +259,18 @@ impl Tx {
         }
         let mut r = Ok(());
         self.h36_body(true);
-        for i in &code[sh.body..latch - 1] {
+        let mut k = sh.body;
+        while k < latch - 1 {
+            if self.try_xor_swap(code, k, latch - 1) {
+                k += 1;
+                continue;
+            }
+            let i = &code[k];
             r = self.exec(i).map_err(|e| Error(format!("+{:#x} {}: {}", i.at, i.name, e.0)));
             if r.is_err() {
                 break;
             }
+            k += 1;
         }
         self.h36_body(false);
         self.guards.truncate(glen);
