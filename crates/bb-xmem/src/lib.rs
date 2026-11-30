@@ -202,23 +202,85 @@ pub(crate) fn window(xmem_flags: u64) -> (usize, usize) {
 
 pub static MAP_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-pub(crate) struct Changing;
+struct ChangeLog {
+    first: u64,
+    ranges: std::collections::VecDeque<(usize, usize)>,
+}
+
+static CHANGE_LOG: Mutex<ChangeLog> = Mutex::new(ChangeLog { first: 0, ranges: std::collections::VecDeque::new() });
+pub static CHANGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const CHANGE_LOG_KEPT: usize = 65536;
+
+fn log_change(start: usize, end: usize) {
+    let mut l = CHANGE_LOG.lock().unwrap();
+    if l.ranges.len() == CHANGE_LOG_KEPT {
+        l.ranges.pop_front();
+        l.first += 1;
+    }
+    l.ranges.push_back((start, end));
+    CHANGE_SEQ.store(l.first + l.ranges.len() as u64, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn changes_since(seq: u64, mut f: impl FnMut(usize, usize)) -> Result<u64, u64> {
+    let l = CHANGE_LOG.lock().unwrap();
+    let now = l.first + l.ranges.len() as u64;
+    if seq < l.first || seq > now {
+        return Err(now);
+    }
+    for &(s, e) in l.ranges.iter().skip((seq - l.first) as usize) {
+        f(s, e);
+    }
+    Ok(now)
+}
+
+fn widen(start: usize, len: usize) -> (usize, usize) {
+    if len == 0 {
+        return (usize::MAX, 0);
+    }
+    let end = start.saturating_add(len);
+    (start & !(KB64 - 1), if end > usize::MAX - KB64 { usize::MAX } else { (end + KB64 - 1) & !(KB64 - 1) })
+}
+
+pub fn note_changed(start: usize, len: usize) {
+    drop(Changing::range(start, len));
+}
+
+pub(crate) struct Changing(usize, usize);
 
 impl Changing {
     pub(crate) fn new() -> Changing {
+        Changing::range(0, usize::MAX)
+    }
+
+    pub(crate) fn range(start: usize, len: usize) -> Changing {
+        let (s, e) = widen(start, len);
+        if s < e {
+            log_change(s, e);
+        }
         MAP_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Changing
+        Changing(s, e)
+    }
+
+    pub(crate) fn also(&mut self, start: usize, len: usize) {
+        let (s, e) = widen(start, len);
+        if s < e {
+            self.0 = self.0.min(s);
+            self.1 = self.1.max(e);
+        }
     }
 }
 
 impl Drop for Changing {
     fn drop(&mut self) {
+        if self.0 < self.1 {
+            log_change(self.0, self.1);
+        }
         MAP_VERSION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
 pub(crate) fn virtual_alloc(base: usize, size: usize, allocation_type: u32, protect: u32, align: usize, (lowest, highest): (usize, usize)) -> usize {
-    let _changing = crate::Changing::new();
+    let mut changing = crate::Changing::range(base, if base != 0 { size } else { 0 });
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -228,7 +290,7 @@ pub(crate) fn virtual_alloc(base: usize, size: usize, allocation_type: u32, prot
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&mut requirements as *mut MEM_ADDRESS_REQUIREMENTS).cast();
     let use_requirements = base == 0 && allocation_type & MEM_RESERVE != 0 && (highest != 0 || lowest != 0 || align > KB64);
-    unsafe {
+    let p = unsafe {
         VirtualAlloc2(
             GetCurrentProcess(),
             base as *const c_void,
@@ -238,7 +300,11 @@ pub(crate) fn virtual_alloc(base: usize, size: usize, allocation_type: u32, prot
             if use_requirements { &mut parameter } else { std::ptr::null_mut() },
             u32::from(use_requirements),
         ) as usize
+    };
+    if p != 0 {
+        changing.also(p, size);
     }
+    p
 }
 
 pub unsafe extern "system" fn XMemVirtualAlloc(base: *mut c_void, size: usize, allocation_type: u32, xmem_flags: u64, protect: u32) -> *mut c_void {
@@ -293,7 +359,12 @@ pub unsafe extern "system" fn VirtualAllocX(base: *mut c_void, size: usize, allo
     if allocation_type & 0x8_0000 != 0 && !base.is_null() && watch::covers(base as usize) {
         return base;
     }
+    let mut changing = crate::Changing::range(base as usize, if base.is_null() { 0 } else { size });
     let p = unsafe { windows_sys::Win32::System::Memory::VirtualAlloc(base, size, windows_type, windows_protect) };
+    if !p.is_null() {
+        changing.also(p as usize, size);
+    }
+    drop(changing);
     if !p.is_null() && allocation_type & MEM_COMMIT != 0 {
         watch::changed(p as usize, size);
     }
@@ -302,7 +373,7 @@ pub unsafe extern "system" fn VirtualAllocX(base: *mut c_void, size: usize, allo
 }
 
 pub unsafe extern "system" fn VirtualProtectX(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> i32 {
-    let _changing = crate::Changing::new();
+    let _changing = crate::Changing::range(address as usize, size);
     let ok = unsafe { VirtualProtect(address, size, cpu_protection(protect), old) };
     if ok != 0 {
         watch::changed(address as usize, size);
@@ -311,9 +382,13 @@ pub unsafe extern "system" fn VirtualProtectX(address: *const c_void, size: usiz
 }
 
 pub unsafe extern "system" fn VirtualFreeX(address: *mut c_void, size: usize, free_type: u32) -> i32 {
-    let _changing = crate::Changing::new();
-    trace(format_args!("VirtualFree({address:?}, {size:#x}, {free_type:#x})"));
     let a = address as usize;
+    let _changing = match (size, region_at(a)) {
+        (0, Some(r)) => crate::Changing::range(a, r.base + r.size - a),
+        (0, None) => crate::Changing::new(),
+        _ => crate::Changing::range(a, size),
+    };
+    trace(format_args!("VirtualFree({address:?}, {size:#x}, {free_type:#x})"));
     if free_type & MEM_RELEASE != 0 && free_type & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         if let Some(r) = region_at(a).filter(|r| r.base == a) {
             if r.kind == Kind::Mappable {
@@ -495,5 +570,30 @@ mod tests {
                 assert!(region_at(p as usize).is_none());
             }
         }
+    }
+
+    #[test]
+    fn change_log_ranges() {
+        assert_eq!(widen(0x1_0001, 1), (0x1_0000, 0x2_0000));
+        assert_eq!(widen(0x2_0000, 0x1_0000), (0x2_0000, 0x3_0000));
+        assert_eq!(widen(5, 0), (usize::MAX, 0));
+        assert_eq!(widen(0, usize::MAX), (0, usize::MAX));
+        let seq = CHANGE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+        note_changed(0x7_1234_0000, 0x2_0000);
+        let mut seen = Vec::new();
+        assert!(changes_since(seq, |s, e| seen.push((s, e))).is_ok());
+        assert_eq!(seen.iter().filter(|r| **r == (0x7_1234_0000, 0x7_1236_0000)).count(), 2, "at its start and its end");
+        assert!(changes_since(u64::MAX, |_, _| panic!()).is_err());
+        for _ in 0..CHANGE_LOG_KEPT {
+            note_changed(0x7_1240_0000, 1);
+        }
+        assert!(changes_since(seq, |_, _| panic!()).is_err());
+        let seq = CHANGE_SEQ.load(std::sync::atomic::Ordering::SeqCst);
+        let p = virtual_alloc(0, 0x3_0000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0, (0, 0));
+        assert!(p != 0);
+        let mut seen = Vec::new();
+        let _ = changes_since(seq, |s, e| seen.push((s, e)));
+        assert!(seen.contains(&(p, p + 0x3_0000)));
+        assert!(unsafe { VirtualFree(p as *mut c_void, 0, MEM_RELEASE) } != 0);
     }
 }

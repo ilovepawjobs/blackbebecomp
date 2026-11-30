@@ -404,9 +404,18 @@ pub(super) fn changed_slots<const N: usize>(mem: &[u8], stride: usize, cache: &m
     out
 }
 
+pub(super) static LOCK_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(super) static LOCK_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     let frame = crate::present::PRESENTS.load(Relaxed);
+    let t_lock = std::time::Instant::now();
     let mut st = pc.mirror_state.lock().unwrap();
+    let waited = t_lock.elapsed().as_micros() as u64;
+    if waited >= 100 {
+        LOCK_WAIT_US.fetch_add(waited, Relaxed);
+        LOCK_WAITS.fetch_add(1, Relaxed);
+    }
     if st.frame == Some(frame) {
         return;
     }
@@ -865,15 +874,16 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                 return Ok(Words::null());
             }
             let desc = desc.ok_or("a view made without a description (its fields are not derived)")?;
-            let rs = unsafe { crate::resource::state(res as *mut Header) };
-            let r = rs.desc;
+            let Some((r, rs_va)) = crate::resource::with_live(res, |s| (s.desc, s.va)) else {
+                return Err("a view of a resource the title has released (a stale descriptor)".into());
+            };
             let (w, h, da, mips, samples) = (r.width, r.height, r.depth_or_array_size as u32, r.mip_levels as u32, r.sample_count);
             unsafe {
                 match desc {
                     ViewDesc::Srv(v) => match v.ViewDimension.0 {
                         1 => {
                             let b = v.Anonymous.Buffer;
-                            Ok(with_dword3(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), false))
+                            Ok(with_dword3(buffer_words(rs_va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), false))
                         }
                         2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MostDetailedMip, t.MipLevels, 0, 1)) }
                         3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
@@ -888,7 +898,7 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
                     ViewDesc::Uav(v) => match v.ViewDimension.0 {
                         1 => {
                             let b = v.Anonymous.Buffer;
-                            Ok(with_dword3(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), true))
+                            Ok(with_dword3(buffer_words(rs_va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), true))
                         }
                         2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MipSlice, 1, 0, 1)) }
                         3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }

@@ -150,12 +150,13 @@ pub fn read_pages(pages: &[usize], offset: usize, len: usize) -> Option<Vec<u8>>
 }
 
 pub(crate) fn reserve(base: usize, size: usize, page: usize, xmem_flags: u64, protect: u32) -> usize {
-    let _changing = crate::Changing::new();
     let size = size.div_ceil(page) * page;
+    let mut changing = crate::Changing::range(base, if base != 0 { size } else { 0 });
     let at = crate::virtual_alloc(base, size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, if page == MB2 { MB2 } else { KB64 }, crate::window(xmem_flags));
     if at == 0 {
         return 0;
     }
+    changing.also(at, size);
     let mut pieces = BTreeMap::new();
     pieces.insert(at, Piece { len: size, view: None });
     STATE.lock().unwrap().reservations.insert(at, Reservation { size, protect: cpu_protection(protect), page, pieces });
@@ -164,7 +165,7 @@ pub(crate) fn reserve(base: usize, size: usize, page: usize, xmem_flags: u64, pr
 }
 
 pub(crate) fn adopt(base: usize, size: usize, page: usize, xmem_flags: u64, protect: u32) -> usize {
-    let _changing = crate::Changing::new();
+    let _changing = crate::Changing::range(base, size);
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     if base == 0 || base % KB64 != 0 || size % page != 0 {
         return fail(ERROR_INVALID_PARAMETER, 0);
@@ -182,9 +183,10 @@ pub(crate) fn adopt(base: usize, size: usize, page: usize, xmem_flags: u64, prot
 }
 
 pub(crate) fn release(base: usize) -> bool {
-    let _changing = crate::Changing::new();
+    let mut changing = crate::Changing::range(0, 0);
     let mut st = STATE.lock().unwrap();
     let Some(r) = st.reservations.remove(&base) else { return false };
+    changing.also(base, r.size);
     drop(st);
     let mut ok = true;
     for (&start, piece) in &r.pieces {
@@ -216,7 +218,12 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(xmem_flags: u64, count: 
     let mut st = STATE.lock().unwrap();
     let first = if clusters { st.next_page.div_ceil(32) * 32 } else { st.next_page };
     st.next_page = first + *n;
+    let mut changing = crate::Changing::range(0, 0);
     let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, 0) }.Value as usize;
+    if view != 0 {
+        changing.also(view, bytes as usize);
+    }
+    drop(changing);
     st.sections.insert(first, Section { handle, pages: *n, live: *n, gpu_optimal, view });
     st.allocated += *n;
     drop(st);
@@ -229,7 +236,7 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(xmem_flags: u64, count: 
 }
 
 pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *const usize) -> i32 {
-    let _changing = crate::Changing::new();
+    let mut changing = crate::Changing::range(0, 0);
     if pages.is_null() {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
@@ -248,6 +255,7 @@ pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *const 
         crate::uncharge(KB64 as u64, s.gpu_optimal);
         if s.live == 0 {
             let s = st.sections.remove(&first).unwrap();
+            changing.also(s.view, s.pages * KB64);
             unsafe {
                 UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: s.view as *mut c_void });
                 CloseHandle(s.handle);
@@ -258,7 +266,7 @@ pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *const 
 }
 
 fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Result<(), u32> {
-    let _changing = crate::Changing::new();
+    let _changing = crate::Changing::range(va, pages.len() * KB64);
     let end = va + pages.len() * KB64;
     {
         let mut seen = std::collections::BTreeSet::new();

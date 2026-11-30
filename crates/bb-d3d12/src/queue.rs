@@ -117,7 +117,7 @@ pub unsafe extern "system" fn create_command_queue(device: *mut Header, desc: *c
     unsafe {
         let base = object as *mut u8;
         (base.add(TYPE_AT) as *mut u32).write(d.list_type);
-        let worker = crate::sched::start(&format!("type {}", d.list_type), pc.clone());
+        let worker = crate::sched::start(&format!("type {}{}", d.list_type, if pc_desc.Priority >= 100 { " high" } else { "" }), pc.clone());
         (base.add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(State { desc: d, pc, worker })));
     }
     unsafe { crate::common::hand_out(object, riid, out) }

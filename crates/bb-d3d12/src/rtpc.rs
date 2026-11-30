@@ -753,6 +753,7 @@ impl Builder {
                 })
                 .collect();
             unsafe { list.BuildRaytracingAccelerationStructure(&desc, if pb.is_empty() { None } else { Some(&pb) }) };
+            crate::sched::piece_other(windows::core::Interface::as_raw(list) as usize, "PC acceleration-structure build (geometries or instances)", n as u64);
             for (j, &(dst, _, bytes)) in p.post.iter().enumerate() {
                 copies.push((post_at + 16 * j as u64, bytes, dst));
             }

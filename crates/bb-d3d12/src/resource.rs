@@ -93,6 +93,20 @@ pub unsafe fn state(resource: *const Header) -> &'static State {
     unsafe { &*((resource as *const u8).add(STATE_AT) as *const *const State).read() }
 }
 
+static LIVE: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+pub fn with_live<T>(resource: usize, f: impl FnOnce(&State) -> T) -> Option<T> {
+    let g = LIVE.lock().unwrap();
+    if !g.as_ref().is_some_and(|s| s.contains(&resource)) {
+        return None;
+    }
+    Some(f(unsafe { state(resource as *const Header) }))
+}
+
+fn now_live(object: *mut Header) {
+    LIVE.lock().unwrap().get_or_insert_with(Default::default).insert(object as usize);
+}
+
 static BY_ADDRESS: Mutex<BTreeMap<(u64, usize), ()>> = Mutex::new(BTreeMap::new());
 
 pub fn at_address(va: u64) -> Vec<*mut Header> {
@@ -150,6 +164,9 @@ pub fn count() -> usize {
 
 unsafe fn destroy(this: *mut Header) {
     unsafe {
+        if let Some(l) = LIVE.lock().unwrap().as_mut() {
+            l.remove(&(this as usize));
+        }
         let s = Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read());
         BY_ADDRESS.lock().unwrap().remove(&(s.va, this as usize));
         if let Some((attributes, _)) = s.committed {
@@ -229,6 +246,7 @@ fn make_with(va: u64, desc: ResourceDesc1, initial: u32, committed: Option<(u64,
     let s = State { va, desc, initial, pc: Mutex::new(None), committed };
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     BY_ADDRESS.lock().unwrap().insert((va, object as usize), ());
+    now_live(object);
     static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         let d = desc;
@@ -318,6 +336,10 @@ pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
         *pc = Some(m.clone());
         return Some(m);
     }
+    if let Some(m) = atomic64_castable(&desc) {
+        *pc = Some(m.clone());
+        return Some(m);
+    }
     let mut made: Option<ID3D12Resource> = None;
     let r = unsafe { crate::device::state(device).pc.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
     match (r, made) {
@@ -337,6 +359,60 @@ pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
             None
         }
     }
+}
+
+static ATOMIC64_CASTABLE: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+
+pub static ATOMIC64_PLAIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn r32g32_uint_view_ok(pc: &ID3D12Resource) -> bool {
+    let f = unsafe { pc.GetDesc() }.Format.0 as u32;
+    match f {
+        15 | 17 => true,
+        16 | 18 => ATOMIC64_PLAIN.load(std::sync::atomic::Ordering::Relaxed) == 0 && ATOMIC64_CASTABLE.lock().unwrap().as_ref().is_some_and(|s| s.contains(&(windows::core::Interface::as_raw(pc) as usize))),
+        _ => false,
+    }
+}
+
+fn atomic64_castable(desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_UINT;
+    if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || !matches!(desc.Format.0, 16 | 18) || desc.Flags.0 & 0x4 == 0 || std::env::var_os("BLACKBEBE_NO_ATOMIC64_CAST").is_some_and(|v| v == "1") {
+        return None;
+    }
+    let device = crate::device::device()?;
+    let pc_dev = &unsafe { crate::device::state(device) }.pc;
+    let made = (|| {
+        let dev10: ID3D12Device10 = windows::core::Interface::cast(pc_dev).ok()?;
+        let desc1 = D3D12_RESOURCE_DESC1 {
+            Dimension: desc.Dimension,
+            Alignment: 0,
+            Width: desc.Width,
+            Height: desc.Height,
+            DepthOrArraySize: desc.DepthOrArraySize,
+            MipLevels: desc.MipLevels,
+            Format: desc.Format,
+            SampleDesc: desc.SampleDesc,
+            Layout: desc.Layout,
+            Flags: desc.Flags,
+            SamplerFeedbackMipRegion: Default::default(),
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        unsafe { dev10.CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc1, D3D12_BARRIER_LAYOUT_COMMON, None, None::<&ID3D12ProtectedResourceSession>, Some(&[DXGI_FORMAT_R32G32_UINT]), &mut made) }.ok()?;
+        made
+    })();
+    let Some(m) = made else {
+        if ATOMIC64_PLAIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+            crate::warn(format_args!("an R32G32 texture ({}x{}, format {}) could not be made castable to R32G32_UINT: its 64-bit image atomics stay refused", desc.Width, desc.Height, desc.Format.0));
+        }
+        return None;
+    };
+    let info = unsafe { pc_dev.GetResourceAllocationInfo(0, &[*desc]) };
+    PC_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PC_BYTES.fetch_add(info.SizeInBytes, std::sync::atomic::Ordering::Relaxed);
+    ATOMIC64_CASTABLE.lock().unwrap().get_or_insert_with(Default::default).insert(windows::core::Interface::as_raw(&m) as usize);
+    Some(m)
 }
 
 fn cast32(format: u32) -> bool {
@@ -482,6 +558,7 @@ pub fn internal(va: u64, desc: ResourceDesc) -> *mut Header {
     let s = State { va, desc: ResourceDesc1::from_desc(desc), initial: 0, pc: Mutex::new(None), committed: None };
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     BY_ADDRESS.lock().unwrap().insert((va, object as usize), ());
+    now_live(object);
     m.insert(key, object as usize);
     object
 }
@@ -567,3 +644,12 @@ pub fn is_depth_format(format: u32) -> bool {
 
 pub static PC_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static PC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod live_tests {
+    #[test]
+    fn a_pointer_not_live_is_not_read() {
+        assert!(super::with_live(0x2_0000_0003, |_| ()).is_none());
+        assert!(super::with_live(0, |_| ()).is_none());
+    }
+}

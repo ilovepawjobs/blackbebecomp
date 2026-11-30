@@ -55,13 +55,13 @@ pub fn report(frames: u64) {
         parts.push(format!("{} {:.0} ms in {n}", NAMES[k], us as f64 / 1000.0));
     }
     match wall {
-        Some(w) => crate::trace(format_args!(
+        Some(w) => crate::report(format_args!(
             "frame time over the last {frames} frames: {:.0} ms wall ({:.1} ms a frame); {}; uploaded {:.0} MB",
             w.as_secs_f64() * 1000.0,
             w.as_secs_f64() * 1000.0 / frames as f64,
             parts.join("; "),
             UPLOAD_BYTES.swap(0, Relaxed) as f64 / 1048576.0
         )),
-        None => crate::trace(format_args!("frame time up to frame {frames}: {}", parts.join("; "))),
+        None => crate::report(format_args!("frame time up to frame {frames}: {}", parts.join("; "))),
     }
 }

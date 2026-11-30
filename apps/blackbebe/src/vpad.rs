@@ -228,8 +228,39 @@ fn is_reading(p: *mut c_void) -> bool {
     !p.is_null() && unsafe { *(p as *const *const usize) } == reading_vtbl()
 }
 
-fn new_reading(timestamp: u64) -> *mut c_void {
-    let (buttons, axes) = (buttons_now(), keyboard_state().1);
+fn real_pad_state(wrapper: *mut c_void) -> Option<(u32, [f32; 6])> {
+    let mut r: *mut c_void = std::ptr::null_mut();
+    if unsafe { real_current(wrapper, KIND_GAMEPAD, std::ptr::null_mut(), &mut r) } != S_OK || r.is_null() {
+        return None;
+    }
+    let mut st = [0u8; 28];
+    let obj = r as *mut *const usize;
+    let ok = unsafe {
+        let ok = std::mem::transmute::<usize, unsafe extern "system" fn(*mut *const usize, *mut u8) -> bool>(slot(obj, 22))(obj, st.as_mut_ptr());
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut *const usize) -> u32>(slot(obj, 2))(obj);
+        ok
+    };
+    if !ok {
+        return None;
+    }
+    let buttons = u32::from_le_bytes(st[0..4].try_into().unwrap());
+    let mut axes = [0.0f32; 6];
+    for (i, a) in axes.iter_mut().enumerate() {
+        *a = f32::from_le_bytes(st[4 + i * 4..8 + i * 4].try_into().unwrap());
+    }
+    Some((buttons, axes))
+}
+
+fn new_reading(wrapper: *mut c_void, timestamp: u64) -> *mut c_void {
+    let (mut buttons, mut axes) = (buttons_now(), keyboard_state().1);
+    if let Some((b, a)) = real_pad_state(wrapper) {
+        buttons |= b;
+        for (k, r) in axes.iter_mut().zip(a) {
+            if r.abs() > k.abs() {
+                *k = r;
+            }
+        }
+    }
     let r = Box::new(Reading { vtbl: reading_vtbl(), refs: AtomicU32::new(1), timestamp, sequence: SEQUENCE.fetch_add(1, Relaxed), buttons, axes });
     Box::into_raw(r) as *mut c_void
 }
@@ -328,7 +359,7 @@ unsafe extern "system" fn gi_current(this: *mut c_void, kind: u32, device: *mut 
         if out.is_null() || kind & KIND_GAMEPAD == 0 {
             return GAMEINPUT_E_READING_NOT_FOUND;
         }
-        unsafe { out.write(new_reading(gi_timestamp(this))) };
+        unsafe { out.write(new_reading(this, gi_timestamp(this))) };
         return S_OK;
     }
     unsafe { real_current(this, kind, device, out) }

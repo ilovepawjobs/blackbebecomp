@@ -1,5 +1,5 @@
 
-use bb_d3d12::sched::{Op, Value, Work, piece_last_args, piece_last_indirect, piece_new, piece_op, report_after_ms, stall_report, start_on};
+use bb_d3d12::sched::{Op, Value, Work, piece_last_args, piece_last_groups, piece_last_indirect, piece_new, piece_op, piece_other, piece_progress_of, piece_start, report_after_ms, stall_report, start_on};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -70,10 +70,12 @@ fn wait_until(what: &str, secs: u64, f: impl Fn() -> bool) {
 
 #[test]
 fn ping_pong() {
+    let t0 = Instant::now();
     let Some(dev) = device() else {
         eprintln!("no D3D12 device: skipped");
         return;
     };
+    eprintln!("ping-pong: device after {:?}, removed reason {:?}", t0.elapsed(), unsafe { dev.GetDeviceRemovedReason() });
     let (qa, qb) = (queue(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT), queue(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE));
     let (wa, wb) = (start_on("test direct", qa, &dev), start_on("test compute", qb, &dev));
     const MB: u64 = 1 << 20;
@@ -96,6 +98,7 @@ fn ping_pong() {
     wait_until("ping-pong of 300 frames", 60, || read(&c[2]) == FRAMES);
     eprintln!("ping-pong: {FRAMES} frames of cross-queue waits in {:.0} ms; L0 {} L1 {}", t.elapsed().as_secs_f64() * 1000.0, read(&c[0]), read(&c[1]));
     assert_eq!((read(&c[0]), read(&c[1])), (FRAMES, FRAMES));
+    std::mem::forget((wa, wb));
 }
 
 #[test]
@@ -112,7 +115,11 @@ fn hung_writer_is_named() {
     let la = copy_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &y, &x, 1 << 20);
     let raw = windows::core::Interface::as_raw(&la) as usize;
     piece_new(raw);
+    piece_other(raw, "buffer copy from the ring (bytes)", 4096);
     piece_op(raw, true, 0x1111);
+    piece_last_groups(raw, 8, 4, 1);
+    piece_op(raw, true, 0x1111);
+    piece_last_groups(raw, 8, 4, 1);
     piece_op(raw, true, 0x1234);
     piece_last_indirect(raw);
     let args = upload_counts(&dev, [70_000, 2, 3]);
@@ -133,7 +140,14 @@ fn hung_writer_is_named() {
     assert!(report.iter().any(|l| l.starts_with(&writer)), "the pending write and its queue are named");
     let held = report.iter().find(|l| l.starts_with("queue held writer")).expect("a line for the writer's queue");
     assert!(held.contains("completer waiting") && held.contains("its GPU waits for PC fence"), "the writer's queue: completer waiting for its GPU, which waits for a fence: {held}");
-    assert!(held.contains(&format!("1 PC pieces not finished, the first (the GPU is on it or on a wait before it) {raw:#x}: dispatch 0x1111, indirect dispatch 0x1234 (args at title va 0x818e919e0, GPU-written buffer: 70000 x 2 x 3 groups now; the PC takes 65,535 per dimension)")), "the unfinished piece and its work: {held}");
+    assert!(held.contains("1 PC pieces not finished; piece 1 "), "the unfinished piece: {held}");
+    assert!(held.contains(&format!("{raw:#x} submitted ")), "the unfinished piece by its pointer: {held}");
+    assert!(
+        held.contains("s ago: buffer copy from the ring (bytes) 4096, dispatch 0x1111 (8 x 4 x 1 groups) x2, indirect dispatch 0x1234 (args at title va 0x818e919e0, GPU-written buffer: 70000 x 2 x 3 groups now; the PC takes 65,535 per dimension)"),
+        "the unfinished piece's work in order, repeats folded, group counts direct and read back: {held}"
+    );
+    let probe = report.last().unwrap();
+    assert!(probe.starts_with("a new PC queue of each type given a 256-byte copy and a fence signal: direct ") && !probe.contains("not done"), "the engines still run new work while one queue is held: {probe}");
     let waiter = report.iter().find(|l| l.starts_with("queue waiter")).expect("a line for the waiting queue");
     assert!(waiter.contains(&format!("memory wait at {label:#x}")) && waiter.contains("value now 0x8b0"), "the waiting queue: {waiter}");
     unsafe { hold.Signal(1) }.unwrap();
@@ -142,4 +156,70 @@ fn hung_writer_is_named() {
     let after_report = stall_report(label);
     assert!(after_report[0].contains("the last one stored 0x8b1 from queue held writer"), "{}", after_report[0]);
     report_after_ms(5000);
+    std::mem::forget((wa, wb));
+}
+
+#[test]
+fn pieces_before_a_wait_are_seen_finished() {
+    let Some(dev) = device() else {
+        eprintln!("no D3D12 device: skipped");
+        return;
+    };
+    let q = queue(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let w = start_on("finished before wait", q, &dev);
+    let (x, y) = buffers(&dev, 1 << 20);
+    let l = copy_list(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE, &y, &x, 1 << 20);
+    let c = cells(1);
+    let cell = &c[0] as *const u64 as u64;
+    w.send(Work::Ops(vec![Op::Pc(l.clone()), Op::Wait { address: cell, func: 7, reference: 1, mask: u64::MAX, bytes: 8 }]));
+    std::thread::sleep(Duration::from_millis(500));
+    let report = stall_report(cell);
+    let line = report.iter().find(|l| l.starts_with("queue finished before wait")).expect("a line for the queue");
+    eprintln!("{line}");
+    assert!(line.contains("worker in a memory wait") && !line.contains("not finished"), "the piece before the wait is done: {line}");
+    unsafe { (cell as *mut u64).write_volatile(1) };
+    std::thread::sleep(Duration::from_millis(200));
+    let removed = unsafe { dev.GetDeviceRemovedReason() };
+    assert!(removed.is_ok(), "device removed: {removed:?}");
+    std::mem::forget((x, y, l, w));
+}
+
+#[test]
+fn progress_marks_say_where_the_gpu_is() {
+    let Some(dev) = device() else {
+        eprintln!("no D3D12 device: skipped");
+        return;
+    };
+    report_after_ms(5000);
+    let q = queue(&dev, D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    let w = start_on("marked", q, &dev);
+    let hold: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let (x, y) = buffers(&dev, 1 << 20);
+    let (l, raw) = unsafe {
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &a, None).unwrap();
+        piece_start(&l);
+        let raw = windows::core::Interface::as_raw(&l) as usize;
+        l.CopyBufferRegion(&y, 0, &x, 0, 1 << 20);
+        piece_other(raw, "buffer copy from the ring (bytes)", 1 << 20);
+        l.CopyBufferRegion(&x, 0, &y, 0, 1 << 20);
+        piece_other(raw, "buffer copy from the ring (bytes)", 1 << 20);
+        l.Close().unwrap();
+        std::mem::forget(a);
+        (l, raw)
+    };
+    let c = cells(1);
+    let cell = &c[0] as *const u64 as u64;
+    w.send(Work::WaitFence(hold.clone(), 1));
+    w.send(Work::Ops(vec![Op::Pc(l.clone()), Op::Write { address: cell, value: Value::Plain(1), bytes: 8 }]));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(piece_progress_of(raw), Some(0), "held behind the fence wait: not started");
+    let report = stall_report(cell);
+    let line = report.iter().find(|l| l.starts_with("queue marked")).expect("a line for the queue");
+    eprintln!("{line}");
+    assert!(line.contains("[GPU has not started it] buffer copy from the ring (bytes) 1048576 x2"), "{line}");
+    unsafe { hold.Signal(1) }.unwrap();
+    wait_until("the marked piece done", 10, || read(&c[0]) == 1);
+    assert_eq!(piece_progress_of(raw), Some(0x8000_0002), "both operations' marks written");
+    std::mem::forget((x, y, l, w));
 }
