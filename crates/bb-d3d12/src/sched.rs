@@ -23,6 +23,8 @@ pub enum Value {
 #[derive(Clone)]
 pub enum Op {
     Pc(ID3D12GraphicsCommandList),
+    Synchronize,
+    Retain(Vec<ID3D12Resource>),
     Indirect(std::sync::Arc<crate::indirect::Call>),
     Write { address: u64, value: Value, bytes: u8, flags: u32, confirm: bool },
     Wait { address: u64, func: u32, reference: u64, mask: u64, bytes: u8, flags: u32 },
@@ -548,6 +550,7 @@ impl Completer {
             Done::Signal(f, v) => Pending::Signal { pc_fence: crate::fence::pc_of(*f as *const crate::object::Header).map_or(0, |p| windows::core::Interface::as_raw(p) as usize), value: *v },
             Done::ReadBack { .. } => Pending::ReadBack,
             Done::Mark(_) => Pending::Mark,
+            Done::Retain(_) => Pending::Mark,
         };
         self.watch.pending.lock().unwrap().push_back((item.0, p));
         self.sender.send(item)
@@ -559,6 +562,7 @@ enum Done {
     Signal(usize, u64),
     ReadBack { from: windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64, dst: u64 },
     Mark(mpsc::Sender<()>),
+    Retain(Vec<ID3D12Resource>),
 }
 
 unsafe impl Send for Done {}
@@ -776,6 +780,7 @@ fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fe
                 queue_trace(format_args!("queue {queue:#x} completed guest fence signal {f:#x} = {v:#x}"));
             }
             Done::ReadBack { from, bytes, dst } => crate::query::read_back(from, bytes, dst),
+            Done::Retain(resources) => drop(resources),
             Done::Mark(s) => {
                 let _ = s.send(());
             }
@@ -907,6 +912,15 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                 for op in ops {
                     match op {
                         Op::Pc(l) => pending.push(Some(windows::core::Interface::cast(&l).expect("a PC command list"))),
+                        Op::Synchronize => {
+                            flush(&mut pending, &mut submitted);
+                            drain(&mut submitted);
+                        }
+                        Op::Retain(resources) => {
+                            flush(&mut pending, &mut submitted);
+                            let at = mark(&mut submitted);
+                            let _ = to_completer.send((at, Done::Retain(resources)));
+                        }
                         Op::Indirect(call) => {
                             flush(&mut pending, &mut submitted);
                             drain(&mut submitted);

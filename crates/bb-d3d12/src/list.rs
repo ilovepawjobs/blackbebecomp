@@ -28,6 +28,7 @@ pub struct Recording {
     pub draw: crate::draw::DrawState,
     pub refresh: Vec<(u64, u64, usize)>,
     pub open_queries: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap, i32, u32)>,
+    pub barriers: crate::barriers::Recording,
 }
 
 impl Recording {
@@ -165,12 +166,19 @@ unsafe extern "system" fn get_type(this: *mut Header) -> u32 {
 unsafe extern "system" fn close(this: *mut Header) -> HRESULT {
     let s = unsafe { state(this) };
     let mut r = s.rec.lock().unwrap();
+    if r.barriers.error.is_some() {
+        return crate::E_INVALIDARG;
+    }
     if let Some(c) = r.current.take() {
         let mut open = std::mem::take(&mut r.open_queries);
         if let Err(e) = close_piece_with(&c, &mut open) {
             return e.code().0;
         }
         r.push_piece(c);
+    }
+    if !r.barriers.resources.is_empty() {
+        let resources = r.barriers.resources.clone();
+        r.ops.push(Op::Retain(resources));
     }
     S_OK
 }
@@ -185,6 +193,7 @@ unsafe extern "system" fn reset(this: *mut Header, allocator: *mut Header, _init
     let mut r = s.rec.lock().unwrap();
     r.ops.clear();
     r.open_queries.clear();
+    r.barriers = Default::default();
     r.allocator = a;
     r.console_allocator = allocator as usize;
     r.current = piece;
@@ -195,32 +204,42 @@ unsafe extern "system" fn reset_x(this: *mut Header, allocator: *mut Header, ini
     unsafe { reset(this, allocator, initial) }
 }
 
-fn full_barrier(s: &State) {
-    if s.desc.list_type == 3 || s.desc.list_type == crate::queue::TYPE_DMA {
-        return;
+unsafe extern "system" fn sync_top(this: *mut Header, flags: u32, control: u32, address: u64, bytes: usize) {
+    let params = crate::barriers::SyncParams { flags, control, address, bytes: bytes as u64 };
+    if let Err(error) = crate::barriers::synchronize(this, crate::barriers::Pipe::Top, params) {
+        crate::barriers::fail(this, error);
     }
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER};
-    let b = D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 { UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }) },
-        ..Default::default()
+}
+
+unsafe extern "system" fn sync_bottom(this: *mut Header, flags: u32, control: u32, address: u64, bytes: usize) {
+    let params = crate::barriers::SyncParams { flags, control, address, bytes: bytes as u64 };
+    if let Err(error) = crate::barriers::synchronize(this, crate::barriers::Pipe::Bottom, params) {
+        crate::barriers::fail(this, error);
+    }
+}
+
+unsafe extern "system" fn flush_pipeline(this: *mut Header, flags: u32, address: u64, bytes: usize) {
+    if let Err(error) = crate::barriers::flush(this, flags, address, bytes as u64) {
+        crate::barriers::fail(this, error);
+    }
+}
+
+unsafe extern "system" fn resource_barrier(this: *mut Header, count: u32, barriers: *const crate::barriers::ResourceBarrier) -> u64 {
+    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    match unsafe { crate::barriers::legacy(this, count, barriers, 0) } {
+        Ok(summary) => crate::barriers::actions(summary),
+        Err(error) => { crate::barriers::fail(this, error); 0 }
+    }
+}
+
+unsafe extern "system" fn resource_barrier_x(this: *mut Header, count: u32, barriers: *const crate::barriers::ResourceBarrier, flags: u32, actions: *mut crate::barriers::SummaryActions) {
+    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let summary = match unsafe { crate::barriers::legacy(this, count, barriers, flags) } {
+        Ok(summary) => summary,
+        Err(error) => { crate::barriers::fail(this, error); Default::default() }
     };
-    with_current(s, |c| unsafe { c.ResourceBarrier(&[b]) });
-}
-
-unsafe extern "system" fn sync_x(this: *mut Header, _sync: u32, _control: u32, _base: u64, _size: usize) {
-    full_barrier(unsafe { state(this) });
-}
-
-unsafe extern "system" fn resource_barrier(_this: *mut Header, _count: u32, _barriers: *const c_void) -> u64 {
-    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    0
-}
-
-unsafe extern "system" fn resource_barrier_x(_this: *mut Header, _count: u32, _barriers: *const c_void, _flags: u32, actions: *mut crate::barriers::SummaryActions) {
-    BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if !actions.is_null() {
-        unsafe { actions.write(crate::barriers::SummaryActions::default()) };
+        unsafe { actions.write(summary) };
     }
 }
 
@@ -286,21 +305,35 @@ mod timestamp_value_tests {
 
 unsafe extern "system" fn write32_bop(this: *mut Header, address: u64, value: u32, flush: u32, flags: u32) {
     crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write32: {address:#x} = {value:#x}, flush {flush:#x}, flags {flags:#x}"));
+    if let Err(error) = crate::barriers::flush(this, flush, 0, crate::barriers::RANGE_ALL) {
+        crate::barriers::fail(this, error);
+    }
     push(this, Op::Write { address, value: value_of_bop(value as u64, 4, flags), bytes: 4, flags, confirm: false });
 }
 
 unsafe extern "system" fn write64_bop(this: *mut Header, address: u64, value: u64, flush: u32, flags: u32) {
     crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write64: {address:#x} = {value:#x}, flush {flush:#x}, flags {flags:#x}"));
+    if let Err(error) = crate::barriers::flush(this, flush, 0, crate::barriers::RANGE_ALL) {
+        crate::barriers::fail(this, error);
+    }
     push(this, Op::Write { address, value: value_of_bop(value, 8, flags), bytes: 8, flags, confirm: false });
 }
 
 unsafe extern "system" fn write32_bop2(this: *mut Header, address: u64, value: u32, sync: u32, control: u32, flags: u32) {
     crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write32x2: {address:#x} = {value:#x}, sync {sync:#x}, control {control:#x}, flags {flags:#x}"));
+    let params = crate::barriers::SyncParams { flags: sync, control, address: 0, bytes: crate::barriers::RANGE_ALL };
+    if let Err(error) = crate::barriers::synchronize(this, crate::barriers::Pipe::Bottom, params) {
+        crate::barriers::fail(this, error);
+    }
     push(this, Op::Write { address, value: value_of_bop(value as u64, 4, flags), bytes: 4, flags, confirm: false });
 }
 
 unsafe extern "system" fn write64_bop2(this: *mut Header, address: u64, value: u64, sync: u32, control: u32, flags: u32) {
     crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write64x2: {address:#x} = {value:#x}, sync {sync:#x}, control {control:#x}, flags {flags:#x}"));
+    let params = crate::barriers::SyncParams { flags: sync, control, address: 0, bytes: crate::barriers::RANGE_ALL };
+    if let Err(error) = crate::barriers::synchronize(this, crate::barriers::Pipe::Bottom, params) {
+        crate::barriers::fail(this, error);
+    }
     push(this, Op::Write { address, value: value_of_bop(value, 8, flags), bytes: 8, flags, confirm: false });
 }
 
@@ -450,8 +483,11 @@ unsafe extern "system" fn dispatch_x(this: *mut Header, x: u32, y: u32, z: u32, 
     census_draw(this, true);
     crate::draw::dispatch_x(this, x, y, z, flags);
 }
-unsafe extern "system" fn barrier(_this: *mut Header, _groups: u32, _barrier_groups: *const c_void) {
+unsafe extern "system" fn barrier(this: *mut Header, groups: u32, barrier_groups: *const crate::barriers::Group) {
     BARRIERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Err(error) = unsafe { crate::barriers::enhanced(this, groups, barrier_groups) } {
+        crate::barriers::fail(this, error);
+    }
 }
 unsafe extern "system" fn copy_texture_region_x(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX, flags: u32) {
     unsafe {
@@ -520,9 +556,9 @@ fn graphics_table() -> *const usize {
             ("ResetX", reset_x as *const () as usize),
             ("ResourceBarrier", resource_barrier as *const () as usize),
             ("ResourceBarrierX", resource_barrier_x as *const () as usize),
-            ("SyncBottomOfPipeX", sync_x as *const () as usize),
-            ("SyncTopOfPipeX", sync_x as *const () as usize),
-            ("FlushPipelineX", sync_x as *const () as usize),
+            ("SyncBottomOfPipeX", sync_bottom as *const () as usize),
+            ("SyncTopOfPipeX", sync_top as *const () as usize),
+            ("FlushPipelineX", flush_pipeline as *const () as usize),
             ("Write32BitValueBottomOfPipeX", write32_bop as *const () as usize),
             ("Write64BitValueBottomOfPipeX", write64_bop as *const () as usize),
             ("Write32BitValueBottomOfPipe2X", write32_bop2 as *const () as usize),
@@ -628,7 +664,7 @@ pub unsafe extern "system" fn create_command_list_x(
     }
     let table = if d.list_type == crate::queue::TYPE_DMA { dma_table() } else { graphics_table() };
     let object = object::new_object(table, SIZE);
-    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pso: 0, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new() }) };
+    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pso: 0, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
     unsafe {
         let base = object as *mut u8;
         (base.add(TYPE_AT) as *mut u32).write(d.list_type);
@@ -642,7 +678,12 @@ unsafe fn ops_of(count: u32, lists: *const *mut Header) -> Vec<Op> {
     for i in 0..count as usize {
         let l = unsafe { *lists.add(i) };
         if is_list(l) {
-            ops.extend(unsafe { state(l) }.rec.lock().unwrap().ops.iter().cloned());
+            let recording = unsafe { state(l) }.rec.lock().unwrap();
+            if recording.barriers.error.is_none() {
+                ops.extend(recording.ops.iter().cloned());
+            } else {
+                crate::warn(format_args!("list {l:p} has invalid barriers and was not submitted"));
+            }
         }
     }
     ops
@@ -675,7 +716,7 @@ pub(crate) fn record_indirect(desc: ListDesc, pso: usize, draw: crate::draw::Dra
     let allocator: ID3D12CommandAllocator = unsafe { crate::device::state(device).pc.CreateCommandAllocator(crate::queue::pc_type(desc.list_type)) }.map_err(|e| e.to_string())?;
     let piece = new_piece(desc.list_type, &allocator).ok_or("no indirect recording piece")?;
     let object = object::new_object(graphics_table(), SIZE);
-    let s = State { desc, rec: Mutex::new(Recording { allocator: allocator.clone(), console_allocator: 0, current: Some(piece), ops: Vec::new(), pso, draw, refresh: Vec::new(), open_queries: Vec::new() }) };
+    let s = State { desc, rec: Mutex::new(Recording { allocator: allocator.clone(), console_allocator: 0, current: Some(piece), ops: Vec::new(), pso, draw, refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
     unsafe {
         ((object as *mut u8).add(TYPE_AT) as *mut u32).write(desc.list_type);
         ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s)));

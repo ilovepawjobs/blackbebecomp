@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INVALID_ADDRESS, ERROR_INVALID_PARAMETER, ERROR_NOT_ENOUGH_MEMORY, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE, MEM_RESERVE_PLACEHOLDER,
@@ -203,33 +203,43 @@ pub(crate) fn release(base: usize) -> bool {
 
 pub unsafe extern "system" fn XMemAllocatePhysicalPages(xmem_flags: u64, count: *mut usize, pages: *mut usize) -> i32 {
     let Some(n) = (unsafe { count.as_mut() }) else { return fail(ERROR_INVALID_PARAMETER, 0) };
+    let requested = std::mem::replace(n, 0);
     let clusters = xmem_flags & XMEM_2MB_CLUSTERS != 0;
-    if *n == 0 || pages.is_null() || (clusters && *n % 32 != 0) {
+    if requested == 0 || pages.is_null() || (clusters && requested % 32 != 0) {
         return fail(ERROR_INVALID_PARAMETER, 0);
     }
-    let bytes = (*n * KB64) as u64;
+    let Some(bytes) = requested.checked_mul(KB64) else { return fail(ERROR_NOT_ENOUGH_MEMORY, 0) };
+    let bytes = bytes as u64;
     let handle = unsafe {
         CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_COMMIT, (bytes >> 32) as u32, bytes as u32, std::ptr::null())
     };
     if handle.is_null() {
         return 0;
     }
-    let gpu_optimal = crate::gpu_optimal(xmem_flags & crate::XMEM_BANDWIDTH_MASK);
-    let mut st = STATE.lock().unwrap();
-    let first = if clusters { st.next_page.div_ceil(32) * 32 } else { st.next_page };
-    st.next_page = first + *n;
     let mut changing = crate::Changing::range(0, 0);
     let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, 0) }.Value as usize;
-    if view != 0 {
-        changing.also(view, bytes as usize);
+    if view == 0 {
+        let error = last_error();
+        unsafe { CloseHandle(handle) };
+        return fail(error, 0);
     }
+    changing.also(view, bytes as usize);
     drop(changing);
-    st.sections.insert(first, Section { handle, pages: *n, live: *n, gpu_optimal, view });
-    st.allocated += *n;
+    let gpu_optimal = crate::gpu_optimal(xmem_flags & crate::XMEM_BANDWIDTH_MASK);
+    let mut st = STATE.lock().unwrap();
+    let first = if clusters { st.next_page.next_multiple_of(32) } else { st.next_page };
+    let Some(next) = first.checked_add(requested).filter(|next| *next <= usize::MAX / FRAMES_PER_PAGE) else {
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut c_void }); CloseHandle(handle); }
+        return fail(ERROR_NOT_ENOUGH_MEMORY, 0);
+    };
+    st.next_page = next;
+    st.sections.insert(first, Section { handle, pages: requested, live: requested, gpu_optimal, view });
+    st.allocated += requested;
     drop(st);
-    for i in 0..*n {
+    for i in 0..requested {
         unsafe { pages.add(i).write((first + i) * FRAMES_PER_PAGE) };
     }
+    *n = requested;
     crate::charge(bytes, gpu_optimal);
     crate::trace(format_args!("XMemAllocatePhysicalPages(flags {xmem_flags:#x}, {} pages) -> first frame {:#x}", *n, first * FRAMES_PER_PAGE));
     1
@@ -449,6 +459,22 @@ mod tests {
     use super::*;
     use crate::{MEM_2MB_PAGES, MEM_64K_PAGES, PAGE_GRAPHICS_COHERENT, PAGE_GRAPHICS_READWRITE, XMEM_CPU, XMEM_GRAPHICS, XMEM_MAPPABLE, XMemVirtualAlloc, VirtualFreeX};
     use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY};
+
+    #[test]
+    fn failed_physical_allocation_returns_zero_pages() {
+        unsafe {
+            let mut page = 0x1234usize;
+            for (flags, requested) in [(0, usize::MAX), (XMEM_2MB_CLUSTERS, 31), (0, 0)] {
+                let mut count = requested;
+                assert_eq!(XMemAllocatePhysicalPages(flags, &mut count, &mut page), 0);
+                assert_eq!(count, 0);
+                assert_eq!(page, 0x1234);
+            }
+            let mut count = 1;
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut count, std::ptr::null_mut()), 0);
+            assert_eq!(count, 0);
+        }
+    }
 
     #[test]
     fn the_platform_example_maps_one_page_twice() {
