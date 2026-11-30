@@ -1397,7 +1397,7 @@ fn decode_blend(packet: &[u8]) -> Result<D3D12_BLEND_DESC, String> {
         rt.BlendOpAlpha = if separate { func(b(23, 21))? } else { rt.BlendOp };
         rt.DestBlendAlpha = if separate { factor(b(28, 24))? } else { rt.DestBlend };
         rt.LogicOp = D3D12_LOGIC_OP_NOOP;
-        rt.RenderTargetWriteMask = 0xF;
+        rt.RenderTargetWriteMask = ((w[51 + o] >> (4 * k)) & 0xf) as u8;
     }
     Ok(desc)
 }
@@ -3977,6 +3977,64 @@ fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::
             let p = crate::gpupages::translate(va + offset as u64).ok_or("a draw-time index in a null page")?;
             Ok(unsafe { (p as *const u32).read_unaligned() })
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn native_aco_color_write_masks_match() {
+    let base = std::env::var("BLACKBEBE_ACO_PSO").expect("BLACKBEBE_ACO_PSO");
+    for mesh in [false, true] {
+        for mask in 0..16u8 {
+            let kind = if mesh { "-mesh" } else { "" };
+            let packet = std::fs::read(format!("{base}{kind}-mask{mask}.packet.bin")).unwrap();
+            let blend = decode_blend(&packet).unwrap();
+            for (target, desc) in blend.RenderTarget.iter().enumerate() {
+                assert_eq!(desc.RenderTargetWriteMask, mask, "mesh {mesh}, mask {mask}, target {target}");
+            }
+        }
+    }
+    for enabled in 0..8 {
+        for mask in 0..16u8 {
+            let packet = std::fs::read(format!("{base}-rt{enabled}-mask{mask}.packet.bin")).unwrap();
+            let blend = decode_blend(&packet).unwrap();
+            for (target, desc) in blend.RenderTarget.iter().enumerate() {
+                assert_eq!(desc.RenderTargetWriteMask, if target == enabled { mask } else { 0 }, "enabled {enabled}, mask {mask}, target {target}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore]
+fn native_aco_graphics_pipeline_translates() {
+    let input = std::env::var("BLACKBEBE_ACO_PSO").expect("BLACKBEBE_ACO_PSO");
+    for (base, mesh) in [(input.clone(), false), (format!("{input}-mesh-mask15"), true)] {
+        let read = |name: &str| std::fs::read(format!("{base}.{name}.bin")).unwrap();
+        let packet = read("packet");
+        let metadata = read("packet.meta");
+        let vs = read(if mesh { "gs" } else { "vs" });
+        let vm = read(if mesh { "gs.meta" } else { "vs.meta" });
+        let ps = read("ps");
+        let pm = read("ps.meta");
+        let empty = crate::pso::DeserializeShader { instructions: std::ptr::null(), instructions_size: 0, metadata: std::ptr::null(), metadata_size: 0 };
+        let mut desc = crate::pso::DeserializeDesc { root_signature: std::ptr::null_mut(), packet: packet.as_ptr(), packet_size: packet.len(), metadata: metadata.as_ptr(), metadata_size: metadata.len(), shaders: [empty; 7] };
+        for (index, code, meta) in [(0, &ps, &pm), (if mesh { 2 } else { 1 }, &vs, &vm)] {
+            desc.shaders[index] = crate::pso::DeserializeShader { instructions: code.as_ptr(), instructions_size: code.len(), metadata: meta.as_ptr(), metadata_size: meta.len() };
+        }
+        let mut pso = std::ptr::null_mut();
+        assert_eq!(unsafe { crate::pso::deserialize_graphics_pipeline_state_x(std::ptr::null_mut(), &desc, &crate::slots::IID_D3D12_PIPELINE_STATE, &mut pso) }, crate::S_OK);
+        crate::dxc::WAIT_FULLY.with(|wait| wait.set(true));
+        let pipeline = build(pso as usize);
+        unsafe { crate::object::unkeep(pso.cast()) };
+        let pipeline = pipeline.unwrap_or_else(|e| panic!("native ACO pipeline: {e}"));
+        assert!(!pipeline.vs_dxil.is_empty() && !pipeline.ps_dxil.is_empty());
+        assert!(pipeline.vs.resources.is_empty() && pipeline.ps.resources.is_empty());
+        assert_eq!(pipeline.depth.unwrap().DepthEnable.0, 0);
+        assert_eq!(pipeline.blend.RenderTarget[0].BlendEnable.0, 0);
+        assert_eq!(pipeline.mesh, mesh);
     }
 }
 
