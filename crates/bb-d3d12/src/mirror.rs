@@ -869,7 +869,30 @@ pub fn sampler_words(desc: crate::descriptors::SamplerDesc) -> Words {
     use crate::descriptors::SamplerDesc;
     let mut words = Words::default();
     let color = match desc {
-        SamplerDesc::Basic(d) => d.BorderColor,
+        SamplerDesc::Basic(d) => {
+            let address = |v: i32| match v { 1 => Some(0), 2 => Some(1), 3 => Some(2), 4 => Some(6), 5 => Some(3), _ => None };
+            if let (Some(u), Some(v), Some(w)) = (address(d.AddressU.0), address(d.AddressV.0), address(d.AddressW.0)) {
+                let filter = d.Filter.0 as u32;
+                if matches!(filter, 0 | 1 | 4 | 0x10 | 0x15 | 0x55 | 0x95 | 0xd5 | 0x115 | 0x195 | 0x14 | 0x11)
+                    && matches!(d.MaxAnisotropy, 1 | 2 | 4 | 8 | 16)
+                    && (1..=8).contains(&d.ComparisonFunc.0)
+                    && d.MinLOD.is_finite() && d.MaxLOD.is_finite() && d.MipLODBias.is_finite()
+                    && (-16.0..=15.0).contains(&d.MipLODBias)
+                {
+                    let reduction = filter >> 7;
+                    let mode = if reduction >= 2 { (reduction - 1) << 29 } else { 0 };
+                    words.set(0, 0, 32, u | (v << 3) | (w << 6) | (d.MaxAnisotropy.ilog2() << 9) | (((d.ComparisonFunc.0 - 1) as u32) << 12) | mode);
+                    let lod = |v: f32| (v * 256.0).clamp(0.0, 4095.0) as u32;
+                    words.set(1, 0, 32, lod(d.MinLOD) | (lod(d.MaxLOD) << 12));
+                    let aniso = if filter & 0x40 != 0 { 2 } else { 0 };
+                    let mag = ((filter >> 2) & 1) | aniso;
+                    let min = ((filter >> 4) & 1) | aniso;
+                    let bias = (d.MipLODBias * 256.0) as i32 as u32 & 0x3fff;
+                    words.set(2, 0, 32, 0x10000000 | (mag << 20) | (min << 22) | ((1 + (filter & 1)) << 26) | bias);
+                }
+            }
+            d.BorderColor
+        }
         SamplerDesc::Extended(d) => {
             if d.flags & !0x13f != 0 || [d.performance_mip, d.performance_z, d.min_mip_slope_u, d.min_mip_offset_u, d.min_mip_slope_v_or_w, d.min_mip_offset_v_or_w].iter().any(|&v| v != 0) {
                 return words;
@@ -963,7 +986,11 @@ mod tests {
             let reads = translate::WordReads { bits: [0, 0, 0, u32::MAX, 0, 0, 0, 0], zero: vec![] };
             words.check(&reads).unwrap();
             assert_eq!(words.w[3], fields[fields.len() - 1], "native sampler case {count}");
-            assert_eq!(words.known, [0, 0, 0, u32::MAX, 0, 0, 0, 0]);
+            let known = if fields[0] == 0 { [u32::MAX, u32::MAX, u32::MAX, u32::MAX, 0, 0, 0, 0] } else { [0, 0, 0, u32::MAX, 0, 0, 0, 0] };
+            assert_eq!(words.known, known);
+            for word in 0..4 {
+                assert_eq!(words.w[word] & known[word], fields[fields.len() - 4 + word] & known[word], "native sampler case {count} word {word}");
+            }
             count += 1;
         }
         assert!(count >= 120);
@@ -973,6 +1000,19 @@ mod tests {
     #[test]
     fn sampler_words_reject_unmeasured_fields() {
         use crate::descriptors::{SamplerDesc, SamplerDescX};
+        let valid = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x15), AddressU: D3D12_TEXTURE_ADDRESS_MODE(1), AddressV: D3D12_TEXTURE_ADDRESS_MODE(1), AddressW: D3D12_TEXTURE_ADDRESS_MODE(1), MaxAnisotropy: 1, ComparisonFunc: D3D12_COMPARISON_FUNC(1), MaxLOD: 15.0, ..Default::default() };
+        for d in [
+            D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x200), ..valid },
+            D3D12_SAMPLER_DESC { AddressU: D3D12_TEXTURE_ADDRESS_MODE(0), ..valid },
+            D3D12_SAMPLER_DESC { MaxAnisotropy: 3, ..valid },
+            D3D12_SAMPLER_DESC { ComparisonFunc: D3D12_COMPARISON_FUNC(0), ..valid },
+            D3D12_SAMPLER_DESC { MinLOD: f32::NAN, ..valid },
+            D3D12_SAMPLER_DESC { MaxLOD: f32::INFINITY, ..valid },
+            D3D12_SAMPLER_DESC { MipLODBias: f32::NAN, ..valid },
+            D3D12_SAMPLER_DESC { MipLODBias: 16.0, ..valid },
+        ] {
+            assert_eq!(&sampler_words(SamplerDesc::Basic(d)).known[..3], &[0; 3]);
+        }
         let d = D3D12_SAMPLER_DESC { BorderColor: [0.5; 4], ..Default::default() };
         assert_eq!(sampler_words(SamplerDesc::Basic(d)).known, [0; 8]);
         let d = D3D12_SAMPLER_DESC { BorderColor: [0.0; 4], ..Default::default() };
@@ -1026,7 +1066,7 @@ mod tests {
                     create_sampler(device, &replacement, source);
                 }
                 assert_eq!(console_words(copied).unwrap().w[3], expected);
-                assert_eq!(console_words(source).unwrap().known, [0; 8]);
+                assert_eq!(console_words(source).unwrap().known[3], 0);
             }
         }
     }
