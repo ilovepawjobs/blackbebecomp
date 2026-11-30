@@ -247,6 +247,57 @@ mod tests {
     }
 
     #[test]
+    fn sample_grad_clamp_rejects_unimplemented_modifiers() {
+        for (sample, operands, expected) in [
+            (0xF08C0F08, vec![0x40820414], "with A16"),
+            (0xF08D0F08, vec![0x00820414], "with D16, TFE or LWE"),
+            (0xF08E0F08, vec![0x00820414], "with D16, TFE or LWE"),
+            (0xF08C0F18, vec![0x00820414], "of dimension 3"),
+            (0xF08C0F0B, vec![0x00820403, 0x01020004], "IMAGE_SAMPLE_D_CL_G16 is not written yet"),
+        ] {
+            let mut w = vec![0xBE850380, 0xF40C0202, 0xFA000000, 0xF4080402, 0xFA000020, sample];
+            w.extend(operands);
+            w.push(0xBF810000);
+            let ins = crate::decode::decode(&words(&w)).unwrap();
+            let e = translate_compute(&ins, RSRC2, [64, 1, 1]).err().expect("unsupported sample").0;
+            assert!(e.contains(expected), "{e}");
+        }
+    }
+
+    #[test]
+    fn sample_grad_clamp_uses_the_trailing_operand() {
+        for (dim, body, gradients) in [(0, 1, 1), (1, 2, 2), (2, 3, 3), (4, 2, 1), (5, 3, 2)] {
+            let code = words(&[
+                0xBE850380,
+                0xF40C0202, 0xFA000000,
+                0xF4080402, 0xFA000020,
+                0xF08C0F00 | dim << 3, 0x00820414,
+                0xBF810000,
+            ]);
+            let ins = crate::decode::decode(&code).unwrap();
+            assert_eq!(ins[3].name, "IMAGE_SAMPLE_D_CL");
+            let uses = crate::translate::h30::uses(&ins[3]);
+            assert_eq!(uses.reads, (20..20 + body + 2 * gradients + 1).collect::<Vec<_>>());
+            let h = translate_compute(&ins, RSRC2, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
+            let clamp = 20 + 2 * gradients + body;
+            let offset = ["0", "int2(0, 0)", "int3(0, 0, 0)"][gradients as usize - 1];
+            assert!(h.contains(".SampleGrad(") && h.contains(&format!(", {offset}, asfloat(v{clamp}))")), "{h}");
+            dxc(&h, "cs_6_6", &format!("grad_clamp_{dim}"));
+        }
+        let code = words(&[
+            0xBE850380,
+            0xF40C0202, 0xFA000000,
+            0xF4080402, 0xFA000020,
+            0xF08C0F0C, 0x00820405, 0x00040306, 0x00000102,
+            0xBF810000,
+        ]);
+        let ins = crate::decode::decode(&code).unwrap();
+        let h = translate_compute(&ins, RSRC2, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
+        assert!(h.contains("float2(asfloat(v0), asfloat(v2)), float2(asfloat(v5), asfloat(v6)), float2(asfloat(v3), asfloat(v4)), int2(0, 0), asfloat(v1))"), "{h}");
+        dxc(&h, "cs_6_6", "grad_clamp_nsa");
+    }
+
+    #[test]
     fn sample_b_with_a16() {
         let code = words(&[
             0xBE850380,

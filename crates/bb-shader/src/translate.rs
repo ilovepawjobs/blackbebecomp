@@ -5143,7 +5143,7 @@ impl Tx {
             Some(r) => (true, r),
             None => (false, i.name.strip_prefix("IMAGE_SAMPLE").unwrap_or("?")),
         };
-        if !matches!((gather, suffix), (false, "" | "_LZ" | "_L" | "_B" | "_C" | "_C_LZ" | "_D") | (true, "_LZ" | "_LZ_O")) {
+        if !matches!((gather, suffix), (false, "" | "_LZ" | "_L" | "_B" | "_C" | "_C_LZ" | "_D" | "_D_CL") | (true, "_LZ" | "_LZ_O")) {
             return err(format!("{} is not written yet", i.name));
         }
         let offs = suffix.ends_with("_O");
@@ -5151,7 +5151,7 @@ impl Tx {
             return err(format!("{} with A16 or of dimension {} is not written yet", i.name, i.bits(5, 3)));
         }
         let cmp = suffix.starts_with("_C");
-        let grad = suffix == "_D";
+        let grad = matches!(suffix, "_D" | "_D_CL");
         let srsrc = i.bits(52, 48) * 4;
         let ssamp = i.bits(57, 53) * 4;
         let vaddr = i.bits(39, 32);
@@ -5214,10 +5214,17 @@ impl Tx {
                 let f = if suffix == "_C" && self.stage == Stage::Pixel { "SampleCmp" } else { "SampleCmpLevelZero" };
                 format!("(r{t}.{f}(r{sm}, {c}, {z})).xxxx")
             }
-            (false, "_D") => {
+            (false, "_D" | "_D_CL") => {
                 let dx: Vec<String> = (grad_at..grad_at + gdims).map(|k| comp(self, k)).collect();
                 let dy: Vec<String> = (grad_at + gdims..grad_at + 2 * gdims).map(|k| comp(self, k)).collect();
-                format!("r{t}.SampleGrad(r{sm}, {c}, {}, {})", vecn(gdims, dx), vecn(gdims, dy))
+                let clamp = if suffix == "_D_CL" {
+                    let lod = comp(self, before + body);
+                    let offset = ["0", "int2(0, 0)", "int3(0, 0, 0)"][gdims as usize - 1];
+                    format!(", {offset}, {lod}")
+                } else {
+                    String::new()
+                };
+                format!("r{t}.SampleGrad(r{sm}, {c}, {}, {}{clamp})", vecn(gdims, dx), vecn(gdims, dy))
             }
             (false, _) => {
                 let bias = comp(self, 0);

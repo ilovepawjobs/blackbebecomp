@@ -1000,7 +1000,8 @@ fn mimg_addr_count(i: &Instr) -> u32 {
         }
     }
     if has("D") || has("CD") {
-        c += 2 * coords.min(3);
+        let gradients = if matches!(i.bits(5, 3), 4 | 5) { coords - 1 } else { coords.min(3) };
+        c += 2 * gradients;
     }
     if n.contains("_MIP") {
         c += 1;
@@ -1053,6 +1054,19 @@ mod tests {
         assert!(out.status.success(), "{name}: {}\n{hlsl}", String::from_utf8_lossy(&out.stderr));
         let _ = std::fs::remove_file(&file);
         let _ = std::fs::remove_file(file.with_extension("dxil"));
+    }
+
+    #[test]
+    fn image_array_gradients_exclude_the_slice() {
+        for (dim, coords, gradients) in [(0, 1, 1), (1, 2, 2), (2, 3, 3), (4, 2, 1), (5, 3, 2)] {
+            for (op, clamp) in [(0xF0880F00, 0), (0xF08C0F00, 1)] {
+                let words: [u32; 3] = [op | dim << 3, 0x00820414, 0xBF810000];
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let ins = crate::decode::decode(&bytes).unwrap();
+                let (reads, _) = super::vgpr_fields(&ins[0]);
+                assert_eq!(reads, vec![(20, coords + 2 * gradients + clamp)]);
+            }
+        }
     }
 
     #[test]
