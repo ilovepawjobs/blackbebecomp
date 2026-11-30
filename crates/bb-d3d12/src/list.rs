@@ -260,11 +260,13 @@ unsafe extern "system" fn write64_bop2(this: *mut Header, address: u64, value: u
 }
 
 unsafe extern "system" fn write32_top(this: *mut Header, address: u64, value: u32, flags: u32) {
-    push(this, Op::Write { address, value: value_of(value as u64, flags), bytes: 4 });
+    crate::sched::queue_trace(format_args!("list {this:p} top-of-pipe write32: {address:#x} = {value:#x}, flags {flags:#x}"));
+    push(this, Op::Write { address, value: value_of(value as u64, flags >> 2), bytes: 4 });
 }
 
 unsafe extern "system" fn write64_top(this: *mut Header, address: u64, value: u64, flags: u32) {
-    push(this, Op::Write { address, value: value_of(value, flags), bytes: 8 });
+    crate::sched::queue_trace(format_args!("list {this:p} top-of-pipe write64: {address:#x} = {value:#x}, flags {flags:#x}"));
+    push(this, Op::Write { address, value: value_of(value, flags >> 2), bytes: 8 });
 }
 
 unsafe extern "system" fn write32_bos(this: *mut Header, address: u64, value: u32, _stage: u32) {
@@ -429,6 +431,13 @@ unsafe extern "system" fn copy_resource_x(this: *mut Header, dst: *mut Header, s
     }
 }
 unsafe extern "system" fn dispatch_mesh(this: *mut Header, x: u32, y: u32, z: u32) {
+    if y != 1 || z != 1 {
+        static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if REPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+            let pso = unsafe { state(this) }.rec.lock().unwrap().pso;
+            crate::warn(format_args!("DispatchMesh(list {this:p}, raw [{x:#010x}, {y:#010x}, {z:#010x}]), pipeline {pso:#x}"));
+        }
+    }
     census_draw(this, false);
     crate::draw::dispatch_mesh(this, x, y, z, 0, 0);
 }
@@ -633,6 +642,58 @@ pub(crate) fn record_indirect(desc: ListDesc, pso: usize, draw: crate::draw::Dra
 
 #[cfg(test)]
 mod barrier_tests {
+    #[test]
+    #[ignore]
+    fn write_flags_preserve_literal_values_and_select_timestamps() {
+        use super::*;
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, S_OK);
+        let desc = ListDesc { list_type: 0, flags: 0, node_mask: 0, resource_barrier_batch_size: 0 };
+        let value = 0x1234_5678_9ABC_DEF0u64;
+        let (ops, _allocator) = record_indirect(desc, 0, crate::draw::DrawState::default(), |list| unsafe {
+            for flags in 0..12 {
+                write64_top(list, 0, value, flags);
+                if flags < 4 {
+                    write32_top(list, 0, value as u32, flags);
+                }
+            }
+            for flags in 0..3 {
+                write64_bop(list, 0, value, 0, flags);
+                write64_bop2(list, 0, value, 0, 0, flags);
+            }
+        }).unwrap();
+        let writes: Vec<_> = ops.iter().filter_map(|op| match op {
+            Op::Write { value, bytes, .. } => Some((*value, *bytes)),
+            _ => None,
+        }).collect();
+        assert_eq!(writes.len(), 22);
+        let mut n = 0;
+        for flags in 0..12 {
+            for half in 0..2 {
+                if half == 1 && flags >= 4 {
+                    continue;
+                }
+                let (actual, bytes) = writes[n];
+                n += 1;
+                assert_eq!(bytes, if half == 0 { 8 } else { 4 });
+                match actual {
+                    Value::Plain(v) => {
+                        assert_eq!(flags & 12, 0, "timestamp flags {flags:#x} wrote a literal");
+                        assert_eq!(v, if half == 0 { value } else { value as u32 as u64 });
+                    }
+                    Value::Timestamp => assert_ne!(flags & 12, 0, "literal flags {flags:#x} wrote a timestamp"),
+                }
+            }
+        }
+        for flags in 0..3 {
+            for half in 0..2 {
+                match writes[16 + flags * 2 + half].0 {
+                    Value::Plain(v) => { assert_eq!(flags, 0); assert_eq!(v, value); }
+                    Value::Timestamp => assert_ne!(flags, 0),
+                }
+            }
+        }
+    }
+
     #[test]
     fn barrier_summary_initializes_all_output_fields() {
         use crate::barriers::{SummaryActions, SyncParams};

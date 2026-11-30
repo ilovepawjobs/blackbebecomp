@@ -971,7 +971,6 @@ static BUILDING: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(No
 type PcKey = (usize, Vec<u32>, u32);
 static PC_MAKING: Mutex<Option<std::collections::HashSet<PcKey>>> = Mutex::new(None);
 static PC_REFUSED: Mutex<Option<std::collections::HashSet<PcKey>>> = Mutex::new(None);
-static PC_TURNS: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 pub static PC_MADE_ASYNC: AtomicU64 = AtomicU64::new(0);
 
 fn async_pso() -> bool {
@@ -980,21 +979,44 @@ fn async_pso() -> bool {
 }
 
 fn on_pso_thread(make: impl FnOnce() + Send + 'static) {
-    let spawned = std::thread::Builder::new().name("blackbebe pipeline".into()).spawn(move || {
-        crate::dxc::WAIT_FULLY.with(|w| w.set(true));
-        static MAX: OnceLock<usize> = OnceLock::new();
-        let max = *MAX.get_or_init(|| std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(12));
-        {
-            let mut running = PC_TURNS.1.wait_while(PC_TURNS.0.lock().unwrap(), |n| *n >= max).unwrap();
-            *running += 1;
+    type Job = Box<dyn FnOnce() + Send>;
+    static JOBS: OnceLock<Option<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
+    let jobs = JOBS.get_or_init(|| {
+        let max = std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(12);
+        let (send, receive) = std::sync::mpsc::channel::<Job>();
+        let receive = Arc::new(Mutex::new(receive));
+        let mut workers = 0;
+        for _ in 0..max {
+            let receive = receive.clone();
+            match std::thread::Builder::new().name("blackbebe pipeline".into()).spawn(move || {
+                crate::dxc::WAIT_FULLY.with(|w| w.set(true));
+                loop {
+                    let job = receive.lock().unwrap().recv();
+                    match job {
+                        Ok(make) => make(),
+                        Err(_) => break,
+                    }
+                }
+            }) {
+                Ok(_) => workers += 1,
+                Err(e) => crate::warn(format_args!("no thread for a pipeline creation: {e}")),
+            }
         }
-        make();
-        *PC_TURNS.0.lock().unwrap() -= 1;
-        PC_TURNS.1.notify_one();
+        (workers != 0).then_some(send)
     });
-    if let Err(e) = spawned {
-        crate::warn(format_args!("no thread for a pipeline creation: {e}"));
-    }
+    let make: Job = Box::new(make);
+    let make = match jobs {
+        Some(jobs) => match jobs.send(make) {
+            Ok(()) => return,
+            Err(e) => e.0,
+        },
+        None => make,
+    };
+    crate::dxc::WAIT_FULLY.with(|wait| {
+        let previous = wait.replace(true);
+        make();
+        wait.set(previous);
+    });
 }
 
 fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32) -> Result<ID3D12PipelineState, &'static str> {
@@ -1762,7 +1784,7 @@ std::thread_local! {
 }
 
 fn note_binding(s: String) {
-    if crate::diagnose::dred_on() {
+    if crate::diagnose::dred_on() || crate::framenotes::on() || capture_frame().is_some() {
         BIND_NOTES.with(|n| n.borrow_mut().push(s));
     }
 }
@@ -2180,7 +2202,6 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
 }
 
 fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
-    let f16 = |f: u32| matches!(f, 10 | 34 | 54);
     let made = crate::descriptors::made(kind, number).ok_or("a D16 image load's view is not made")?;
     if made.null {
         return Err("a D16 image load from a null view is not written yet".into());
@@ -2192,8 +2213,8 @@ fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
         _ => None,
     };
     match (title_format, pc_format) {
-        (Some(a), Some(b)) if f16(a) && f16(b) => Ok(()),
-        (a, b) => Err(format!("a 16-bit image load (D16) from DXGI format {a:?} (PC view {b:?}) is not written yet: only 16-bit float formats load exactly")),
+        (Some(a), Some(b)) if !dxgi_integer(a) && !dxgi_integer(b) => Ok(()),
+        (a, b) => Err(format!("a 16-bit image load (D16) from DXGI format {a:?} (PC view {b:?}) is not written yet: only non-integer formats load as f16")),
     }
 }
 
@@ -3923,7 +3944,12 @@ fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::
             let e = t.exprs.get(id as usize).ok_or("a draw-time expression that is not in the translation")?;
             e.eval(&mut |s| draw_word(d, user_data, t, s, depth + 1), &mut |res, off| draw_word(d, user_data, t, translate::Src::Buffer { res, offset: off, by: None }, depth + 1))
         }
-        translate::Src::Buffer { res, offset, by } => {
+        source @ (translate::Src::Buffer { .. } | translate::Src::BufferSize(_)) => {
+            let (res, offset, by) = match source {
+                translate::Src::Buffer { res, offset, by } => (res, offset, by),
+                translate::Src::BufferSize(res) => (res, 0, None),
+                _ => unreachable!(),
+            };
             let offset = match by {
                 Some((k, m)) => offset.wrapping_add(user_data.get(k as usize).copied().unwrap_or(0).wrapping_mul(m)),
                 None => offset,
@@ -3942,6 +3968,9 @@ fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::
                 crate::descriptors::KIND_SRV => crate::descriptors::buffer_view(number).ok_or("a shader resource view that is not a buffer")?,
                 k => return Err(format!("a draw-time index read from a descriptor of kind {k}")),
             };
+            if matches!(source, translate::Src::BufferSize(_)) {
+                return u32::try_from(size).map_err(|_| "a scalar buffer range exceeds 32-bit addressing".into());
+            }
             if offset as u64 + 4 > size {
                 return Err(format!("a draw-time index at byte {offset} of a {size}-byte buffer (a scalar buffer load out of range is not performed: guide 7.5; the register's earlier value is not tracked)"));
             }
@@ -3949,6 +3978,26 @@ fn draw_word(d: &DrawState, user_data: &[u32], t: &Translation, src: translate::
             Ok(unsafe { (p as *const u32).read_unaligned() })
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn pipeline_jobs_reuse_worker_threads() {
+    let max = std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(12);
+    let (send, receive) = std::sync::mpsc::channel();
+    for _ in 0..1024 {
+        let send = send.clone();
+        on_pso_thread(move || {
+            assert!(crate::dxc::WAIT_FULLY.with(|wait| wait.get()));
+            send.send(std::thread::current().id()).unwrap();
+        });
+    }
+    drop(send);
+    let mut workers = std::collections::HashSet::new();
+    for _ in 0..1024 {
+        workers.insert(receive.recv_timeout(std::time::Duration::from_secs(30)).unwrap());
+    }
+    assert!(workers.len() <= max, "{} threads for {max} workers", workers.len());
 }
 
 #[cfg(test)]

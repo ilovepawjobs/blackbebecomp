@@ -178,6 +178,15 @@ impl Computer {
 }
 
 impl Computer {
+    pub fn texture_view_descriptor(&self, plane: u32) -> Option<[u32; 8]> {
+        let mut words = [0u32; 8];
+        let hr = unsafe {
+            let f = *(*self.0).add(11);
+            std::mem::transmute::<usize, unsafe extern "C" fn(*mut *const usize, u32, *mut [u32; 8]) -> HRESULT>(f)(self.0, plane, &mut words)
+        };
+        (hr == S_OK).then_some(words)
+    }
+
     pub fn swizzle_block(&self, plane: u32) -> Option<[u32; 4]> {
         let mut info = [0u32; 4];
         let hr = unsafe {
@@ -186,6 +195,14 @@ impl Computer {
         };
         (hr == S_OK).then_some(info)
     }
+}
+
+pub fn texture_view_descriptor(desc: &ResourceDesc, plane: u32) -> Option<[u32; 8]> {
+    type Key = [u64; 12];
+    static CACHE: std::sync::Mutex<std::collections::BTreeMap<Key, Option<[u32; 8]>>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let key = [desc.dimension as u64, desc.alignment, desc.width, desc.height as u64, desc.depth_or_array_size as u64, desc.mip_levels as u64, desc.format as u64, desc.sample_count as u64, desc.sample_quality as u64, desc.layout as u64, desc.flags as u64, plane as u64];
+    let mut cache = CACHE.lock().unwrap();
+    *cache.entry(key).or_insert_with(|| Computer::new(desc)?.texture_view_descriptor(plane))
 }
 
 impl Drop for Computer {

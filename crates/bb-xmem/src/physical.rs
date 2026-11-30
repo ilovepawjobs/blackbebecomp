@@ -293,14 +293,18 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
         r.pieces.insert(end, Piece { len: b - end, view: None });
     }
     let map_view = |at: usize, len: usize, v: View| -> Result<(), u32> {
+        let started = std::time::Instant::now();
         let p = unsafe { MapViewOfFile3(handles[&v.section], process(), at as *const c_void, v.offset, len, MEM_REPLACE_PLACEHOLDER, protect, std::ptr::null_mut(), 0) };
-        if p.Value.is_null() { Err(last_error()) } else { Ok(()) }
+        let result = if p.Value.is_null() { Err(last_error()) } else { Ok(()) };
+        if started.elapsed().as_millis() >= 100 {
+            eprintln!("xmem: mapping {len:#x} bytes at {at:#x}, section {:#x} offset {:#x}, took {} ms", v.section, v.offset, started.elapsed().as_millis());
+        }
+        result
     };
     for (at, len, v) in keep {
         map_view(at, len, v)?;
         r.pieces.insert(at, Piece { len, view: Some(v) });
     }
-    let coalesce = located.len() >= 256;
     let mut i = 0;
     let mut placeholder_start = va;
     while i < located.len() {
@@ -308,7 +312,6 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
         while j < located.len()
             && match (located[i], located[j - 1], located[j]) {
                 (None, _, None) => true,
-                (Some(_), Some((s1, o1)), Some((s2, o2))) if coalesce && s1 == s2 && o2 == o1 + KB64 as u64 => true,
                 _ => false,
             }
         {
@@ -528,6 +531,53 @@ mod tests {
             assert_eq!(XMemMapPhysicalPages(at as *mut c_void, SLOTS, std::ptr::null()), at as *mut c_void);
             assert_eq!(VirtualFreeX(at as *mut c_void, 0, MEM_RELEASE), 1);
             assert_eq!(XMemFreePhysicalPages(frames.len(), frames.as_ptr()), 1);
+        }
+    }
+
+    #[test]
+    fn partial_remaps_preserve_neighbours_after_a_bulk_map() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, MEM_COMMIT, VirtualQuery};
+        unsafe {
+            let mut pages = [0usize; 320];
+            let mut count = pages.len();
+            assert_eq!(XMemAllocatePhysicalPages(0, &mut count, pages.as_mut_ptr()), 1);
+            let at = XMemVirtualAlloc(std::ptr::null_mut(), pages.len() * KB64, MEM_64K_PAGES | MEM_RESERVE, XMEM_CPU | XMEM_MAPPABLE, PAGE_READWRITE) as usize;
+            assert!(at != 0);
+            let phase = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let missing = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let (p, d, m) = (phase.clone(), done.clone(), missing.clone());
+            let (ready, receive) = std::sync::mpsc::channel();
+            let watcher = std::thread::spawn(move || {
+                use std::sync::atomic::Ordering::SeqCst;
+                ready.send(()).unwrap();
+                while !d.load(SeqCst) {
+                    let before = p.load(SeqCst);
+                    if before & 1 == 0 {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    VirtualQuery((at + 160 * KB64) as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>());
+                    if before == p.load(SeqCst) && info.State != MEM_COMMIT {
+                        m.fetch_add(1, SeqCst);
+                    }
+                }
+            });
+            receive.recv().unwrap();
+            for _ in 0..128 {
+                assert_eq!(XMemMapPhysicalPages(at as *mut c_void, pages.len(), pages.as_ptr()) as usize, at);
+                phase.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert_eq!(XMemMapPhysicalPages(at as *mut c_void, 1, pages[1..].as_ptr()) as usize, at);
+                phase.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            watcher.join().unwrap();
+            let seen = missing.load(std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(XMemMapPhysicalPages(at as *mut c_void, pages.len(), std::ptr::null()) as usize, at);
+            assert_eq!(VirtualFreeX(at as *mut c_void, 0, MEM_RELEASE), 1);
+            assert_eq!(XMemFreePhysicalPages(pages.len(), pages.as_ptr()), 1);
+            assert_eq!(seen, 0, "a page outside the remapped range became unmapped");
         }
     }
 

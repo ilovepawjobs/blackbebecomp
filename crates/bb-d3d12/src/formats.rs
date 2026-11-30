@@ -25,12 +25,83 @@ pub fn resource_format(format: u32) -> u32 {
     }
 }
 
+pub fn image_format(format: u32) -> Option<u32> {
+    Some(match format {
+        2 => 0x4d,
+        3 => 0x4b,
+        4 => 0x4c,
+        6 => 0x4a,
+        7 => 0x48,
+        8 => 0x49,
+        10 => 0x47,
+        11 => 0x41,
+        12 => 0x45,
+        13 => 0x42,
+        14 => 0x46,
+        16 => 0x40,
+        17 => 0x3e,
+        18 => 0x3f,
+        24 => 0x32,
+        25 => 0x36,
+        26 => 0x24,
+        28 | 87 => 0x38,
+        29 => 0x82,
+        30 => 0x3c,
+        31 => 0x39,
+        32 => 0x3d,
+        34 => 0x1d,
+        35 => 0x17,
+        36 => 0x1b,
+        37 => 0x18,
+        38 => 0x1c,
+        41 => 0x16,
+        42 => 0x14,
+        43 => 0x15,
+        49 => 0x0e,
+        50 => 0x12,
+        51 => 0x0f,
+        52 => 0x13,
+        54 => 0x0d,
+        56 => 0x07,
+        57 => 0x0b,
+        58 => 0x08,
+        59 => 0x0c,
+        61 | 65 => 0x01,
+        62 => 0x05,
+        63 => 0x02,
+        64 => 0x06,
+        67 => 0x84,
+        71 => 0xa9,
+        72 => 0xaa,
+        74 => 0xab,
+        75 => 0xac,
+        77 => 0xad,
+        78 => 0xae,
+        80 => 0xaf,
+        81 => 0xb0,
+        83 => 0xb1,
+        84 => 0xb2,
+        95 => 0xb3,
+        96 => 0xb4,
+        98 => 0xb5,
+        99 => 0xb6,
+        _ => return None,
+    })
+}
+
 pub fn depth_resource_format(format: u32) -> u32 {
     match resource_format(format) {
         40 => 39,
         45 => 44,
         55 => 53,
         20 => 19,
+        f => f,
+    }
+}
+
+pub fn uav_resource_format(format: u32) -> u32 {
+    match resource_format(format) {
+        29 => 27,
         f => f,
     }
 }

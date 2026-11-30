@@ -14,7 +14,7 @@ impl Tx {
         if self.wave32 { 32 } else { 64 }
     }
 
-    fn console_lane(&self) -> String {
+    pub(super) fn console_lane(&self) -> String {
         format!("(bb_gidx % {}u)", self.wave_width())
     }
 
@@ -61,7 +61,7 @@ impl Tx {
     pub(super) fn vcc_value(&mut self, o: Operand) -> Result<String, Error> {
         let n = if o == Operand::VccHi { 107 } else { 106 };
         match self.s[n] {
-            S::Mask(_) | S::MaskHi(_) => err(format!("{o:?} holds a lane mask where a value is read")),
+            S::Mask(_) | S::MaskHi(_) => self.mask_bits(Operand::Sgpr(n as u8), false),
             _ => self.u(Operand::Sgpr(n as u8)),
         }
     }
@@ -121,7 +121,7 @@ impl Tx {
         Ok(())
     }
 
-    fn const_lanes(&self, c: u64) -> String {
+    pub(super) fn const_lanes(&self, c: u64) -> String {
         let lane = self.console_lane();
         if self.wave32 {
             format!("(((({}u >> {lane}) & 1u) != 0u))", c as u32)
@@ -149,6 +149,24 @@ impl Tx {
             return err(format!("EXEC set from {what}, lanes a wave of {rest} threads does not have, is not written yet"));
         }
         let e = self.const_lanes(c);
+        self.set_exec_f(e, false, false, MaskFacts::default())
+    }
+
+    pub(super) fn scalar_exec(&mut self, d: u32, value: &str) -> Result<(), Error> {
+        if self.stage != Stage::Compute || !matches!(d, 126 | 127) {
+            return err(format!("a scalar write to register {d} in a {:?} shader is not written yet", self.stage));
+        }
+        if self.wave32 && d == 127 {
+            return err("a scalar write to EXEC_HI in wave32 code is not written yet".into());
+        }
+        let lane = self.console_lane();
+        let bits = format!("((({value}) >> ({lane} & 31u)) & 1u) != 0u");
+        let e = if self.wave32 {
+            bits
+        } else {
+            self.ex_read()?;
+            format!("({lane} {} 32u ? ({bits}) : bb_ex)", if d == 126 { "<" } else { ">=" })
+        };
         self.set_exec_f(e, false, false, MaskFacts::default())
     }
 
@@ -209,11 +227,37 @@ impl Tx {
 
     pub(super) fn mask_count(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(22, 16);
-        if i.name.ends_with("_B64") == self.wave32 {
-            return err(format!("{} on a lane mask in {} code is not written yet", i.name, if self.wave32 { "wave32" } else { "wave64" }));
-        }
         if d >= 106 {
             return err(format!("{} into special register {d} is not written yet", i.name));
+        }
+        let complete = match i.src(7, 0) {
+            Operand::Sgpr(n) => self.mask_in(&self.s, n as usize).is_some(),
+            Operand::VccLo => self.mask_in(&self.s, 106).is_some(),
+            _ => true,
+        };
+        if i.name.ends_with("_B64") == self.wave32 || self.is_mask_hi(i.src(7, 0)) || (!self.wave32 && !complete) {
+            let wide = i.name.ends_with("_B64");
+            let src = i.src(7, 0);
+            let (lo, hi) = if wide { self.pair(src)? } else { (self.u(src)?, "0u".into()) };
+            let t = format!("t{}", i.at);
+            self.line(format!("uint2 {t} = uint2({lo}, {hi});"));
+            let e = if i.name.starts_with("S_BCNT1") {
+                format!("countbits({t}.x) + countbits({t}.y)")
+            } else if i.name.starts_with("S_FLBIT") {
+                if wide {
+                    format!("{t}.y != 0u ? 31u - firstbithigh({t}.y) : ({t}.x != 0u ? 63u - firstbithigh({t}.x) : 0xFFFFFFFFu)")
+                } else {
+                    format!("{t}.x != 0u ? 31u - firstbithigh({t}.x) : 0xFFFFFFFFu")
+                }
+            } else {
+                format!("{t}.x != 0u ? firstbitlow({t}.x) : ({t}.y != 0u ? 32u + firstbitlow({t}.y) : 0xFFFFFFFFu)")
+            };
+            self.line(format!("s{d} = {e};"));
+            if i.name.starts_with("S_BCNT1") {
+                self.line(format!("scc = s{d} != 0u ? 1u : 0u;"));
+            }
+            self.declare_s(d);
+            return Ok(());
         }
         let (e, _) = self.mask_expr(i.src(7, 0))?;
         if !self.wave32 {
@@ -287,9 +331,6 @@ impl Tx {
         let ctrl = i.bits(48, 40);
         let (fi, bc) = (i.bits(50, 50) == 1, i.bits(51, 51) == 1);
         self.pc_lanes(&format!("{} with DPP", i.name))?;
-        if self.masked && !fi {
-            return err(format!("{} with DPP while EXEC is masked (fetch-inactive off) is not written yet", i.name));
-        }
         let r = "(bb_gidx & 15u)";
         let (src, bound): (String, Option<String>) = match ctrl {
             0x00..=0xFF => (format!("(({r} & 12u) | (({ctrl}u >> (({r} & 3u) << 1)) & 3u))"), None),
@@ -306,10 +347,7 @@ impl Tx {
             0x141 => (format!("(({r} & 8u) | (7u - ({r} & 7u)))"), None),
             c => return err(format!("{} with DPP control {c:#x} (not in the guide's DPP_CTRL table) is not written yet", i.name)),
         };
-        if bound.is_some() && bc {
-            return err(format!("{} with DPP control {ctrl:#x} and bound control 1 (the value written for an out-of-range lane is not in the guide) is not written yet", i.name));
-        }
-        let mut write = bound.clone();
+        let mut write = if bc { None } else { bound.clone() };
         let lane = self.console_lane();
         let (rows, banks) = (i.bits(63, 60), i.bits(59, 56));
         let rows_used = if self.wave32 { 3 } else { 15 };
@@ -321,21 +359,36 @@ impl Tx {
             let c = format!("((({banks}u >> (({lane} >> 2) & 3u)) & 1u) != 0u)");
             write = Some(write.map(|w| format!("{w} && {c}")).unwrap_or(c));
         }
-        let x = self.vgpr(i.bits(39, 32));
-        let read = format!("WaveReadLaneAt({x}, bb_pcl((bb_gidx & 16u) | {src}))");
+        let (read, valid) = self.dpp_read(i, format!("bb_pcl((bb_gidx & 16u) | {src})"), fi);
+        if !bc {
+            if let Some(valid) = valid {
+                write = Some(write.map(|w| format!("{w} && {valid}")).unwrap_or(valid));
+            }
+        }
+        let read = match (bc, bound) {
+            (true, Some(b)) => format!("({b} ? {read} : 0u)"),
+            _ => read,
+        };
         self.dpp_apply(i, read, write, true)
     }
 
     pub(super) fn dpp8(&mut self, i: &Instr) -> Result<(), Error> {
         let fi = i.bits(8, 0) == 234;
         self.pc_lanes(&format!("{} with DPP8", i.name))?;
-        if self.masked && !fi {
-            return err(format!("{} with DPP8 while EXEC is masked (fetch-inactive off) is not written yet", i.name));
-        }
         let sel = i.bits(63, 40);
-        let x = self.vgpr(i.bits(39, 32));
-        let read = format!("WaveReadLaneAt({x}, bb_pcl((bb_gidx & 24u) | (({sel}u >> ((bb_gidx & 7u) * 3u)) & 7u)))");
+        let (read, _) = self.dpp_read(i, format!("bb_pcl((bb_gidx & 24u) | (({sel}u >> ((bb_gidx & 7u) * 3u)) & 7u))"), fi);
         self.dpp_apply(i, read, None, false)
+    }
+
+    fn dpp_read(&mut self, i: &Instr, lane: String, fetch_inactive: bool) -> (String, Option<String>) {
+        let x = self.vgpr(i.bits(39, 32));
+        if !self.masked || fetch_inactive {
+            return (format!("WaveReadLaneAt({x}, {lane})"), None);
+        }
+        let at = i.at;
+        self.line(format!("uint dr{at} = WaveReadLaneAt({x}, {lane});"));
+        self.line(format!("uint de{at} = WaveReadLaneAt(bb_ex ? 1u : 0u, {lane});"));
+        (format!("(de{at} != 0u ? dr{at} : 0u)"), Some(format!("de{at} != 0u")))
     }
 
     fn dpp_apply(&mut self, i: &Instr, read: String, write: Option<String>, mods: bool) -> Result<(), Error> {
@@ -412,10 +465,8 @@ impl Tx {
             return err(format!("{} with ABS/NEG/OMOD/clamp or reserved OP_SEL bits is not written yet", i.name));
         }
         let fi = i.bits(11, 11) == 1;
+        let bc = i.bits(12, 12) == 1;
         self.pc_lanes(i.name)?;
-        if self.masked && !fi {
-            return err(format!("{} while EXEC is masked (fetch-inactive off) is not written yet", i.name));
-        }
         let Operand::Vgpr(v) = i.src(40, 32) else { return err(format!("{} from {:?} (a VGPR expected)", i.name, i.src(40, 32))) };
         let (o1, o2) = (i.src(49, 41), i.src(58, 50));
         if matches!(o1, Operand::Vgpr(_)) || matches!(o2, Operand::Vgpr(_)) {
@@ -427,10 +478,18 @@ impl Tx {
         let sel = format!("((({r} < 8u ? ({s1} >> ({r} * 4u)) : ({s2} >> (({r} - 8u) * 4u)))) & 15u)");
         let row = if i.name == "V_PERMLANEX16_B32" { "((bb_gidx & 16u) ^ 16u)" } else { "(bb_gidx & 16u)" };
         let at = i.at;
-        self.line(format!("uint pl{at} = WaveReadLaneAt({x}, bb_pcl({row} | {sel}));"));
+        let src_lane = format!("bb_pcl({row} | {sel})");
+        self.line(format!("uint pl{at} = WaveReadLaneAt({x}, {src_lane});"));
         let d = i.bits(7, 0);
         let vd = self.vgpr(d);
-        if self.masked {
+        if self.masked && !fi {
+            self.line(format!("uint pe{at} = WaveReadLaneAt(bb_ex ? 1u : 0u, {src_lane});"));
+            if bc {
+                self.line(format!("if (bb_ex) {vd} = pe{at} != 0u ? pl{at} : 0u;"));
+            } else {
+                self.line(format!("if (bb_ex && pe{at} != 0u) {vd} = pl{at};"));
+            }
+        } else if self.masked {
             self.line(format!("if (bb_ex) {vd} = pl{at};"));
         } else {
             self.line(format!("{vd} = pl{at};"));
@@ -1031,7 +1090,76 @@ mod tests {
         compiles("prefix_sum", &h, "cs_6_6");
         let mut bc1 = w;
         bc1[2] |= 1 << 19;
-        assert!(run(&bc1, [64, 1, 1], true).unwrap_err().contains("bound control 1"));
+        let h_bc1 = run(&bc1, [64, 1, 1], true).unwrap();
+        assert!(h_bc1.contains("(((bb_gidx & 15u) >= 1u) ? WaveReadLaneAt(v47, bb_pcl((bb_gidx & 16u) | (((bb_gidx & 15u) - 1u) & 15u))) : 0u)"), "{h_bc1}");
+        compiles("prefix_sum_bc1", &h_bc1, "cs_6_6");
+    }
+
+    #[test]
+    fn permlane_masked_fi0() {
+        let make = |bc: bool| [
+            0x7e020300,
+            0x7d840281,
+            0xbe823c6a,
+            0xd7780000 | if bc { 1 << 12 } else { 0 }, 0x02010101,
+            0xbefe0302,
+            0xbf810000,
+        ];
+        let h0 = run(&make(false), [32, 1, 1], true).unwrap();
+        assert!(h0.contains("if (bb_ex && pe12 != 0u) v0 = pl12;"), "{h0}");
+        compiles("permlane_fi0_bc0", &h0, "cs_6_6");
+        let h1 = run(&make(true), [32, 1, 1], true).unwrap();
+        assert!(h1.contains("if (bb_ex) v0 = pe12 != 0u ? pl12 : 0u;"), "{h1}");
+        compiles("permlane_fi0_bc1", &h1, "cs_6_6");
+    }
+
+    #[test]
+    fn pixel_dpp_row_half_mirror() {
+        let w: [u32; 7] = [
+            0x7e000281,
+            0x7e020282,
+            0x260000fa, 0xff014101,
+            0xf800080f, 0x00000000,
+            0xbf810000,
+        ];
+        let raw: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let ins = crate::decode::decode(&raw).unwrap();
+        let out = translate(Stage::Pixel, &ins, &[]).unwrap();
+        let h = out.hlsl(0);
+        assert!(h.contains("WaveReadLaneAt(v1, (WaveGetLaneIndex() ^ 7u))"), "{h}");
+        compiles("pixel_dpp_0x141", &h, "ps_6_6");
+    }
+
+    #[test]
+    fn global_address_requires_matching_descriptor_halves() {
+        for op in [0xdc30_8000, 0xdc70_8000] {
+            let last = if op == 0xdc30_8000 { 0x0208_0000 } else { 0x0008_0200 };
+            let valid = [0xbe85_0380, 0xf404_0202, 0xfa00_0000, op, last, 0xbf81_0000];
+            let h = run(&valid, [32, 1, 1], true).unwrap();
+            compiles("global_desc_pair", &h, "cs_6_6");
+            let separate = [0xbe85_0380, 0xf400_0202, 0xfa00_0000, 0xf400_0242, 0xfa00_0004, op, last, 0xbf81_0000];
+            let h = run(&separate, [32, 1, 1], true).unwrap();
+            compiles("global_desc_separate_halves", &h, "cs_6_6");
+            for bad in [vec![0xbe89_0380], vec![0xf400_0242, 0xfa00_0024]] {
+                let mut words = valid[..3].to_vec();
+                words.extend(bad);
+                words.extend_from_slice(&valid[3..]);
+                let e = run(&words, [32, 1, 1], true).expect_err("mismatched address halves must not bind a resource");
+                assert!(e.contains("descriptor pair"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn global_load_and_store_root_buffer() {
+        let w = [
+            0xdc308010, 0x00040000,
+            0xdc788040, 0x00040000,
+            0xbf810000,
+        ];
+        let h = run(&w, [64, 1, 1], true).unwrap();
+        assert!(h.contains("r0.Load(") && h.contains("r0.Store4("), "{h}");
+        compiles("global_mem", &h, "cs_6_6");
     }
 
     #[test]
@@ -1199,7 +1327,9 @@ mod tests {
         assert!(h.contains("s106 = s6;") && h.contains("asfloat(s106)"), "{h}");
         compiles("vcc_value2", &h, "cs_6_6");
         let m = [0x7d040004, 0x0a34066a, 0xbf810000];
-        assert!(run(&m, [64, 1, 1], false).is_err());
+        let h = run(&m, [64, 1, 1], false).unwrap();
+        assert!(h.contains("bb_x2(bb_gidx, bb_ballot(lm0), 0u)"), "{h}");
+        compiles("vcc_mask_value", &h, "cs_6_6");
     }
 
     #[test]

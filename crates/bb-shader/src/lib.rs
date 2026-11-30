@@ -8,6 +8,35 @@ pub mod xbox;
 mod tests {
     #[test]
     #[ignore]
+    fn reference_compute() {
+        let dir = std::path::PathBuf::from(std::env::var_os("BLACKBEBE_SHADER_PROBES").expect("BLACKBEBE_SHADER_PROBES"));
+        let dxc = std::env::var_os("BLACKBEBE_DXC").expect("BLACKBEBE_DXC");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "dxil") && !p.file_stem().unwrap().to_string_lossy().ends_with(".translated")).collect();
+        files.sort();
+        assert!(!files.is_empty());
+        let mut failures = Vec::new();
+        for file in files {
+            let result = (|| -> Result<(), String> {
+                let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+                let (code, _) = super::xbox::isa(&bytes)?;
+                let ins = super::decode::decode(&code).map_err(|e| e.what)?;
+                let (rsrc2, nt, wave32) = super::xbox::compute_info(&bytes)?;
+                let t = super::translate::translate_compute_wave(&ins, rsrc2, nt, wave32, true).map_err(|e| e.0)?;
+                let hlsl = file.with_extension("translated.hlsl");
+                std::fs::write(&hlsl, t.hlsl(0)).map_err(|e| e.to_string())?;
+                let output = std::process::Command::new(&dxc).args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021"]).arg(&hlsl).arg("-Fo").arg(file.with_extension("translated.dxil")).output().map_err(|e| e.to_string())?;
+                println!("{} wave{} {:?}", file.display(), if wave32 { 32 } else { 64 }, t.resources);
+                if output.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&output.stderr).into_owned()) }
+            })();
+            if let Err(e) = result {
+                failures.push(format!("{}: {e}", file.display()));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    #[ignore]
     fn corpus_dxil() {
         use super::translate::{Stage, translate};
         use std::collections::BTreeMap;
@@ -115,6 +144,10 @@ mod tests {
         let (mut mesh_total, mut mesh_ok) = (0u32, 0u32);
         let fails = std::env::var_os("BLACKBEBE_CORPUS_FAILS").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new);
         let compile_ids: std::collections::BTreeSet<String> = std::env::var("BLACKBEBE_CORPUS_COMPILE_IDS").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|l| l.lines().map(|x| x.trim().to_string()).collect()).unwrap_or_default();
+        let output_dir = std::env::var_os("BLACKBEBE_CORPUS_OUTPUT").map(std::path::PathBuf::from);
+        if let Some(dir) = &output_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         let (shard, shards) = std::env::var("BLACKBEBE_CORPUS_SHARD").ok().and_then(|v| v.split_once('/').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))).unwrap_or((0, 1));
         let only: Option<std::collections::BTreeSet<String>> = std::env::var("BLACKBEBE_CORPUS_ONLY").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|l| l.lines().map(|x| x.trim().to_string()).collect());
         for (n, compute, pieces) in pipes.iter().enumerate().filter(|(i, _)| i % shards == shard).map(|(_, p)| p).filter(|p| only.as_ref().is_none_or(|o| o.contains(&p.0))) {
@@ -204,7 +237,7 @@ mod tests {
                 if (ok % every.max(1) == 0 || matched) && !done.is_empty() {
                     let count = done.iter().flat_map(|t| t.attributes.iter().map(|a| a + 1)).max().unwrap_or(0);
                     let halves: Vec<u32> = done.iter().filter(|t| t.stage == super::translate::Stage::Pixel).flat_map(|t| t.halves()).collect();
-                    let tmp = std::env::temp_dir().join(format!("bb_corpus_{n}"));
+                    let tmp = output_dir.as_ref().map(|dir| dir.join(n)).unwrap_or_else(|| std::env::temp_dir().join(format!("bb_corpus_{n}")));
                     let pair = if !mesh {
                         None
                     } else if done.len() > 1 {
@@ -230,10 +263,12 @@ mod tests {
                             let msg = String::from_utf8_lossy(&out.stderr).lines().find(|l| l.contains("error")).unwrap_or("").to_string();
                             println!("COMPILE FAIL pipeline {n} {name}: {}  ({})", msg.chars().take(220).collect::<String>(), file.display());
                             compile_fail += 1;
-                        } else {
+                        } else if output_dir.is_none() {
                             let _ = std::fs::remove_file(&file);
                         }
-                        let _ = std::fs::remove_file(file.with_extension("dxil"));
+                        if output_dir.is_none() {
+                            let _ = std::fs::remove_file(file.with_extension("dxil"));
+                        }
                     }
                     compiled += 1;
                 }

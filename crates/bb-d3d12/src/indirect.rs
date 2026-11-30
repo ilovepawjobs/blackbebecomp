@@ -175,6 +175,13 @@ impl Layout {
                     }
                     10 => {
                         let (x, y, z) = (word(), word(), word());
+                        if y != 1 || z != 1 {
+                            static REPORTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if REPORTED.fetch_add(1, Relaxed) < 8 {
+                                let pso = unsafe { crate::list::state(list) }.rec.lock().unwrap().pso;
+                                crate::warn(format_args!("indirect mesh record {command}, byte {:#x}, stride {}, type 10: raw [{x:#010x}, {y:#010x}, {z:#010x}], pipeline {pso:#x}", cursor - 12, self.stride));
+                            }
+                        }
                         crate::draw::dispatch_mesh(list, x, y, z, 0, 0);
                     }
                     100 => cursor += a[1] as usize,
@@ -220,6 +227,9 @@ impl Call {
         let count = if count.is_null() { None } else { Some(unsafe { Buffer::capture(count, count_offset, 4) }?) };
         let state = unsafe { crate::list::state(list) };
         let mut rec = state.rec.lock().unwrap();
+        if rec.pso != 0 && unsafe { crate::pso::state(rec.pso as *const Header) }.compute != layout.compute {
+            return Err(format!("indirect signature launch type {} is incompatible with bound pipeline {:#x}", layout.arguments.last().unwrap()[0], rec.pso));
+        }
         let draw = rec.draw.clone();
         let root = if layout.compute { draw.compute_root_signature } else { draw.root_signature };
         if !signature.root_signature.is_null() && signature.root_signature as usize != root {

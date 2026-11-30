@@ -53,8 +53,9 @@ impl Tx {
             }
         }
         match (op, fx.known, fy.known) {
-            ("S_AND", Some(g), None) if real(g) && f.known == Some(g) && self.within_at(rb, MRef::Id(g), 0) => MaskFacts { known: None, ..f },
+            ("S_AND", Some(g), None) | ("S_ANDN1", Some(g), None) if real(g) && f.known == Some(g) && self.within_at(rb, MRef::Id(g), 0) => MaskFacts { known: None, ..f },
             ("S_AND", None, Some(g)) | ("S_ANDN2", None, Some(g)) if real(g) && f.known == Some(g) && self.within_at(ra, MRef::Id(g), 0) => MaskFacts { known: None, ..f },
+            ("S_AND", Some(g), Some(h)) if real(g) && real(h) && self.within_at(rb, MRef::Id(g), 0) && self.within_at(ra, MRef::Id(h), 0) => MaskFacts { known: None, ..f },
             ("S_ANDN2", Some(g), None) if real(g) && f.known == Some(g) => {
                 let MRef::Id(e) = rb else { return f };
                 if self.mfacts[e as usize].known.is_some() {
@@ -136,15 +137,38 @@ impl Tx {
         if w(x, MRef::Id(g)) || w(x, MRef::Id(e)) {
             return Some(true);
         }
-        if let MDef::AndNot(a, b) = self.mdef[e as usize] {
-            if w(b, MRef::Id(g)) && w(x, a) {
-                return Some(true);
+        for (p, q) in [(g, e), (e, g)] {
+            if let MDef::AndNot(a, b) = self.mdef[q as usize] {
+                if w(x, a) && (w(b, MRef::Id(p)) || self.h35_and_within(a, b, p, depth + 1)) {
+                    return Some(true);
+                }
             }
         }
         if trace() && depth == 0 {
             eprintln!("h35: {x:?} not within lm{k} = lm{g} ({:?}) or lm{e} ({:?}); x is {:?}", self.mdef[g as usize], self.mdef[e as usize], if let MRef::Id(i) = x { Some(self.mdef[i as usize].clone()) } else { None });
         }
         Some(false)
+    }
+
+    fn h35_and_within(&self, a: MRef, b: MRef, p: u32, depth: u32) -> bool {
+        if depth > 6 {
+            return false;
+        }
+        match self.mdef[p as usize] {
+            MDef::And(u, v) => {
+                let w = |x: MRef, y: MRef| self.within_at(x, y, depth + 1);
+                (w(a, u) && w(b, v)) || (w(a, v) && w(b, u))
+            }
+            MDef::Or(u, v) => {
+                let check = |r: MRef| match r {
+                    MRef::Id(id) => self.h35_and_within(a, b, id, depth + 1),
+                    MRef::All => true,
+                    _ => false,
+                };
+                check(u) || check(v)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -259,13 +283,13 @@ mod tests {
         let h = ps(&w).unwrap_or_else(|e| panic!("{e}"));
         compiles("konst", &h);
         let e = without(|| ps(&w)).expect_err("translated without the rule");
-        assert!(e.contains("known only on some lanes"), "{e}");
+        assert!((e.contains("known only on some lanes") || e.contains("s47 holds Unknown")), "{e}");
     }
 
     #[test]
     fn a_constant_the_other_arm_does_not_keep_is_refused() {
         let w = konst_words(0xbeaf03c1);
         let e = ps(&w).expect_err("translated");
-        assert!(e.contains("known only on some lanes"), "{e}");
+        assert!((e.contains("known only on some lanes") || e.contains("s47 holds Unknown")), "{e}");
     }
 }

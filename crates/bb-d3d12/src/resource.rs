@@ -266,6 +266,8 @@ pub unsafe fn pc_resource(resource: *mut Header) -> Option<ID3D12Resource> {
         0
     } else if flags & 0x2 != 0 {
         crate::formats::depth_resource_format(d.format)
+    } else if flags & 0x4 != 0 {
+        crate::formats::uav_resource_format(d.format)
     } else {
         crate::formats::resource_format(d.format)
     };
@@ -409,6 +411,46 @@ pub unsafe extern "system" fn create_committed_resource_x(_d: *mut Header, heap:
 
 pub fn is_depth_format(format: u32) -> bool {
     crate::formats::depth_view(format).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn srgb_resource_preserves_linear_unordered_access() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, S_OK);
+        let desc = ResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 29, sample_count: 1, flags: 5, ..Default::default() };
+        let object = internal(0, desc);
+        let resource = unsafe { pc_resource(object) }.expect("resource");
+        let host = unsafe { resource.GetDesc() };
+        assert_eq!(unsafe { state(object) }.desc.format, 29);
+        assert_eq!(host.Format, DXGI_FORMAT_R8G8B8A8_TYPELESS);
+        assert_eq!(host.Flags.0 & 5, 5);
+        let device = crate::device::device().unwrap();
+        let device = unsafe { &crate::device::state(device).pc };
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() }) }.unwrap();
+        let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+        };
+        unsafe {
+            device.CreateShaderResourceView(&resource, Some(&srv), handle);
+            device.CreateUnorderedAccessView(&resource, None, Some(&uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: handle.ptr + device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize });
+        }
+        let plain = internal(1, ResourceDesc { flags: 1, ..desc });
+        assert_eq!(unsafe { pc_resource(plain).unwrap().GetDesc() }.Format, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    }
 }
 
 pub static PC_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

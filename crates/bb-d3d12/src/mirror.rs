@@ -560,9 +560,28 @@ pub fn cbv_words(va: u64, size: u32) -> Words {
     w
 }
 
+fn sq_dst_sel(mapping: u32) -> u32 {
+    let mut out = 0u32;
+    for i in 0..4 {
+        let s = match (mapping >> (3 * i)) & 7 {
+            0 => 4,
+            1 => 5,
+            2 => 6,
+            3 => 7,
+            4 => 0,
+            5 => 1,
+            _ => 0,
+        };
+        out |= s << (3 * i);
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn texture_words(width: u64, height: u32, depth_or_array: u32, mips: u32, samples: u32, ty: u32, base: u32, levels: u32, first: u32, size: u32) -> Words {
+pub fn texture_words(va: u64, swizzle: u32, width: u64, height: u32, depth_or_array: u32, mips: u32, samples: u32, ty: u32, base: u32, levels: u32, first: u32, size: u32) -> Words {
     let mut w = Words::default();
+    w.set(0, 0, 32, (va >> 8) as u32);
+    w.set(1, 0, 8, ((va >> 40) & 0xFF) as u32);
     let wm1 = (width.max(1) - 1) as u32;
     let hm1 = height.max(1) - 1;
     w.set(1, 30, 2, wm1 & 3);
@@ -571,6 +590,7 @@ pub fn texture_words(width: u64, height: u32, depth_or_array: u32, mips: u32, sa
     w.set(2, 30, 1, 0);
     w.set(2, 31, 1, 1);
     w.nonzero[1] = 0x1FF << 20;
+    w.set(3, 0, 12, swizzle);
     let msaa = matches!(ty, 14 | 15);
     if msaa {
         w.set(3, 12, 4, 0);
@@ -583,6 +603,9 @@ pub fn texture_words(width: u64, height: u32, depth_or_array: u32, mips: u32, sa
         w.set(5, 4, 4, mips.max(1) - 1);
     }
     w.set(3, 28, 4, ty);
+    w.set(4, 13, 3, 0);
+    w.set(4, 30, 2, 0);
+    w.set(5, 0, 4, 0);
     match ty {
         10 => {
             let n = if size == u32::MAX { depth_or_array.saturating_sub(first) } else { size };
@@ -707,6 +730,137 @@ fn cache_swizzle_unknown() -> bool {
     *U.get_or_init(|| std::env::var_os("BLACKBEBE_CACHE_SWIZZLE").is_some_and(|v| v == "unknown"))
 }
 
+fn texture_view_words(mut words: Words, desc: crate::descriptors::ViewDesc) -> Words {
+    use crate::descriptors::ViewDesc;
+    let (format, min_lod) = unsafe {
+        match desc {
+            ViewDesc::Srv(v) => (v.Format.0 as u32, match v.ViewDimension.0 {
+                2 => v.Anonymous.Texture1D.ResourceMinLODClamp,
+                3 => v.Anonymous.Texture1DArray.ResourceMinLODClamp,
+                4 => v.Anonymous.Texture2D.ResourceMinLODClamp,
+                5 => v.Anonymous.Texture2DArray.ResourceMinLODClamp,
+                6 | 7 => 0.0,
+                8 => v.Anonymous.Texture3D.ResourceMinLODClamp,
+                9 => v.Anonymous.TextureCube.ResourceMinLODClamp,
+                _ => return words,
+            }),
+            ViewDesc::Uav(v) if v.ViewDimension.0 != 1 => (v.Format.0 as u32, 0.0),
+            _ => return words,
+        }
+    };
+    words.set(1, 29, 1, 0);
+    let fixed_lod = min_lod * 256.0;
+    if fixed_lod.is_finite() && (0.0..=4095.0).contains(&fixed_lod) && fixed_lod.fract() == 0.0 {
+        words.set(1, 8, 12, (fixed_lod as u32).max(((words.w[3] >> 12) & 15) << 8));
+    }
+    if let Some(format) = crate::formats::image_format(format) {
+        words.set(1, 20, 9, format);
+    }
+    words
+}
+
+fn texture_layout_words(mut words: Words, resource: &crate::resource::ResourceDesc, desc: crate::descriptors::ViewDesc) -> Words {
+    use crate::descriptors::ViewDesc;
+    let (format, plane) = unsafe {
+        match desc {
+            ViewDesc::Srv(v) if v.ViewDimension.0 != 1 => (v.Format.0 as u32, match v.ViewDimension.0 {
+                4 => v.Anonymous.Texture2D.PlaneSlice,
+                5 => v.Anonymous.Texture2DArray.PlaneSlice,
+                _ => 0,
+            }),
+            ViewDesc::Uav(v) if v.ViewDimension.0 != 1 => (v.Format.0 as u32, match v.ViewDimension.0 {
+                4 => v.Anonymous.Texture2D.PlaneSlice,
+                5 => v.Anonymous.Texture2DArray.PlaneSlice,
+                _ => 0,
+            }),
+            _ => return words,
+        }
+    };
+    if resource.format == format && plane == 0 {
+        if let Some(raw) = crate::xg::texture_view_descriptor(resource, plane) {
+            words.set(3, 20, 8, (raw[3] >> 20) & 0xff);
+            let swizzle = match desc {
+                ViewDesc::Srv(v) => {
+                    let mut swizzle = 0;
+                    for i in 0..4 {
+                        let component = (v.Shader4ComponentMapping >> (i * 3)) & 7;
+                        let select = match component {
+                            0..=3 => (raw[3] >> (component * 3)) & 7,
+                            4 => 0,
+                            5 => 1,
+                            _ => {
+                                words.known[3] &= !0xfff;
+                                return words;
+                            }
+                        };
+                        swizzle |= select << (i * 3);
+                    }
+                    swizzle
+                }
+                ViewDesc::Uav(_) => raw[3] & 0xfff,
+            };
+            words.set(3, 0, 12, swizzle);
+            let dimension = match desc { ViewDesc::Srv(v) => v.ViewDimension.0, ViewDesc::Uav(v) => v.ViewDimension.0 };
+            if resource.dimension == 3 && matches!(dimension, 4 | 5) {
+                words.set(3, 28, 4, raw[3] >> 28);
+            }
+            if resource.dimension == 4 && matches!(desc, ViewDesc::Uav(_)) {
+                words.set(5, 0, 4, 1);
+            }
+            let word5 = if matches!(desc, ViewDesc::Uav(_)) { raw[5] & !0x0070_0000 } else { raw[5] };
+            words.set(5, 8, 24, word5 >> 8);
+        }
+    }
+    words
+}
+
+fn view_words(va: u64, r: crate::resource::ResourceDesc, desc: crate::descriptors::ViewDesc) -> Result<Words, String> {
+    use crate::descriptors::ViewDesc;
+    let (w, h, da, mips, samples) = (r.width, r.height, r.depth_or_array_size as u32, r.mip_levels as u32, r.sample_count);
+    let words = unsafe {
+        match desc {
+            ViewDesc::Srv(v) => {
+                let sw = sq_dst_sel(v.Shader4ComponentMapping);
+                match v.ViewDimension.0 {
+                    1 => {
+                        let b = v.Anonymous.Buffer;
+                        Ok(with_dword3(buffer_words(va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), false))
+                    }
+                    2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(va, sw, w, 1, da, mips, samples, 8, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                    3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(va, sw, w, 1, da, mips, samples, 12, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
+                    4 => { let t = v.Anonymous.Texture2D; Ok(texture_words(va, sw, w, h, da, mips, samples, 9, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                    5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(va, sw, w, h, da, mips, samples, 13, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
+                    6 => Ok(texture_words(va, sw, w, h, da, mips, samples, 14, 0, 1, 0, 1)),
+                    7 => { let t = v.Anonymous.Texture2DMSArray; Ok(texture_words(va, sw, w, h, da, mips, samples, 15, 0, 1, t.FirstArraySlice, t.ArraySize)) }
+                    8 => { let t = v.Anonymous.Texture3D; Ok(texture_words(va, sw, w, h, da, mips, samples, 10, t.MostDetailedMip, t.MipLevels, 0, da)) }
+                    9 => { let t = v.Anonymous.TextureCube; Ok(texture_words(va, sw, w, h, da, mips, samples, 11, t.MostDetailedMip, t.MipLevels, 0, 1)) }
+                    d => Err(format!("the console words of a shader resource view of dimension {d} are not written yet")),
+                }
+            }
+            ViewDesc::Uav(v) => {
+                let sw = 0xFAC;
+                match v.ViewDimension.0 {
+                    1 => {
+                        let b = v.Anonymous.Buffer;
+                        Ok(with_dword3(buffer_words(va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), true))
+                    }
+                    2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(va, sw, w, 1, da, mips, samples, 8, t.MipSlice, 1, 0, 1)) }
+                    3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(va, sw, w, 1, da, mips, samples, 12, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
+                    4 => { let t = v.Anonymous.Texture2D; Ok(texture_words(va, sw, w, h, da, mips, samples, 9, t.MipSlice, 1, 0, 1)) }
+                    5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(va, sw, w, h, da, mips, samples, 13, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
+                    8 => {
+                        let t = v.Anonymous.Texture3D;
+                        let mip_depth = (da >> t.MipSlice.min(31)).max(1);
+                        Ok(texture_words(va, sw, w, h, mip_depth, mips, samples, 10, t.MipSlice, 1, t.FirstWSlice, t.WSize))
+                    }
+                    d => Err(format!("the console words of an unordered access view of dimension {d} are not written yet")),
+                }
+            }
+        }
+    }?;
+    Ok(texture_layout_words(texture_view_words(words, desc), &r, desc))
+}
+
 pub fn console_words(slot: u64) -> Result<Words, String> {
     use crate::descriptors::*;
     let (kind, n) = unsafe { read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x} (its dwords are read as values)"))?;
@@ -720,42 +874,7 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
             let desc = desc.ok_or("a view made without a description (its fields are not derived)")?;
             let rs = unsafe { crate::resource::state(res as *mut Header) };
             let r = rs.desc;
-            let (w, h, da, mips, samples) = (r.width, r.height, r.depth_or_array_size as u32, r.mip_levels as u32, r.sample_count);
-            unsafe {
-                match desc {
-                    ViewDesc::Srv(v) => match v.ViewDimension.0 {
-                        1 => {
-                            let b = v.Anonymous.Buffer;
-                            Ok(with_dword3(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), false))
-                        }
-                        2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MostDetailedMip, t.MipLevels, 0, 1)) }
-                        3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
-                        4 => { let t = v.Anonymous.Texture2D; Ok(texture_words(w, h, da, mips, samples, 9, t.MostDetailedMip, t.MipLevels, 0, 1)) }
-                        5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(w, h, da, mips, samples, 13, t.MostDetailedMip, t.MipLevels, t.FirstArraySlice, t.ArraySize)) }
-                        6 => Ok(texture_words(w, h, da, mips, samples, 14, 0, 1, 0, 1)),
-                        7 => { let t = v.Anonymous.Texture2DMSArray; Ok(texture_words(w, h, da, mips, samples, 15, 0, 1, t.FirstArraySlice, t.ArraySize)) }
-                        8 => { let t = v.Anonymous.Texture3D; Ok(texture_words(w, h, da, mips, samples, 10, t.MostDetailedMip, t.MipLevels, 0, da)) }
-                        9 => { let t = v.Anonymous.TextureCube; Ok(texture_words(w, h, da, mips, samples, 11, t.MostDetailedMip, t.MipLevels, 0, 1)) }
-                        d => Err(format!("the console words of a shader resource view of dimension {d} are not written yet")),
-                    },
-                    ViewDesc::Uav(v) => match v.ViewDimension.0 {
-                        1 => {
-                            let b = v.Anonymous.Buffer;
-                            Ok(with_dword3(buffer_words(rs.va, (b.FirstElement, b.NumElements, b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32)), (b.StructureByteStride, b.Flags.0 as u32, v.Format.0 as u32), true))
-                        }
-                        2 => { let t = v.Anonymous.Texture1D; Ok(texture_words(w, 1, da, mips, samples, 8, t.MipSlice, 1, 0, 1)) }
-                        3 => { let t = v.Anonymous.Texture1DArray; Ok(texture_words(w, 1, da, mips, samples, 12, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
-                        4 => { let t = v.Anonymous.Texture2D; Ok(texture_words(w, h, da, mips, samples, 9, t.MipSlice, 1, 0, 1)) }
-                        5 => { let t = v.Anonymous.Texture2DArray; Ok(texture_words(w, h, da, mips, samples, 13, t.MipSlice, 1, t.FirstArraySlice, t.ArraySize)) }
-                        8 => {
-                            let t = v.Anonymous.Texture3D;
-                            let mip_depth = (da >> t.MipSlice.min(31)).max(1);
-                            Ok(texture_words(w, h, mip_depth, mips, samples, 10, t.MipSlice, 1, t.FirstWSlice, t.WSize))
-                        }
-                        d => Err(format!("the console words of an unordered access view of dimension {d} are not written yet")),
-                    },
-                }
-            }
+            view_words(rs.va, r.desc(), desc)
         }
         KIND_SAMPLER => Err("a sampler's dwords read as values are not written yet (its S# is not recorded)".into()),
         k => Err(format!("the dwords of a descriptor of kind {k} read as values")),
@@ -967,8 +1086,86 @@ mod tests {
     }
 
     #[test]
+    #[ignore]
+    fn texture_descriptors_match_native_gdk_views() {
+        use crate::descriptors::ViewDesc;
+        let path = std::env::var("BLACKBEBE_DESCRIPTOR_CASES").expect("native GDK descriptor cases");
+        let cases = std::fs::read_to_string(path).unwrap();
+        let mut count = 0;
+        let mut mismatches = Vec::new();
+        for line in cases.lines().filter(|l| l.starts_with("case ")) {
+            let f: Vec<u32> = line.split_whitespace().skip(1).map(|v| v.parse().unwrap()).collect();
+            assert_eq!(f.len(), 23);
+            let r = crate::resource::ResourceDesc { dimension: f[0], width: f[1] as u64, height: f[2], depth_or_array_size: f[3] as u16, mip_levels: f[4] as u16, format: f[5], sample_count: 1, layout: f[14], flags: 4, ..Default::default() };
+            let format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f[5] as i32);
+            let desc = if f[6] == 0 {
+                let mut v = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: format, ViewDimension: D3D12_SRV_DIMENSION(f[7] as i32), Shader4ComponentMapping: f[8], ..Default::default() };
+                match f[7] {
+                    4 => v.Anonymous.Texture2D = D3D12_TEX2D_SRV { MostDetailedMip: f[9], MipLevels: f[10], PlaneSlice: 0, ResourceMinLODClamp: f32::from_bits(f[13]) },
+                    5 => v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: f[9], MipLevels: f[10], FirstArraySlice: f[11], ArraySize: f[12], PlaneSlice: 0, ResourceMinLODClamp: f32::from_bits(f[13]) },
+                    8 => v.Anonymous.Texture3D = D3D12_TEX3D_SRV { MostDetailedMip: f[9], MipLevels: f[10], ResourceMinLODClamp: f32::from_bits(f[13]) },
+                    _ => panic!("unhandled native fixture"),
+                }
+                ViewDesc::Srv(v)
+            } else {
+                let mut v = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: format, ViewDimension: D3D12_UAV_DIMENSION(f[7] as i32), ..Default::default() };
+                match f[7] {
+                    4 => v.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: f[9], PlaneSlice: 0 },
+                    5 => v.Anonymous.Texture2DArray = D3D12_TEX2D_ARRAY_UAV { MipSlice: f[9], FirstArraySlice: f[11], ArraySize: f[12], PlaneSlice: 0 },
+                    8 => v.Anonymous.Texture3D = D3D12_TEX3D_UAV { MipSlice: f[9], FirstWSlice: f[11], WSize: f[12] },
+                    _ => panic!("unhandled native fixture"),
+                }
+                ViewDesc::Uav(v)
+            };
+            let words = view_words(0x123450000, r, desc).unwrap();
+            assert_eq!(&words.known[..6], &[u32::MAX; 6], "native case {count}");
+            for word in 0..8 {
+                if (words.w[word] ^ f[15 + word]) & words.known[word] != 0 {
+                    mismatches.push(format!("case {count} format {} dimension {} view {} kind {} mip {} word {word}: host {:08x}, GDK {:08x}, known {:08x}", f[5], f[0], f[7], f[6], f[9], words.w[word], f[15 + word], words.known[word]));
+                }
+            }
+            count += 1;
+        }
+        println!("native GDK cases: {count}, mismatching words: {}", mismatches.len());
+        assert!(count >= 120);
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    #[ignore]
+    fn texture_layout_words_match_xg_without_overwriting_view_fields() {
+        use crate::descriptors::ViewDesc;
+        use crate::resource::ResourceDesc;
+        for (format, dimension, depth, expected) in [(61, 3, 1, 5), (49, 3, 1, 5), (10, 4, 33, 5)] {
+            let resource = ResourceDesc { dimension, width: if dimension == 4 { 33 } else { 1920 }, height: if dimension == 4 { 33 } else { 1080 }, depth_or_array_size: depth, mip_levels: 1, format, sample_count: 1, ..Default::default() };
+            let mut view = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32), ViewDimension: if dimension == 4 { D3D12_SRV_DIMENSION_TEXTURE3D } else { D3D12_SRV_DIMENSION_TEXTURE2D }, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, ..Default::default() };
+            let raw = texture_words(0x1234_5678_0000, 0xFAC, resource.width, resource.height, depth as u32, 1, 1, if dimension == 4 { 10 } else { 9 }, 0, 1, 0, depth as u32);
+            let before = texture_view_words(raw, ViewDesc::Srv(view));
+            let after = texture_layout_words(before, &resource, ViewDesc::Srv(view));
+            let sdk = crate::xg::Computer::new(&resource).expect("XG DLL and texture layout").texture_view_descriptor(0).expect("XG descriptor");
+            assert_eq!((sdk[3] >> 20) & 31, expected);
+            assert_eq!(after.w[3] & 0x0ff0_0000, sdk[3] & 0x0ff0_0000);
+            assert_eq!(after.known[3], u32::MAX);
+            assert_eq!(after.w[5] & 0xffff_ff00, sdk[5] & 0xffff_ff00);
+            assert_eq!(after.known[5], u32::MAX);
+            let mut restored = after;
+            assert_eq!(after.w[3] & 0xfff, sdk[3] & 0xfff);
+            assert_eq!(after.w[3] >> 28, sdk[3] >> 28);
+            restored.w[3] = before.w[3];
+            restored.known[3] = before.known[3];
+            restored.w[5] &= 0xff;
+            restored.known[5] &= 0xff;
+            assert_eq!(restored, before);
+            view.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(0);
+            assert_eq!(texture_layout_words(before, &resource, ViewDesc::Srv(view)), before);
+            let linear = ResourceDesc { layout: 1, ..resource };
+            assert_eq!(texture_layout_words(before, &linear, ViewDesc::Srv(D3D12_SHADER_RESOURCE_VIEW_DESC { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32), ..view })).w[3] & 0x0ff0_0000, 0);
+        }
+    }
+
+    #[test]
     fn texture_words_hold_the_size_and_levels_the_title_reads() {
-        let w = texture_words(1920, 1080, 1, 11, 1, 9, 2, u32::MAX, 0, 1);
+        let w = texture_words(0x10000, 0xFAC, 1920, 1080, 1, 11, 1, 9, 2, u32::MAX, 0, 1);
         let width = (((w.w[2] & 0x3FFF) << 2) | (w.w[1] >> 30)) + 1;
         assert_eq!(width, 1920);
         assert_eq!(((w.w[2] >> 14) & 0xFFFF) + 1, 1080);
@@ -977,14 +1174,14 @@ mod tests {
         assert_eq!(w.w[3] >> 28, 9);
         assert_eq!(w.w[2] >> 31, 1);
         assert_eq!((w.w[5] >> 4) & 0xF, 10);
-        let reads = translate::WordReads { bits: [0, 0xC000_0000, 0x3FFF, 0xF000, 0, 0, 0, 0], zero: vec![(1, u32::MAX)] };
+        let reads = translate::WordReads { bits: [u32::MAX, 0xC000_00FF, 0x3FFF, 0xF000, 0, 0, 0, 0], zero: vec![(1, u32::MAX)] };
         assert_eq!(w.check(&reads), Ok(()));
         let tiling = translate::WordReads { bits: [0, 0, 0, 0x01F0_0000, 0, 0, 0, 0], zero: vec![] };
         assert!(w.check(&tiling).is_err());
         assert!(w.check(&translate::WordReads { zero: vec![(1, 0x1FF0_0000)], ..Default::default() }).is_ok());
-        assert!(w.check(&translate::WordReads { zero: vec![(1, 0xFF)], ..Default::default() }).is_err());
+        assert!(w.check(&translate::WordReads { zero: vec![(1, 0x000F_FF00)], ..Default::default() }).is_err());
         assert!(Words::null().check(&tiling).is_ok());
-        let one = texture_words(1, 1, 1, 1, 1, 9, 0, u32::MAX, 0, 1);
+        let one = texture_words(0x10000, 0xFAC, 1, 1, 1, 1, 1, 9, 0, u32::MAX, 0, 1);
         assert_eq!((one.w[1], one.check(&reads)), (0, Ok(())));
         let up = one.served(&reads);
         assert!(up[1] != 0 && up[1] & 0xC000_0000 == 0 && up[1] & one.known[1] == one.w[1], "{up:x?}");
@@ -995,12 +1192,40 @@ mod tests {
     }
 
     #[test]
+    fn texture_view_words_preserve_typed_formats_and_unknown_lod() {
+        use crate::descriptors::ViewDesc;
+        let reads = translate::WordReads { bits: [0, u32::MAX, 0, 0, 0, 0, 0, 0], ..Default::default() };
+        let raw = texture_words(0x10000, 0xFAC, 3840, 2160, 1, 1, 1, 9, 0, 1, 0, 1);
+        assert!(raw.check(&reads).is_err());
+        for (format, expected) in [(61, 0xc010_0000), (28, 0xc380_0000), (29, 0xc820_0000), (24, 0xc320_0000), (25, 0xc360_0000), (26, 0xc240_0000)] {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT(format), ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, ..Default::default() };
+            let words = texture_view_words(raw, ViewDesc::Srv(desc));
+            assert_eq!(words.check(&reads), Ok(()));
+            assert_eq!(words.w[1], expected);
+        }
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8_UNORM, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, ..Default::default() };
+        desc.Anonymous.Texture2D.ResourceMinLODClamp = 0.1;
+        let words = texture_view_words(raw, ViewDesc::Srv(desc));
+        assert_eq!(words.known[1], 0xfff0_00ff);
+        assert!(words.check(&reads).is_err());
+        desc.Format = DXGI_FORMAT_R8_TYPELESS;
+        desc.Anonymous.Texture2D.ResourceMinLODClamp = 0.0;
+        assert!(texture_view_words(raw, ViewDesc::Srv(desc)).check(&reads).is_err());
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ViewDimension: D3D12_UAV_DIMENSION_TEXTURE3D, ..Default::default() };
+        let words = texture_view_words(texture_words(0x10000, 0xFAC, 33, 33, 33, 1, 1, 10, 0, 1, 0, 33), ViewDesc::Uav(desc));
+        assert_eq!(words.check(&reads), Ok(()));
+        assert_eq!(words.w[1], 0x0470_0000);
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R8_UNORM, ViewDimension: D3D12_SRV_DIMENSION_BUFFER, ..Default::default() };
+        assert_eq!(texture_view_words(raw, ViewDesc::Srv(desc)), raw);
+    }
+
+    #[test]
     fn run_words_serve_the_size_fields_exactly() {
         use bb_shader::translate::h37::SERVED;
         let width = |e: [u32; 4]| if e[0] & 1 == 0 { 0 } else { (((e[2] & 0x3FFF) << 2) + (e[1] >> 30) + 1) >> ((e[3] >> 12) & 15) };
         let height = |e: [u32; 4]| ((((e[2] >> 14) & 0xFFFF) + 1) >> ((e[3] >> 12) & 15)).max(1);
         for (w, h, base) in [(1920u64, 1080u32, 0u32), (1920, 1080, 2), (1, 1, 0), (5, 3, 0), (4097, 16, 1), (16384, 16384, 3)] {
-            let e = run_words_of(&texture_words(w, h, 1, 12, 1, 9, base, u32::MAX, 0, 1)).unwrap();
+            let e = run_words_of(&texture_words(0x10000, 0xFAC, w, h, 1, 12, 1, 9, base, u32::MAX, 0, 1)).unwrap();
             assert_eq!(e[0], 1, "{w}x{h}");
             assert_eq!(width(e), (w as u32) >> base, "{w}x{h} mip {base}");
             assert_eq!(height(e), (h >> base).max(1), "{w}x{h} mip {base}");
@@ -1036,7 +1261,7 @@ mod tests {
 
     #[test]
     fn array_and_buffer_words() {
-        let w = texture_words(256, 256, 8, 1, 1, 13, 0, 1, 2, 3);
+        let w = texture_words(0x10000, 0xFAC, 256, 256, 8, 1, 1, 13, 0, 1, 2, 3);
         assert_eq!(w.w[4] & 0x1FFF, 4);
         assert_eq!((w.w[4] >> 16) & 0x1FFF, 2);
         let b = buffer_words(0x0000_0001_0000_0010, (1, 1000, 48, 0, 0));

@@ -2,6 +2,7 @@
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList};
+use windows::core::Interface;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Value {
@@ -109,7 +110,14 @@ fn wait_fence(fence: &ID3D12Fence, value: u64, event: windows::Win32::Foundation
     }
 }
 
-fn complete_in_order(fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) {
+pub(crate) fn queue_trace(args: std::fmt::Arguments<'_>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("BLACKBEBE_TRACE_QUEUES").is_some()) {
+        crate::warn(args);
+    }
+}
+
+fn complete_in_order(queue: usize, fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) {
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     while let Ok((at, done)) = receiver.recv() {
         let t = std::time::Instant::now();
@@ -131,13 +139,18 @@ fn complete_in_order(fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) 
                         w.push(address);
                     }
                 }
+                let Some(target) = crate::gpupages::translate(address) else {
+                    crate::warn(format_args!("queue {queue:#x} memory write at {address:#x} targets a null GPU page"));
+                    continue;
+                };
                 unsafe {
                     if bytes == 8 {
-                        (address as *mut u64).write_volatile(v);
+                        (target as *mut u64).write_volatile(v);
                     } else {
-                        (address as *mut u32).write_volatile(v as u32);
+                        (target as *mut u32).write_volatile(v as u32);
                     }
                 }
+                queue_trace(format_args!("queue {queue:#x} completed memory write at fence {at:#x}: {address:#x} (CPU {target:#x}) = {v:#x}, {bytes} bytes"));
             }
             Done::Signal(f, v) => {
                 if let Some(ms) = std::env::var("BLACKBEBE_GPU_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
@@ -159,7 +172,8 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
     let fence: ID3D12Fence = unsafe { pc.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.expect("a PC fence");
     let (to_completer, completer_rx) = mpsc::channel::<(u64, Done)>();
     let cf = fence.clone();
-    std::thread::Builder::new().name("blackbebe queue completer".into()).spawn(move || complete_in_order(cf, completer_rx)).expect("a completer thread");
+    let queue_id = queue.as_raw() as usize;
+    std::thread::Builder::new().name("blackbebe queue completer".into()).spawn(move || complete_in_order(queue_id, cf, completer_rx)).expect("a completer thread");
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     let mut submitted = 0u64;
     let mut pending: Vec<Option<ID3D12CommandList>> = Vec::new();
@@ -211,20 +225,27 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
                         Op::Write { address, value, bytes } => {
                             flush(&mut pending);
                             let at = mark(&mut submitted);
+                            queue_trace(format_args!("queue {queue_id:#x} memory write at fence {at:#x}: {address:#x} = {value:?}, {bytes} bytes"));
                             let _ = to_completer.send((at, Done::Write { address, value, bytes }));
                         }
                         Op::Wait { address, func, reference, mask, bytes } => {
                             flush(&mut pending);
+                            let at = mark(&mut submitted);
+                            let target = crate::gpupages::translate(address).map(|p| format!("{p:#x}")).unwrap_or_else(|| "unmapped".into());
+                            queue_trace(format_args!("queue {queue_id:#x} memory wait after fence {at:#x}: {address:#x} (CPU {target}), func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes"));
                             let started = std::time::Instant::now();
                             let mut reported = false;
                             loop {
-                                let v = unsafe { if bytes == 8 { (address as *const u64).read_volatile() } else { (address as *const u32).read_volatile() as u64 } };
-                                if compare(func, v & mask, reference) {
+                                let v = crate::gpupages::translate(address).map(|target| unsafe { if bytes == 8 { (target as *const u64).read_volatile() } else { (target as *const u32).read_volatile() as u64 } });
+                                if v.is_some_and(|v| compare(func, v & mask, reference)) {
                                     break;
                                 }
                                 if !reported && started.elapsed().as_secs() >= 5 {
                                     reported = true;
-                                    crate::trace(format_args!("queue wait at {address:#x} (func {func}, reference {reference:#x}) not satisfied after 5 s: value {v:#x}"));
+                                    let completed = unsafe { fence.GetCompletedValue() };
+                                    let value = v.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unmapped".into());
+                                    crate::warn(format_args!("queue {queue_id:#x} wait at {address:#x} (func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes) not satisfied after 5 s: value {value}, host fence {completed:#x}/{submitted:#x}"));
+                                    crate::diagnose::removed_after("a memory wait stalled for 5 s");
                                 }
                                 std::thread::yield_now();
                             }
@@ -255,6 +276,55 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore]
+    fn memory_commands_follow_gpu_page_mappings() {
+        use super::*;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+        unsafe {
+            assert_eq!(crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()), crate::S_OK);
+            let device = crate::device::device().unwrap();
+            let desc = crate::queue::QueueDesc { list_type: 0, priority: 0, flags: 0, node_mask: 0 };
+            let mut queue = std::ptr::null_mut();
+            assert_eq!(crate::queue::create_command_queue(device, &desc, &crate::slots::IID_D3D12_COMMAND_QUEUE, &mut queue), crate::S_OK);
+            let queue = queue as *mut crate::object::Header;
+            let worker = &crate::queue::state(queue).worker;
+            let page = crate::gpupages::PAGE as usize;
+            let pool = VirtualAlloc(std::ptr::null(), 2 * page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
+            let address = VirtualAlloc(std::ptr::null(), page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
+            assert!(pool != 0 && address != 0);
+            let source = pool + page as u64;
+            let reference = 0x1234_5678_9ABC_DEF0u64;
+            ((source + 256) as *mut u64).write(reference);
+            ((source + 272) as *mut u32).write(0xFEDC_BA98);
+            ((address + 64) as *mut u64).write(0xABCD);
+            ((address + 80) as *mut u32).write(0xCDEF);
+            let range = crate::gpupages::Range { kind: 0, start: 1, count: 1 };
+            assert_eq!(crate::gpupages::copy_page_mappings_x(queue, address, 1, &range, pool, 2, 0), crate::S_OK);
+            worker.send(Work::Ops(vec![
+                Op::Write { address: address + 64, value: Value::Plain(reference), bytes: 8 },
+                Op::Write { address: address + 80, value: Value::Plain(0x7654_3210), bytes: 4 },
+                Op::Wait { address: address + 256, func: 3, reference, mask: u64::MAX, bytes: 8 },
+                Op::Wait { address: address + 272, func: 3, reference: 0xBA98, mask: 0xFFFF, bytes: 4 },
+            ]));
+            let (send, receive) = mpsc::channel();
+            worker.send(Work::Then(Box::new(move || { send.send(()).unwrap(); })));
+            receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(((source + 64) as *const u64).read(), reference);
+            assert_eq!(((source + 80) as *const u32).read(), 0x7654_3210);
+            assert_eq!(((address + 64) as *const u64).read(), 0xABCD);
+            assert_eq!(((address + 80) as *const u32).read(), 0xCDEF);
+            let range = crate::gpupages::Range { kind: 0, start: 0, count: 1 };
+            assert_eq!(crate::gpupages::copy_page_mappings_x(queue, address, 1, &range, address, 1, 0), crate::S_OK);
+            let (send, receive) = mpsc::channel();
+            worker.send(Work::Then(Box::new(move || { send.send(()).unwrap(); })));
+            receive.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            assert_eq!(VirtualFree(pool as *mut _, 0, MEM_RELEASE), 1);
+            assert_eq!(VirtualFree(address as *mut _, 0, MEM_RELEASE), 1);
+            crate::object::unkeep(queue);
+        }
+    }
+
     #[test]
     fn comparisons_follow_d3d12_comparison_func() {
         use super::compare;

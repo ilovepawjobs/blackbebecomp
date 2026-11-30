@@ -119,14 +119,16 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         } else {
             String::new()
         };
-        let bytes: String = (0..8)
-            .map(|i| unsafe { ((at + i) as *const u8).read_volatile() })
+        let mut instruction = [0u8; 16];
+        let mut read = 0;
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(windows_sys::Win32::System::Threading::GetCurrentProcess(), at as *const _, instruction.as_mut_ptr().cast(), instruction.len(), &mut read);
+        }
+        let bytes: String = instruction[..read.min(instruction.len())].iter()
             .map(|b| format!("{b:02x} "))
             .collect();
         eprintln!("Blackbebe: {} ({code:#x}) at {}{extra}; bytes {bytes}", describe(code), place(at));
         let context = unsafe { &*(*info).ContextRecord };
-        let frames: Vec<String> = stack(context).into_iter().map(place).collect();
-        eprintln!("Blackbebe:   called from {}", frames.join(" <- "));
         if code == 0xC000_0005 {
             eprintln!("Blackbebe:   {}", bb_xmem::physical::history_of(record.ExceptionInformation[1]));
         }
@@ -144,6 +146,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             "Blackbebe:   rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} r8 {:#x} r9 {:#x} r12 {:#x}",
             context.Rax, context.Rbx, context.Rcx, context.Rdx, context.Rsi, context.Rdi, context.R8, context.R9, context.R12
         );
+        let frames: Vec<String> = stack(context).into_iter().map(place).collect();
+        eprintln!("Blackbebe:   called from {}", frames.join(" <- "));
     }
     CONTINUE_SEARCH
 }
@@ -178,6 +182,7 @@ pub fn stall_watch(seconds: u64) {
 }
 
 pub fn dump_threads(why: &str) {
+    let started = std::time::Instant::now();
     use windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next};
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_ALL_ACCESS};
@@ -214,6 +219,7 @@ pub fn dump_threads(why: &str) {
             windows_sys::Win32::Foundation::CloseHandle(snap);
         }
     }
+    eprintln!("Blackbebe: thread snapshot finished in {} ms", started.elapsed().as_millis());
 }
 
 pub fn here() -> String {

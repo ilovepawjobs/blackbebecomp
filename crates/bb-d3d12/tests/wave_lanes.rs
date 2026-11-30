@@ -22,7 +22,8 @@ unsafe fn run(dev: &ID3D12Device, queue: &ID3D12CommandQueue, hlsl: &str, thread
         }
     };
     unsafe {
-        let params = [D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV, Anonymous: D3D12_ROOT_PARAMETER1_0 { Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_ROOT_DESCRIPTOR_FLAG_NONE } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
+        let range = D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NumDescriptors: 1, BaseShaderRegister: 0, RegisterSpace: 0, Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE, OffsetInDescriptorsFromTableStart: 0 };
+        let params = [D3D12_ROOT_PARAMETER1 { ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, Anonymous: D3D12_ROOT_PARAMETER1_0 { DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range } }, ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL }];
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { NumParameters: 1, pParameters: params.as_ptr(), NumStaticSamplers: 0, pStaticSamplers: std::ptr::null(), Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE } },
@@ -43,12 +44,20 @@ unsafe fn run(dev: &ID3D12Device, queue: &ID3D12CommandQueue, hlsl: &str, thread
         };
         let bytes = (groups * threads * 16) as u64;
         let dst = buffer(dev, bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let heap: ID3D12DescriptorHeap = dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..Default::default() }).ok()?;
+        let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { NumElements: (bytes / 4) as u32, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() } },
+        };
+        dev.CreateUnorderedAccessView(&dst, None, Some(&view), heap.GetCPUDescriptorHandleForHeapStart());
         let back = buffer(dev, bytes, D3D12_RESOURCE_FLAG_NONE, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
         let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).ok()?;
         list.SetComputeRootSignature(&root);
         list.SetPipelineState(&pso);
-        list.SetComputeRootUnorderedAccessView(0, dst.GetGPUVirtualAddress());
+        list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
         list.Dispatch(groups, 1, 1);
         let to_copy = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -221,5 +230,283 @@ fn corpus_entry_check_on_this_card() {
         let old = r.iter().filter(|e| e[3] == 1).count();
         println!("{n}: {} threads in {groups} groups of {nt:?}: {pass} pass its entry check ({} of the first group's {threads}); the check of before (PC lane == SV_GroupIndex % 32) holds for {old}", r.len(), r.iter().take(threads as usize).filter(|e| e[0] == 0).count());
         assert!(pass == r.len(), "{n}: {} threads fail the entry check on this card", r.len() - pass);
+    }
+}
+
+#[test]
+fn translated_cross_lane_operations_preserve_execution_masks() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    for wave32 in [true, false] {
+        for masked in [false, true] {
+            for (op, offset, scatter, swizzle, collision) in [
+                (0xDACC_0000, 0, false, false, false),
+                (0xDACC_0000, 4, false, false, false),
+                (0xDAC8_0000, 0, true, false, false),
+                (0xDAC8_0000, 0, true, false, true),
+                (0xD8D4_0000, 0x041F, false, true, false),
+            ] {
+                let mut words = vec![0x4A04_00FFu32, 1000, 0x4C02_00BF, 0x3402_0282, 0x7E08_02FF, 777];
+                if collision {
+                    words.push(0x7E02_0280);
+                }
+                if masked {
+                    words.extend_from_slice(&[0x3606_0081, 0x7DA4_0680]);
+                }
+                words.extend_from_slice(&[op | offset, if swizzle { 0x0400_0002 } else { 0x0400_0201 }, 0xBEFE_04C1, 0xBF81_0000]);
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                let h = t.hlsl(0);
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v4, 0u, 0u, 0u));\n}}\n", &h[..end]);
+                let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+                for (lane, v) in output.iter().enumerate() {
+                    let lane = lane as u32;
+                    let half = lane & !31;
+                    let source = if swizzle { lane ^ 1 } else if collision { half + if masked { 30 } else { 31 } } else { half + ((63 - lane + offset / 4) & 31) };
+                    let expected = if masked && lane & 1 != 0 {
+                        777
+                    } else if (collision && lane & 31 != 0) || (masked && source & 1 != 0) {
+                        0
+                    } else {
+                        1000 + source
+                    };
+                    assert_eq!(v[0], expected, "wave32 {wave32}, masked {masked}, scatter {scatter}, swizzle {swizzle}, offset {offset}, collision {collision}, lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_dpp_fetches_obey_source_activity() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    for wave32 in [true, false] {
+        for fetch_inactive in [false, true] {
+            for (dpp8, bound_zero) in [(false, false), (false, true), (true, false)] {
+                let mut words = vec![0x4A04_00FFu32, 1000, 0x7E08_02FF, 777, 0x3606_0081, 0x7DA4_0680];
+                if dpp8 {
+                    let selectors = (0..8).fold(0u32, |s, k| s | ((7 - k) << (3 * k)));
+                    words.extend_from_slice(&[0x7E08_0200 | if fetch_inactive { 234 } else { 233 }, selectors << 8 | 2]);
+                } else {
+                    words.extend_from_slice(&[0x7E08_02FA, 0xFF01_4102 | if fetch_inactive { 1 << 18 } else { 0 } | if bound_zero { 1 << 19 } else { 0 }]);
+                }
+                words.extend_from_slice(&[0xBEFE_04C1, 0xBF81_0000]);
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                let h = t.hlsl(0);
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v4, 0u, 0u, 0u));\n}}\n", &h[..end]);
+                let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+                for (lane, value) in output.iter().enumerate() {
+                    let lane = lane as u32;
+                    let expected = if lane & 1 != 0 { 777 } else if fetch_inactive { 1000 + (lane & !7) + 7 - (lane & 7) } else if dpp8 || bound_zero { 0 } else { 777 };
+                    assert_eq!(value[0], expected, "wave32 {wave32}, fetch_inactive {fetch_inactive}, dpp8 {dpp8}, bound_zero {bound_zero}, lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_scalar_reads_preserve_mask_width() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    for wave32 in [true, false] {
+        let mut words = Vec::new();
+        if wave32 {
+            words.push(0xBEEB_0380u32);
+        }
+        words.extend_from_slice(&[0x7D84_0080, 0xBE85_106A, 0xBE86_166A, 0xBE87_0F6B, 0xBF06_806B, 0x7E04_0205, 0x7E06_0206, 0x7E08_0207, 0xBF81_0000]);
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+        let h = t.hlsl(0);
+        let end = h.rfind('}').unwrap();
+        let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v2, v3, v4, scc));\n}}\n", &h[..end]);
+        let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+        for (lane, value) in output.iter().enumerate() {
+            let has_bit = !wave32 || lane < 32;
+            assert_eq!(*value, [has_bit as u32, if has_bit { 63 } else { u32::MAX }, 0, 1], "wave32 {wave32}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn translated_scalar_exec_writes_preserve_the_other_half() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    for wave32 in [true, false] {
+        for clear_high in [false, true] {
+            if wave32 && clear_high { continue; }
+            let mut words = vec![0x7E02_0284u32, 0x7E10_0501, 0x7E04_02FF, 777];
+            if clear_high {
+                words.push(0xBEFF_0380);
+            }
+            words.extend_from_slice(&[0x927E_8008, 0x7E04_0289, 0xBEFE_04C1, 0xBF81_0000]);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code = bb_shader::decode::decode(&bytes).unwrap();
+            let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+            let h = t.hlsl(0);
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}\n", &h[..end]);
+            let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+            for (lane, value) in output.iter().enumerate() {
+                let active = if wave32 { lane % 32 < 4 } else { lane < 4 || (!clear_high && lane >= 32) };
+                assert_eq!(value[0], if active { 9 } else { 777 }, "wave32 {wave32}, clear_high {clear_high}, lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_scalar_buffer_loads_preserve_out_of_range_dwords() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    for offset in [1008u32, 1016, 1024] {
+        let words = [
+            0xBE85_0380,
+            0xF408_0002, 0xFA00_0000,
+            0xBE88_03FF, 200,
+            0xBE89_03FF, 201,
+            0xBE8A_03FF, 202,
+            0xBE8B_03FF, 203,
+            0xF428_0200, 0xFA00_0000 | offset,
+            0x7E04_0208, 0x7E06_0209, 0x7E08_020A, 0x7E0A_020B,
+            0xBF81_0000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], false, true).unwrap();
+        let mut h = t.hlsl(0).replace("ByteAddressBuffer r0 = ResourceDescriptorHeap[bb_index[0][0]];", "RWByteAddressBuffer r0 = o;");
+        let constants = h.find("cbuffer BbDraw").unwrap();
+        let constants_end = constants + h[constants..].find('\n').unwrap();
+        h.replace_range(constants..constants_end, "static uint4 bb_index[1]; static uint4 bb_strides[1]; static uint4 bb_user_data[1]; static uint bb_base_vertex; static uint bb_base_instance;");
+        let main = h.find("void main(").unwrap();
+        let begin = main + h[main..].find('{').unwrap() + 1;
+        h.insert_str(begin, "\n    if (bb_gidx == 0u) o.Store4(1008u, uint4(100u, 101u, 102u, 103u));\n    DeviceMemoryBarrierWithGroupSync();\n");
+        let end = h.rfind('}').unwrap();
+        let h = format!("RWByteAddressBuffer o : register(u0);\n{}    DeviceMemoryBarrierWithGroupSync();\n    o.Store4(bb_gidx * 16u, uint4(v2, v3, v4, v5));\n}}\n", &h[..end]);
+        let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+        for (lane, value) in output.iter().enumerate() {
+            let expected = std::array::from_fn(|k| {
+                let address = offset + k as u32 * 4;
+                if address < 1024 { 100 + (address - 1008) / 4 } else { 200 + k as u32 }
+            });
+            assert_eq!(*value, expected, "offset {offset}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn translated_typed_loads_and_atomics_share_the_buffer() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    let words = [
+        0xBE85_0380u32, 0xF408_0002, 0xFA00_0020,
+        0x7E02_0287,
+        0xE000_2000, 0x8000_0200,
+        0xE0C8_6000, 0x8000_0100,
+        0xBF81_0000,
+    ];
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let code = bb_shader::decode::decode(&bytes).unwrap();
+    for wave32 in [true, false] {
+        let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, true).unwrap();
+        assert!(matches!(t.resources.as_slice(), [bb_shader::translate::Resource::TableRwTyped { .. }]));
+        let mut h = t.hlsl(0).replace("RWByteAddressBuffer r0 = ResourceDescriptorHeap[bb_index[0][0]];", "RWByteAddressBuffer r0 = o;");
+        let constants = h.find("cbuffer BbDraw").unwrap();
+        let constants_end = constants + h[constants..].find('\n').unwrap();
+        h.replace_range(constants..constants_end, "static uint4 bb_index[1]; static uint4 bb_strides[1] = {uint4(2752516u, 0u, 0u, 0u)}; static uint4 bb_user_data[1]; static uint bb_base_vertex; static uint bb_base_instance;");
+        let main = h.find("void main(").unwrap();
+        let begin = main + h[main..].find('{').unwrap() + 1;
+        h.insert_str(begin, "\n    o.Store(bb_gidx * 4u, 200u + bb_gidx);\n    DeviceMemoryBarrierWithGroupSync();\n");
+        let end = h.rfind('}').unwrap();
+        let h = format!("RWByteAddressBuffer o : register(u0);\n{}    uint after = o.Load(bb_gidx * 4u);\n    DeviceMemoryBarrierWithGroupSync();\n    o.Store4(bb_gidx * 16u, uint4(v2, v1, after, 0u));\n}}\n", &h[..end]);
+        let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+        for (lane, value) in output.iter().enumerate() {
+            let n = 200 + lane as u32;
+            assert_eq!(*value, [n, n, n + 7, 0], "wave32 {wave32}, lane {lane}");
+        }
+    }
+}
+
+#[test]
+fn translated_mask_constants_preserve_inline_extension() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    for wave32 in [true, false] {
+        for literal in [false, true] {
+            let mut words = vec![0x7E02_02FFu32, 777];
+            let op = if wave32 { 14 } else { 15 };
+            let source = if literal { 255 } else { 194 };
+            words.push(0x8000_0000 | op << 23 | 126 << 16 | source << 8 | 126);
+            if literal {
+                words.push(0xFFFF_FFFE);
+            }
+            words.extend_from_slice(&[0x7E02_0289, 0xBEFE_04C1, 0xBF81_0000]);
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code = bb_shader::decode::decode(&bytes).unwrap();
+            let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+            let h = t.hlsl(0);
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v1, 0u, 0u, 0u));\n}}\n", &h[..end]);
+            let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+            for (lane, value) in output.iter().enumerate() {
+                let active = if wave32 { lane % 32 != 0 } else { lane != 0 && (!literal || lane < 32) };
+                assert_eq!(value[0], if active { 9 } else { 777 }, "wave32 {wave32}, literal {literal}, lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_movk_exec_writes_preserve_the_other_half() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    for wave32 in [true, false] {
+        for high in [false, true] {
+            if wave32 && high { continue; }
+            for immediate in [0u16, 15, 0xffff, 0x8000] {
+                let words = [0x7E04_02FF, 777, 0xB000_0000 | ((if high { 127 } else { 126 }) << 16) | immediate as u32, 0x7E04_0289, 0xBEFE_04C1, 0xBF81_0000];
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                let h = t.hlsl(0);
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}\n", &h[..end]);
+                let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+                let bits = immediate as i16 as i32 as u32;
+                for (lane, value) in output.iter().enumerate() {
+                    let lane = lane as u32 % if wave32 { 32 } else { 64 };
+                    let changed = wave32 || (lane >= 32) == high;
+                    let active = !changed || bits >> (lane & 31) & 1 != 0;
+                    assert_eq!(value[0], if active { 9 } else { 777 }, "wave32 {wave32}, high {high}, immediate {immediate:#x}, lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_reductions_read_overwritten_mask_halves() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    for source in [4u32, 106] {
+        for threshold in [0u32, 40, 64] {
+            for high in [false, true] {
+                for replacement in [0u32, 1, u32::MAX] {
+                    let dest = source + u32::from(high);
+                    let words = [0xD4C1_0000 | source, 0x0200_0100 | ((128 + threshold) << 9), 0xBE80_03FF | (dest << 16), replacement, 0xBE86_1000 | source, 0xBE87_1600 | source, 0xBE88_1400 | source, 0x7E04_0206, 0x7E06_0207, 0x7E08_0208, 0xBF81_0000];
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let code = bb_shader::decode::decode(&bytes).unwrap();
+                    let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], false, false).unwrap();
+                    let h = t.hlsl(0);
+                    let end = h.rfind('}').unwrap();
+                    let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v2, v3, v4, scc));\n}}\n", &h[..end]);
+                    let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+                    let original = if threshold == 64 { u64::MAX } else { (1u64 << threshold) - 1 };
+                    let mask = if high { (replacement as u64) << 32 | (original & 0xffff_ffff) } else { (original & 0xffff_ffff_0000_0000) | replacement as u64 };
+                    let expected = [mask.count_ones(), if mask == 0 { u32::MAX } else { mask.leading_zeros() }, if mask == 0 { u32::MAX } else { mask.trailing_zeros() }, u32::from(mask != 0)];
+                    for (lane, value) in output.iter().enumerate() {
+                        assert_eq!(*value, expected, "source {source}, threshold {threshold}, high {high}, replacement {replacement:#x}, lane {lane}");
+                    }
+                }
+            }
+        }
     }
 }

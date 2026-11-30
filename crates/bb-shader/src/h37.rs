@@ -99,9 +99,9 @@ impl Tx {
     }
 }
 
-pub(super) fn words_hlsl(k: usize, n: u16) -> String {
+pub(super) fn words_hlsl(k: usize, n: u16, off: u32) -> String {
     format!(
-        "uint bb_rw{k}(uint i) {{ uint s = bb_slot(bb_dyn{n}, bb_dynh{n}, 0u, 0xFFFFFFFFu); if (s == 0xFFFFFFFFu) return 0u; ByteAddressBuffer w = ResourceDescriptorHeap[bb_index[{}][{}]]; uint q = s - w.Load(0); if (s < w.Load(0) || q >= w.Load(4)) return 0u; return w.Load({HEADER}u + q * {SLOT}u + (i << 2)); }}\n",
+        "uint bb_rw{k}(uint i) {{ uint a = bb_dyn{n} + {off}u; uint s = bb_slot(a, bb_dynh{n} + (a < bb_dyn{n} ? 1u : 0u), 0u, 0xFFFFFFFFu); if (s == 0xFFFFFFFFu) return 0u; ByteAddressBuffer w = ResourceDescriptorHeap[bb_index[{}][{}]]; uint q = s - w.Load(0); if (s < w.Load(0) || q >= w.Load(4)) return 0u; return w.Load({HEADER}u + q * {SLOT}u + (i << 2)); }}\n",
         k / 4,
         k % 4
     )
@@ -219,8 +219,7 @@ mod tests {
         assert!(brev.contains("2147483648u"), "{brev}");
         compiles(&brev, "brev");
         assert!(hlsl(&[0xBEFE_0BD0]).unwrap_err().contains("special register 126"));
-        let off = without(|| hlsl(&[0xBEEB_0B81])).unwrap_err();
-        assert!(off.contains("special register 107"), "{off}");
+        assert_eq!(without(|| hlsl(&[0xBEEB_0B81])).unwrap(), mov);
     }
 
     #[test]
