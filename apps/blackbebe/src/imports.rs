@@ -154,6 +154,7 @@ impl Resolver {
         if local.is_file() && !self.loading.contains(&key) && !PC_RUNTIME.contains(&key.as_str()) {
             let index = self.load_image(&local).ok()?;
             return match self.images[index].export(name)?.clone() {
+                Exported::Address(a) if key == "xboxbvhbuilder.dll" => Some(by_name.map_or(a, |n| crate::rtbuild::hook(n, a))),
                 Exported::Address(a) => Some(a),
                 Exported::Forwarder(f) => {
                     let (to, func) = f.split_once('.')?;

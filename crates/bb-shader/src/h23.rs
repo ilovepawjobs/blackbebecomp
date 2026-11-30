@@ -30,7 +30,7 @@ impl Tx {
     }
 
     fn h23_here(&self) -> bool {
-        self.h23.on && self.stage == Stage::Compute && self.masked && !self.ex_uniform && !self.ex_poison && self.ex_id.is_some() && !self.wrapping && self.rename.is_empty() && self.loops.is_empty() && !self.divergent_here()
+        self.h23.on && (self.stage == Stage::Compute || self.h41_h23()) && self.masked && !self.ex_uniform && !self.ex_poison && self.ex_id.is_some() && !self.wrapping && self.rename.is_empty() && (self.loops.is_empty() || self.h45_loop_ok()) && !self.divergent_here()
     }
 
     fn h23_names(&self, regs: &[u32]) -> Option<Vec<(u32, String)>> {
@@ -53,7 +53,7 @@ impl Tx {
         if !self.h23.on {
             return;
         }
-        if !self.loops.is_empty() || self.divergent_here() {
+        if (!self.loops.is_empty() && !self.h45_loop_ok()) || self.divergent_here() {
             self.h23.cur.clear();
             return;
         }
@@ -64,7 +64,7 @@ impl Tx {
             return;
         }
         let dests = self.vgpr_dests(i);
-        let new = if self.h23_here() && self.discarding == 0 && PLAIN.contains(&i.name) && dests.len() == 1 && self.lane_op(i) { self.h23_copy(i, dests[0]) } else { None };
+        let new = if self.h23_here() && self.discarding == 0 && (PLAIN.contains(&i.name) || self.h41_h23() && i.name.starts_with("V_CVT_F32_UBYTE") || self.h45_plain(i) || self.h54_cndmask(i)) && dests.len() == 1 && self.lane_op(i) { self.h23_copy(i, dests[0]) } else { None };
         self.h23.cur.retain(|(r, _, _)| !dests.contains(r));
         self.h23.cur.extend(new);
     }

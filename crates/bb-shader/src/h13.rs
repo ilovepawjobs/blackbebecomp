@@ -182,8 +182,8 @@ mod tests {
     #[test]
     fn rsq_and_sqrt_f16() {
         let h = cs(&[0x7E04AD00, 0x7E06AB00, 0x7E04AAF9, 0x00051500, 0xBF810000]);
-        assert!(h.contains("v2 = (v2 & 0xFFFF0000u) | (f32tof16((1.0f / sqrt(f16tof32(v0 & 0xFFFFu)))) & 0xFFFFu);"), "{h}");
-        assert!(h.contains("v3 = (v3 & 0xFFFF0000u) | (f32tof16(sqrt(f16tof32(v0 & 0xFFFFu))) & 0xFFFFu);"), "{h}");
+        assert!(h.contains("v2 = (v2 & 0xFFFF0000u) | bb_f16_rne((1.0f / sqrt(f16tof32(v0 & 0xFFFFu))));"), "{h}");
+        assert!(h.contains("v3 = (v3 & 0xFFFF0000u) | bb_f16_rne(sqrt(f16tof32(v0 & 0xFFFFu)));"), "{h}");
         assert!(h.contains("sqrt(f16tof32(sa8 & 0xFFFFu))"), "{h}");
         dxc(&h, "cs_6_6", "roots");
     }
@@ -199,8 +199,8 @@ mod tests {
     #[test]
     fn fma_f16_with_op_sel() {
         let h = cs(&[0xD74B0816, 0x045A3F21, 0xD74B7816, 0x045A3F21, 0xBF810000]);
-        assert!(h.contains("v22 = (v22 & 0xFFFF0000u) | (f32tof16(bb_fma16(f16tof32(v33 >> 16), f16tof32(v31 & 0xFFFFu), f16tof32(v22 & 0xFFFFu))) & 0xFFFFu);"), "{h}");
-        assert!(h.contains("v22 = (v22 & 0x0000FFFFu) | ((f32tof16(bb_fma16(f16tof32(v33 >> 16), f16tof32(v31 >> 16), f16tof32(v22 >> 16))) & 0xFFFFu) << 16);"), "{h}");
+        assert!(h.contains("v22 = (v22 & 0xFFFF0000u) | bb_f16_rne(bb_fma16(f16tof32(v33 >> 16), f16tof32(v31 & 0xFFFFu), f16tof32(v22 & 0xFFFFu)));"), "{h}");
+        assert!(h.contains("v22 = (v22 & 0x0000FFFFu) | (bb_f16_rne(bb_fma16(f16tof32(v33 >> 16), f16tof32(v31 >> 16), f16tof32(v22 >> 16))) << 16);"), "{h}");
         dxc(&h, "cs_6_6", "fmasel");
         let ins = crate::decode::decode(&words(&[0xD74B0816, 0x0C5A3F21, 0xBF810000])).unwrap();
         let e = translate_compute(&ins, RSRC2, [64, 1, 1]).err().expect("refused").0;
@@ -220,7 +220,7 @@ mod tests {
     #[test]
     fn packed_f16_with_constants() {
         let h = cs(&[0xCC0E0000, 0x0BCDE900, 0xBF810000]);
-        assert!(h.contains("v0 = (f32tof16(bb_fma16(f16tof32(v0 & 0xFFFFu), f16tof32(16384u & 0xFFFFu), f16tof32(48128u & 0xFFFFu))) & 0xFFFFu) | ((f32tof16(bb_fma16(f16tof32(v0 >> 16), f16tof32(16384u & 0xFFFFu), f16tof32(48128u & 0xFFFFu))) & 0xFFFFu) << 16);"), "{h}");
+        assert!(h.contains("v0 = bb_f16_rne(bb_fma16(f16tof32(v0 & 0xFFFFu), f16tof32(16384u & 0xFFFFu), f16tof32(48128u & 0xFFFFu))) | (bb_f16_rne(bb_fma16(f16tof32(v0 >> 16), f16tof32(16384u & 0xFFFFu), f16tof32(48128u & 0xFFFFu))) << 16);"), "{h}");
         dxc(&h, "cs_6_6", "pkfmac");
         let h = cs(&[0xBE8003F0, 0xCC0E0000, 0x100200FF, 0x00004200, 0xCC110000, 0x100200FF, 0x00007BFF, 0xBF810000]);
         assert!(h.contains("bb_fma16(f16tof32(16896u & 0xFFFFu), f16tof32(v0 & 0xFFFFu),") && h.contains("bb_fma16(f16tof32(16896u & 0xFFFFu), f16tof32(v0 >> 16),"), "{h}");
@@ -241,7 +241,7 @@ mod tests {
         let t = with_d16_sample(true, || translate_compute(&ins, RSRC2, [64, 1, 1])).unwrap_or_else(|e| panic!("{}", e.0));
         assert!(t.resources.iter().any(|r| matches!(r, Resource::TableTexture { d16: true, .. })), "{:?}", t.resources);
         let h = t.hlsl(0);
-        assert!(h.contains("v4 = (f32tof16(c20.x) & 0xFFFFu) | ((f32tof16(c20.y) & 0xFFFFu) << 16);"), "{h}");
+        assert!(h.contains("v4 = bb_f16_rne(c20.x) | (bb_f16_rne(c20.y) << 16);"), "{h}");
         dxc(&h, "cs_6_6", "d16on");
         assert!(super::d16_sample_default() || std::env::var("BLACKBEBE_D16_SAMPLE").as_deref() == Ok("0"));
     }

@@ -45,7 +45,7 @@ fn core_frame(ctx: &CONTEXT, stack: &[u64]) -> u32 {
     }
     for &w in stack {
         let w = w as usize;
-        if w >= base + 8 && w < base + size {
+        if w >= base + 8 && w < base + size && readable(w - 8, 8) {
             let b = |k: usize| unsafe { ((w - k) as *const u8).read() };
             if b(5) == 0xE8 || (2..=7).any(|k| b(k) == 0xFF && (b(k - 1) >> 3) & 7 == 2) {
                 return (w - base) as u32;
@@ -92,8 +92,30 @@ unsafe fn sample(thread: windows_sys::Win32::Foundation::HANDLE, ctx: &mut Align
     }
 }
 
+fn readable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
+    thread_local! {
+        static LAST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    let page = |a: usize| a & !0xFFF;
+    let ok = |p: usize| -> bool {
+        if LAST.with(|l| l.get()) == p {
+            return true;
+        }
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(p as *const _, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let good = got != 0 && m.State == MEM_COMMIT && m.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && m.Protect != 0;
+        if good {
+            LAST.with(|l| l.set(p));
+        }
+        good
+    };
+    let (first, last) = (page(at), page(at + len.max(1) - 1));
+    ok(first) && (last == first || ok(last))
+}
+
 fn after_call(g: &Game, w: usize) -> bool {
-    if w < g.base + 8 || w >= g.base + g.size {
+    if w < g.base + 8 || w >= g.base + g.size || !readable(w - 8, 8) {
         return false;
     }
     let b = |k: usize| unsafe { ((w - k) as *const u8).read() };

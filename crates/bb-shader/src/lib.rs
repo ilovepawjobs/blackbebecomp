@@ -178,6 +178,14 @@ mod tests {
                     }
                 }
             }
+            if fail.is_none() && std::env::var_os("BLACKBEBE_CORPUS_HASH").is_some() {
+                for t in &done {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    t.hlsl(0).hash(&mut h);
+                    println!("HASH {n} {:?} {:016x}", t.stage, h.finish());
+                }
+            }
             if fail.is_none() && std::env::var_os("BLACKBEBE_CORPUS_WORDS").is_some() {
                 for t in &done {
                     for (k, r) in &t.word_reads {

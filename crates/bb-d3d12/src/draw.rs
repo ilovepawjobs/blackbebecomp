@@ -280,6 +280,10 @@ fn root_flags(blob: &[u8]) -> u32 {
     rd(b0 + 20)
 }
 
+fn layout_of(rs: &crate::rootsig::State) -> &crate::rootsig::Parsed {
+    rs.parsed.get_or_init(|| crate::rootsig::Parsed { layout: user_layout(&rs.blob), heaps: heap_slots(&rs.blob) })
+}
+
 fn heap_slots(blob: &[u8]) -> (Option<u32>, Option<u32>) {
     let flags = root_flags(blob);
     let mut next = user_layout(blob).iter().map(|(_, n, first)| first + n).max().unwrap_or(0);
@@ -291,9 +295,106 @@ fn heap_slots(blob: &[u8]) -> (Option<u32>, Option<u32>) {
     (views, samplers)
 }
 
-const VIEWS: u32 = 1 << 19;
+fn views() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| 1 << std::env::var("BLACKBEBE_RING_VIEWS_LOG2").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| (17..=19).contains(n)).unwrap_or(19))
+}
 const SAMPLERS: u32 = 2048;
 const RING: u64 = 1 << 30;
+
+fn upload_memo_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_UPLOAD_MEMO").is_ok_and(|v| v.trim() == "1"))
+}
+
+pub static MEMO_HITS: AtomicU64 = AtomicU64::new(0);
+pub static MEMO_STALE: AtomicU64 = AtomicU64::new(0);
+pub static MEMO_KEPT: AtomicU64 = AtomicU64::new(0);
+
+struct MemoEntry {
+    ring_before: u64,
+    view_before: u32,
+    view: u32,
+    shadow: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Memo {
+    stamp: (u64, u64),
+    entries: HashMap<(u64, u64), MemoEntry>,
+    shadow_bytes: u64,
+}
+
+thread_local! {
+    static UPLOAD_MEMO: std::cell::RefCell<Memo> = std::cell::RefCell::new(Memo::default());
+}
+
+fn memo_slots_alive(ring_now: u64, ring_before: u64, view_now: u32, view_before: u32) -> bool {
+    ring_now.wrapping_sub(ring_before) < RING / 2 && view_now.wrapping_sub(view_before) < (views() - 16) / 2
+}
+
+fn read_title(va: u64, n: u64, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let mut done = 0;
+    while done < n {
+        let src = va + done;
+        let k = (crate::gpupages::PAGE - src % crate::gpupages::PAGE).min(n - done);
+        if src < crate::gpupages::PAGE {
+            return false;
+        }
+        let Some(cpu) = crate::gpupages::translate(src).filter(|&c| crate::gpupages::readable_until(c, k) >= c + k) else { return false };
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(cpu as *const u8, k as usize) });
+        done += k;
+    }
+    true
+}
+
+fn title_bytes_equal(va: u64, shadow: &[u8]) -> bool {
+    let n = shadow.len() as u64;
+    let mut done = 0;
+    while done < n {
+        let src = va + done;
+        let k = (crate::gpupages::PAGE - src % crate::gpupages::PAGE).min(n - done);
+        let Some(cpu) = crate::gpupages::translate(src).filter(|&c| crate::gpupages::readable_until(c, k) >= c + k) else { return false };
+        if unsafe { std::slice::from_raw_parts(cpu as *const u8, k as usize) } != &shadow[done as usize..(done + k) as usize] {
+            return false;
+        }
+        done += k;
+    }
+    true
+}
+
+fn memo_keep(va: u64, bytes: u64, ring_before: u64, view_before: u32, view: u32) {
+    let stamp = (crate::frames::current_token(), bb_xmem::MAP_VERSION.load(Relaxed));
+    UPLOAD_MEMO.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.stamp != stamp {
+            m.stamp = stamp;
+            m.entries.clear();
+            m.shadow_bytes = 0;
+        }
+        if m.shadow_bytes + bytes > 64 << 20 {
+            return;
+        }
+        let mut shadow = Vec::with_capacity(bytes as usize);
+        if !read_title(va, bytes, &mut shadow) {
+            return;
+        }
+        m.shadow_bytes += bytes;
+        if let Some(old) = m.entries.insert((va, bytes), MemoEntry { ring_before, view_before, view, shadow }) {
+            m.shadow_bytes -= old.shadow.len() as u64;
+        }
+        MEMO_KEPT.fetch_add(1, Relaxed);
+    });
+}
+
+pub fn memo_report(n: u64) {
+    if !upload_memo_on() {
+        return;
+    }
+    let (h, s, k) = (MEMO_HITS.swap(0, Relaxed), MEMO_STALE.swap(0, Relaxed), MEMO_KEPT.swap(0, Relaxed));
+    crate::warn(format_args!("upload reuse at frame {n}: {h} binds from an earlier copy, {s} ranges found changed (copied again), {k} copies kept"));
+}
 
 struct Pc {
     views: ID3D12DescriptorHeap,
@@ -388,7 +489,7 @@ fn make_heaps(dev: &ID3D12Device) -> Option<(ID3D12DescriptorHeap, ID3D12Descrip
     let plan = if !std::env::var_os("BLACKBEBE_MIRROR").is_some_and(|v| v == "1") || std::env::var_os("BLACKBEBE_NO_MIRROR").is_some() || !mirror::device_can(dev) {
         None
     } else {
-        mirror::plan(&crate::heap::HEAPS.lock().unwrap(), &crate::heap::SHADER_VISIBLE.lock().unwrap(), VIEWS, SAMPLERS, mirror::VIEWS_MAX)
+        mirror::plan(&crate::heap::HEAPS.lock().unwrap(), &crate::heap::SHADER_VISIBLE.lock().unwrap(), views(), SAMPLERS, mirror::VIEWS_MAX)
     };
     if let Some(mut m) = plan {
         while m.pool_pages > 0 {
@@ -408,7 +509,7 @@ fn make_heaps(dev: &ID3D12Device) -> Option<(ID3D12DescriptorHeap, ID3D12Descrip
         }
         crate::warn(format_args!("no mirrored heap: draws that index descriptors at run time are refused"));
     }
-    Some((heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, VIEWS)?, heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLERS)?, None, Default::default()))
+    Some((heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, views())?, heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SAMPLERS)?, None, Default::default()))
 }
 
 unsafe fn bindless_root(dev: &ID3D12Device) -> Option<ID3D12RootSignature> {
@@ -439,7 +540,7 @@ unsafe fn bindless_root(dev: &ID3D12Device) -> Option<ID3D12RootSignature> {
 
 impl Pc {
     fn view(&self) -> (u32, D3D12_CPU_DESCRIPTOR_HANDLE) {
-        let i = 16 + self.next_view.fetch_add(1, Relaxed) % (VIEWS - 16);
+        let i = 16 + self.next_view.fetch_add(1, Relaxed) % (views() - 16);
         let start = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
         (i, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + (i * self.view_size) as usize })
     }
@@ -532,6 +633,9 @@ impl Pc {
         if crate::formats::resource_format(d1.format) != d1.format {
             return skip("its PC format differs");
         }
+        if unsafe { crate::resource::cast_group_written(resource as *mut Header) } {
+            self.note_gpu_write(resource);
+        }
         let Some(pc_res) = (unsafe { crate::resource::pc_resource(resource as *mut Header) }) else { return skip("no PC resource") };
         let desc = crate::resource::ResourceDesc { dimension: d1.dimension, alignment: d1.alignment, width: d1.width, height: d1.height, depth_or_array_size: d1.depth_or_array_size, mip_levels: d1.mip_levels, format: d1.format, sample_count: d1.sample_count, sample_quality: d1.sample_quality, layout: d1.layout, flags: d1.flags };
         let Some(computer) = crate::xg::Computer::new(&desc) else { return skip("XG made no address computer") };
@@ -583,7 +687,8 @@ impl Pc {
         }
         let Some(device) = crate::device::device() else { return };
         let pc_desc = unsafe { pc_res.GetDesc() };
-        let subs = d1.mip_levels.max(1) as u32 * d1.depth_or_array_size.max(1) as u32;
+        let pc_mips = pc_desc.MipLevels.max(1) as u32;
+        let subs = pc_mips * d1.depth_or_array_size.max(1) as u32;
         let mut copies = Vec::new();
         for sub in 0..subs {
             let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
@@ -598,23 +703,11 @@ impl Pc {
             let at = self.alloc(len, 512);
             let pitch = fp.Footprint.RowPitch;
             let dst = (self.ring_cpu as u64 + at) as *mut u8;
-            let mips = d1.mip_levels.max(1) as u32;
             let _ = refill;
             if sub == 0 {
                 *FILLED_TIMES.lock().unwrap().get_or_insert_with(HashMap::new).entry(resource).or_insert(0) += 1;
             }
-            let detiler = detiler_for(&computer, &desc, sub, sub % mips, sub / mips, rows, row_bytes, pitch, size);
-            let hr = match detiler {
-                Some(d) => {
-                    DETILED.fetch_add(1, Relaxed);
-                    unsafe { d.copy(tiled as *const u8, dst, pitch as u64) };
-                    0
-                }
-                None => {
-                    XG_FILLS.fetch_add(1, Relaxed);
-                    unsafe { computer.copy_from(dst, sub, tiled as *const u8, pitch, pitch * rows.max(1)) }
-                }
-            };
+            let hr = unsafe { detile_subresource(&computer, &desc, pc_mips, sub, rows, row_bytes, pitch, size, tiled as *const u8, dst) };
             if hr == 0 && sub == 0 {
                 dump_texture(&desc, dst, pitch as u64, rows as u64, row_bytes, tiled as *const u8);
             }
@@ -797,8 +890,43 @@ impl Pc {
                 }
             }
         }
+        let memo = upload_memo_on();
+        if memo {
+            if let Some(i) = self.memo_hit(va, bytes) {
+                return Ok((i, 0));
+            }
+        }
+        let (ring_before, view_before) = (self.ring_at.load(Relaxed), self.next_view.load(Relaxed));
         let at = self.upload_for(list, va, bytes).ok_or("a buffer too big for the ring")?;
-        Ok((self.raw_view(at, bytes), 0))
+        let i = self.raw_view(at, bytes);
+        if memo {
+            memo_keep(va, bytes, ring_before, view_before, i);
+        }
+        Ok((i, 0))
+    }
+
+    fn memo_hit(&self, va: u64, bytes: u64) -> Option<u32> {
+        let stamp = (crate::frames::current_token(), bb_xmem::MAP_VERSION.load(Relaxed));
+        let (ring_now, view_now) = (self.ring_at.load(Relaxed), self.next_view.load(Relaxed));
+        UPLOAD_MEMO.with(|m| {
+            let mut m = m.borrow_mut();
+            if m.stamp != stamp {
+                m.stamp = stamp;
+                m.entries.clear();
+                m.shadow_bytes = 0;
+                return None;
+            }
+            let e = m.entries.get(&(va, bytes))?;
+            if !memo_slots_alive(ring_now, e.ring_before, view_now, e.view_before) {
+                return None;
+            }
+            if !title_bytes_equal(va, &e.shadow) {
+                MEMO_STALE.fetch_add(1, Relaxed);
+                return None;
+            }
+            MEMO_HITS.fetch_add(1, Relaxed);
+            Some(e.view)
+        })
     }
 
     fn resident_view(&self, va: u64, bytes: u64) -> Result<u32, String> {
@@ -923,6 +1051,7 @@ struct Pipeline {
     rect_gs: OnceLock<Result<Vec<u8>, String>>,
     by_targets: Mutex<HashMap<(Vec<u32>, u32), ID3D12PipelineState>>,
     mesh: bool,
+    topology_type: Option<u32>,
 }
 
 unsafe impl Send for Pipeline {}
@@ -1056,9 +1185,9 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
                     build(pso).map(Arc::new).map_err(pending_mark)
                 };
                 match &r {
-                    Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above)")),
+                    Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above){}", stage_codes(pso))),
                     Err(e) => {
-                        crate::warn(format_args!("a pipeline {pso:#x} is not drawn: {e}"));
+                        crate::warn(format_args!("a pipeline {pso:#x}{} is not drawn: {e}", stage_codes(pso)));
                         crate::census::dump_refused(pso, e);
                     }
                 }
@@ -1082,9 +1211,9 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
     };
     build_spent(started, frame);
     match &r {
-        Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above)")),
+        Ok(_) => crate::warn(format_args!("pipeline {pso:#x} translated (above){}", stage_codes(pso))),
         Err(e) => {
-            crate::warn(format_args!("a pipeline {pso:#x} is not drawn: {e}"));
+            crate::warn(format_args!("a pipeline {pso:#x}{} is not drawn: {e}", stage_codes(pso)));
             crate::census::dump_refused(pso, e);
         }
     }
@@ -1112,17 +1241,25 @@ fn vertex_inputs(container: &[u8], layout: &[crate::pso::InputElement]) -> Resul
             .ok_or_else(|| format!("vertex input {}{} is not in the pipeline's input layout ({} elements)", sig.name, sig.index, layout.len()))?;
         let e = &layout[k];
         if e.per_instance {
-            return Err(format!("per-instance vertex input {}{} is not written yet", sig.name, sig.index));
+            return Err(format!("per-instance vertex input {}{} (step rate {}) is not written yet", sig.name, sig.index, e.step));
         }
         out.push(translate::VertexInput { vgpr: 4 + 4 * sig.register, mask: sig.mask, format: e.format, slot: e.slot, offset: offsets[k] });
     }
     Ok(out)
 }
 
+fn refused_by_env(hash: u64) -> bool {
+    static LIST: OnceLock<Vec<u64>> = OnceLock::new();
+    LIST.get_or_init(|| std::env::var("BLACKBEBE_REFUSE_CODES").map(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()).unwrap_or_default()).contains(&hash)
+}
+
 fn build(pso: usize) -> Result<Pipeline, String> {
     let s = unsafe { crate::pso::state(pso as *const Header) };
     if s.compute {
         return Err("a compute pipeline used for a draw".into());
+    }
+    if let Some(h) = s.shaders.iter().map(|(_, b)| code_hash(b)).find(|h| refused_by_env(*h)) {
+        return Err(format!("stage code {h:016x} is listed in BLACKBEBE_REFUSE_CODES"));
     }
     let code = |stage: &str| s.shaders.iter().find(|(n, _)| *n == stage).map(|(_, b)| b.clone());
     let meta = |stage: &str| s.meta.iter().find(|(n, _)| n == &format!("{stage}_meta")).map(|(_, b)| b.clone()).unwrap_or_default();
@@ -1246,7 +1383,7 @@ fn build(pso: usize) -> Result<Pipeline, String> {
             crate::warn(format_args!("a pipeline's depth-stencil state is not known (packet layout not measured): drawn without a depth test"));
         }
     }
-    Ok(Pipeline { vs: vs_t, ps: ps_t, vs_dxil, ps_dxil, count, blend, rasterizer, depth, rect_gs: OnceLock::new(), by_targets: Mutex::new(HashMap::new()), mesh: false })
+    Ok(Pipeline { vs: vs_t, ps: ps_t, vs_dxil, ps_dxil, count, blend, rasterizer, depth, rect_gs: OnceLock::new(), by_targets: Mutex::new(HashMap::new()), mesh: false, topology_type: s.primitive_topology_type() })
 }
 
 fn build_mesh(s: &crate::pso::State) -> Result<Pipeline, String> {
@@ -1293,7 +1430,7 @@ fn build_mesh(s: &crate::pso::State) -> Result<Pipeline, String> {
     if N.fetch_add(1, Relaxed) < 8 {
         crate::warn(format_args!("translated a mesh pipeline: MS {} resources, PS {} resources, {count} attributes, group {}, LDS {} bytes", ms_t.resources.len(), ps_t.resources.len(), info.group, info.lds));
     }
-    Ok(Pipeline { vs: ms_t, ps: ps_t, vs_dxil: ms_dxil, ps_dxil, count, blend, rasterizer, depth, rect_gs: OnceLock::new(), by_targets: Mutex::new(HashMap::new()), mesh: true })
+    Ok(Pipeline { vs: ms_t, ps: ps_t, vs_dxil: ms_dxil, ps_dxil, count, blend, rasterizer, depth, rect_gs: OnceLock::new(), by_targets: Mutex::new(HashMap::new()), mesh: true, topology_type: s.primitive_topology_type() })
 }
 
 fn packet_layout(w: &[u32]) -> Option<usize> {
@@ -1356,12 +1493,19 @@ fn rect_gs_source(count: u32) -> String {
     )
 }
 
+fn blend_factor(c: u32) -> Result<D3D12_BLEND, String> {
+    match c {
+        0..=10 | 13..=18 => Ok(D3D12_BLEND(c as i32 + 1)),
+        c => Err(format!("blend factor code {c} is not written yet")),
+    }
+}
+
 fn decode_blend(packet: &[u8]) -> Result<D3D12_BLEND_DESC, String> {
     let w: Vec<u32> = packet.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     let Some(o) = packet_layout(&w) else {
         return Err(format!("the packet's blend words are not where they were measured ({} dwords)", w.len()));
     };
-    let factor = |c: u32| -> Result<D3D12_BLEND, String> { if c <= 10 { Ok(D3D12_BLEND(c as i32 + 1)) } else { Err(format!("blend factor code {c} is not written yet")) } };
+    let factor = blend_factor;
     let func = |c: u32| -> Result<D3D12_BLEND_OP, String> {
         Ok(match c { 0 => D3D12_BLEND_OP_ADD, 1 => D3D12_BLEND_OP_SUBTRACT, 2 => D3D12_BLEND_OP_MIN, 3 => D3D12_BLEND_OP_MAX, 4 => D3D12_BLEND_OP_REV_SUBTRACT, c => return Err(format!("blend function code {c} is not written yet")) })
     };
@@ -1380,7 +1524,17 @@ fn decode_blend(packet: &[u8]) -> Result<D3D12_BLEND_DESC, String> {
         rt.LogicOp = D3D12_LOGIC_OP_NOOP;
         rt.RenderTargetWriteMask = 0xF;
     }
+    if dual_source(&desc) {
+        for rt in desc.RenderTarget.iter_mut().skip(1) {
+            *rt = D3D12_RENDER_TARGET_BLEND_DESC { BlendEnable: false.into(), SrcBlend: D3D12_BLEND_ONE, DestBlend: D3D12_BLEND_ZERO, BlendOp: D3D12_BLEND_OP_ADD, SrcBlendAlpha: D3D12_BLEND_ONE, DestBlendAlpha: D3D12_BLEND_ZERO, BlendOpAlpha: D3D12_BLEND_OP_ADD, LogicOp: D3D12_LOGIC_OP_NOOP, RenderTargetWriteMask: 0xF, ..Default::default() };
+        }
+    }
     Ok(desc)
+}
+
+fn dual_source(b: &D3D12_BLEND_DESC) -> bool {
+    let r = &b.RenderTarget[0];
+    r.BlendEnable.as_bool() && [r.SrcBlend, r.DestBlend, r.SrcBlendAlpha, r.DestBlendAlpha].iter().any(|f| (16..=19).contains(&f.0))
 }
 
 fn decode_depth(packet: &[u8]) -> Option<D3D12_DEPTH_STENCIL_DESC> {
@@ -1416,6 +1570,26 @@ fn dxgi_integer(f: u32) -> bool {
     matches!(f, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 50 | 52 | 57 | 59 | 62 | 64)
 }
 
+fn unwritten_topology(t: u32) -> Option<&'static str> {
+    match t {
+        18 => Some("a line loop draw (D3D_PRIMITIVE_TOPOLOGY_LINELOOP, an Xbox extension) is not written yet"),
+        19 => Some("a quad list draw (D3D_PRIMITIVE_TOPOLOGY_QUADLIST, an Xbox extension) is not written yet"),
+        20 => Some("a quad strip draw (D3D_PRIMITIVE_TOPOLOGY_QUADSTRIP, an Xbox extension) is not written yet"),
+        _ => None,
+    }
+}
+
+fn topology_mismatch(pipeline_type: Option<u32>, topology: u32) -> Option<String> {
+    let t = pipeline_type?;
+    let of_list = match topology {
+        RECT_LIST => crate::pso::TOPOLOGY_TYPE_RECT,
+        19 | 20 => crate::pso::TOPOLOGY_TYPE_QUAD,
+        18 => 2,
+        t => topology_type(t).0 as u32,
+    };
+    (t != of_list).then(|| format!("a pipeline of primitive topology type {t} drawn with list topology {topology} (type {of_list})"))
+}
+
 fn topology_type(t: u32) -> D3D12_PRIMITIVE_TOPOLOGY_TYPE {
     match t {
         1 => D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
@@ -1433,6 +1607,10 @@ impl Pipeline {
         }
         let device = crate::device::device()?;
         let pc = pc()?;
+        if dual_source(&self.blend) && targets.len() != 1 {
+            crate::warn(format_args!("a dual-source blend pipeline drawn into {} targets is not drawn (the PC allows one)", targets.len()));
+            return None;
+        }
         let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
         for (k, f) in targets.iter().take(8).enumerate() {
             formats[k] = DXGI_FORMAT(*f as i32);
@@ -1615,7 +1793,7 @@ impl Pipeline {
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 pub static NOT_DRAWN: AtomicU64 = AtomicU64::new(0);
 
-fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, list: &crate::list::State) -> Option<u64> {
+fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, start_instance: u32, list: &crate::list::State) -> Option<u64> {
     let (rr, ur) = t.table_rows();
     let (res_n, user_n) = (rr as usize * 4, ur as usize * 4);
     let total = 2 * res_n + user_n + 4 + if t.dynamic() { 8 } else { 0 };
@@ -1657,6 +1835,7 @@ fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex:
         c[2 * res_n + k] = *u;
     }
     c[2 * res_n + user_n] = base_vertex;
+    c[2 * res_n + user_n + 1] = start_instance;
     if t.dynamic() {
         match mirror::heap_rows(pc, d, t, list) {
             Ok(rows) => c[2 * res_n + user_n + 4..].copy_from_slice(&rows),
@@ -1678,7 +1857,7 @@ fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex:
     Some(pc.ring_va + at)
 }
 
-fn crash_dir() -> std::path::PathBuf {
+pub(crate) fn crash_dir() -> std::path::PathBuf {
     let d = std::env::var_os("BLACKBEBE_RUNS_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
         std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("Blackbebe").join("runs")
     });
@@ -1688,6 +1867,12 @@ fn crash_dir() -> std::path::PathBuf {
 
 pub fn code_hash(b: &[u8]) -> u64 {
     b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100_0000_01b3))
+}
+
+fn stage_codes(pso: usize) -> String {
+    let s = unsafe { crate::pso::state(pso as *const Header) };
+    let parts: Vec<String> = s.shaders.iter().map(|(n, b)| format!("{n} code {:016x}", code_hash(b))).collect();
+    format!(" ({})", parts.join(", "))
 }
 
 fn cs_code(pso: usize) -> Option<Vec<u8>> {
@@ -1742,7 +1927,7 @@ pub fn gpu_written(r: *mut Header) -> bool {
 
 fn wanted_dim(r: &Resource) -> Option<u32> {
     match r {
-        Resource::TableTexture { dim, .. } => Some(match dim { 0 => 2, 2 => 8, 4 => 3, 5 => 5, _ => 4 }),
+        Resource::TableTexture { dim, .. } => Some(match dim { 0 => 2, 2 => 8, 3 => 10, 4 => 3, 5 => 5, _ => 4 }),
         Resource::TableImage { dim, .. } => Some(match dim { 0 => 2, 1 => 4, 2 => 8, 3 => 9, 4 => 3, _ => 5 }),
         _ => None,
     }
@@ -1793,7 +1978,8 @@ fn bind_view(pc: &Pc, kind: u32, number: u64, wanted: Option<u32>, uav: bool) ->
                 let origin = console.map(|r| {
                     let d = unsafe { crate::resource::state(r as *mut Header) }.desc;
                     let fills = FILLED_TIMES.lock().unwrap().as_ref().and_then(|m| m.get(&r).copied()).unwrap_or(0);
-                    format!(", console flags {:#x}, filled from memory {fills} times, written by copies {}", d.flags, is_gpu_texture(r))
+                    let va = unsafe { crate::resource::state(r as *mut Header) }.va;
+                    format!(", console flags {:#x}, filled from memory {fills} times, written by copies {}, title va {va:#x}", d.flags, is_gpu_texture(r))
                 }).unwrap_or_default();
                 format!("dim {}{}{}{res}{origin}, view words {words:?}", m.dim, if m.null { " null" } else { "" }, if m.resource.is_none() && !m.null { " no resource" } else { "" })
             }).unwrap_or_else(|| "unknown".into()),
@@ -1845,6 +2031,15 @@ fn bind_view(pc: &Pc, kind: u32, number: u64, wanted: Option<u32>, uav: bool) ->
             }
         }
     }
+    if m.dim == 9 && want == 10 && !m.null && !uav {
+        if let (Some(res), Some(v)) = (m.resource.as_ref(), m.srv) {
+            unsafe { dev.CreateShaderResourceView(res, Some(&cube_as_cube_array(&v)), h) };
+            VIEWS_REMADE.fetch_add(1, Relaxed);
+            say("made again as a cube array of one cube of the same resource");
+            note("remade as a cube array of one cube");
+            return Ok(i);
+        }
+    }
     if uav && want == 9 {
         return Err("a cube image written through unordered access (no such D3D12 view)".into());
     }
@@ -1861,6 +2056,16 @@ fn bind_view(pc: &Pc, kind: u32, number: u64, wanted: Option<u32>, uav: bool) ->
     say("bound as a null view of the shader's dimension");
     note("null view of the shader's dimension");
     Ok(i)
+}
+
+pub fn cube_as_cube_array(v: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let c = unsafe { v.Anonymous.TextureCube };
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: v.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBEARRAY,
+        Shader4ComponentMapping: v.Shader4ComponentMapping,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { TextureCubeArray: D3D12_TEXCUBE_ARRAY_SRV { MostDetailedMip: c.MostDetailedMip, MipLevels: c.MipLevels, First2DArrayFace: 0, NumCubes: 1, ResourceMinLODClamp: c.ResourceMinLODClamp } },
+    }
 }
 
 pub static UAV_READS: AtomicU64 = AtomicU64::new(0);
@@ -1981,6 +2186,13 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
                 if n > 0 && va != 0 && crate::gpupages::readable_until(va, n as u64 * 4) >= va + n as u64 * 4 {
                     unsafe { std::ptr::copy_nonoverlapping(va as *const u32, words.as_mut_ptr(), n) };
                     note_binding(format!("buffer (table {user} + {offset}): {size} bytes of the title's memory at {va:#x}, first words {:08x?}, as floats {:?}", &words[..n], words[..n].iter().map(|w| f32::from_bits(*w)).collect::<Vec<_>>()));
+                    static AT: OnceLock<Vec<u64>> = OnceLock::new();
+                    for &o in AT.get_or_init(|| std::env::var("BLACKBEBE_NOTE_WORD_AT").ok().map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect()).unwrap_or_default()) {
+                        if o + 4 <= size && crate::gpupages::readable_until(va + o, 4) >= va + o + 4 {
+                            let w = unsafe { ((va + o) as *const u32).read_unaligned() };
+                            note_binding(format!("buffer (table {user} + {offset}) dword at byte {o}: {w:#010x} ({w} / {})", f32::from_bits(w)));
+                        }
+                    }
                 } else {
                     note_binding(format!("buffer (table {user} + {offset}): {size} bytes at {va:#x}, not readable now"));
                 }
@@ -2109,6 +2321,23 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
             Ok((i, with_rem(stride, rem)?))
         }
         Resource::StaticSampler(s) => Ok((pc.static_sampler(*s, false), 0)),
+        Resource::RootAccelStruct { user } => {
+            let lo = user_data.get(*user as usize).copied().unwrap_or(0) as u64;
+            let hi = user_data.get(*user as usize + 1).copied().unwrap_or(0) as u64 & 0xFFFF;
+            let console = lo | hi << 32;
+            let pc_va = crate::rt::pc_tlas(console).ok_or_else(|| format!("rt: TLAS {console:#x} not built on the PC{}", if crate::rt::pc_builds_on() { "" } else { " (BLACKBEBE_RT_PC is off)" }))?;
+            let (i, h) = pc.view();
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_UNKNOWN,
+                ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV { Location: pc_va } },
+            };
+            let device = crate::device::device().ok_or("no device")?;
+            unsafe { crate::device::state(device).pc.CreateShaderResourceView(None, Some(&desc), h) };
+            Ok((i, 0))
+        }
+        Resource::TableAccelStruct { .. } => Err("a ray-tracing acceleration structure from a descriptor table is not written yet".into()),
         Resource::StaticSamplerCmp(s) => Ok((pc.static_sampler(*s, true), 0)),
         Resource::TableSampler { user, offset, index } | Resource::TableSamplerCmp { user, offset, index } => {
             let slot = table_slot(*user, at(*offset, index)?)?;
@@ -2177,7 +2406,12 @@ fn resolve(pc: &Pc, r: &Resource, d: &DrawState, user_data: &[u32], t: &Translat
 }
 
 fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
-    let f16 = |f: u32| matches!(f, 10 | 34 | 54);
+    let f16 = |f: u32| {
+        matches!(
+            f,
+            2 | 6 | 10 | 11 | 13 | 16 | 24 | 26 | 28 | 29 | 31 | 34 | 35 | 37 | 41 | 49 | 51 | 54 | 56 | 58 | 61 | 63 | 71 | 72 | 74 | 75 | 77 | 78 | 80 | 81 | 83 | 84 | 87 | 88 | 91 | 95 | 96 | 98 | 99
+        )
+    };
     let made = crate::descriptors::made(kind, number).ok_or("a D16 image load's view is not made")?;
     if made.null {
         return Err("a D16 image load from a null view is not written yet".into());
@@ -2190,7 +2424,7 @@ fn d16_view_ok(kind: u32, number: u64) -> Result<(), String> {
     };
     match (title_format, pc_format) {
         (Some(a), Some(b)) if f16(a) && f16(b) => Ok(()),
-        (a, b) => Err(format!("a 16-bit image load (D16) from DXGI format {a:?} (PC view {b:?}) is not written yet: only 16-bit float formats load exactly")),
+        (a, b) => Err(format!("a 16-bit image load (D16) from DXGI format {a:?} (PC view {b:?}) is not written yet: only float and normalized formats")),
     }
 }
 
@@ -2220,8 +2454,9 @@ fn user_data(d: &DrawState) -> Vec<u32> {
         return Vec::new();
     }
     let rs = unsafe { crate::rootsig::state(d.root_signature as *const Header) };
+    let parsed = layout_of(rs);
     let mut out = Vec::new();
-    for (k, (t, n, first)) in user_layout(&rs.blob).into_iter().enumerate() {
+    for (k, &(t, n, first)) in parsed.layout.iter().enumerate() {
         if out.len() < (first + n) as usize {
             out.resize((first + n) as usize, 0);
         }
@@ -2240,7 +2475,7 @@ fn user_data(d: &DrawState) -> Vec<u32> {
             _ => {}
         }
     }
-    let (views, samplers) = heap_slots(&rs.blob);
+    let (views, samplers) = parsed.heaps;
     for (slot, base) in [(views, d.view_heap), (samplers, d.sampler_heap)] {
         if let Some(k) = slot {
             if out.len() <= k as usize {
@@ -2261,7 +2496,85 @@ pub fn draw(list: *mut Header, indexed: bool, count: u32, instances: u32, start:
 enum Launch {
     Draw { indexed: bool, count: u32, instances: u32, start: u32, base_vertex: i32, start_instance: u32 },
     Mesh { groups: u32 },
+    Indirect(IndirectCall),
 }
+
+struct PatchRing {
+    res: ID3D12Resource,
+    at: AtomicU64,
+}
+
+unsafe impl Send for PatchRing {}
+unsafe impl Sync for PatchRing {}
+
+const PATCH_RING: u64 = 128 << 20;
+
+fn patch_ring() -> Option<&'static PatchRing> {
+    static P: OnceLock<Option<PatchRing>> = OnceLock::new();
+    P.get_or_init(|| {
+        let device = crate::device::device()?;
+        unsafe {
+            let dev = &crate::device::state(device).pc;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: PATCH_RING, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut r: Option<ID3D12Resource> = None;
+            if let Err(e) = dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut r) {
+                crate::warn(format_args!("the indirect draws' constants buffer ({} MB) was refused: {e}", PATCH_RING >> 20));
+                return None;
+            }
+            Some(PatchRing { res: r?, at: AtomicU64::new(0) })
+        }
+    })
+    .as_ref()
+}
+
+impl PatchRing {
+    fn alloc(&self, len: u64) -> u64 {
+        let len = len.next_multiple_of(256);
+        loop {
+            let cur = self.at.load(Relaxed);
+            let mut at = cur.next_multiple_of(256);
+            if at % PATCH_RING + len > PATCH_RING {
+                at = (at / PATCH_RING + 1) * PATCH_RING;
+            }
+            if self.at.compare_exchange(cur, at + len, Relaxed, Relaxed).is_ok() {
+                return at % PATCH_RING;
+            }
+        }
+    }
+}
+
+fn constants_layout(t: &Translation) -> (u64, u64) {
+    let (rr, ur) = t.table_rows();
+    let (res_n, user_n) = (rr as u64 * 4, ur as u64 * 4);
+    let total = 2 * res_n + user_n + 4 + if t.dynamic() { 8 } else { 0 };
+    (total * 4, (2 * res_n + user_n) * 4)
+}
+
+pub fn draw_start_pair(kind: crate::signature::IndirectKind) -> Option<u64> {
+    match kind {
+        crate::signature::IndirectKind::Draw => Some(8),
+        crate::signature::IndirectKind::DrawIndexed => Some(12),
+        _ => None,
+    }
+}
+
+pub unsafe fn record_constants_patch(l: &ID3D12GraphicsCommandList, patch: &ID3D12Resource, ring: &ID3D12Resource, blocks: &[(u64, u64, u64, u64)], args: &IndirectSource, pair: u64) {
+    unsafe {
+        l.ResourceBarrier(&[crate::present::barrier(patch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        for (from, at, bytes, bv) in blocks {
+            l.CopyBufferRegion(patch, *at, ring, *from, *bytes);
+            l.CopyBufferRegion(patch, *at + *bv, &args.resource, args.offset + pair, 8);
+        }
+        l.ResourceBarrier(&[crate::present::barrier(patch, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);
+    }
+}
+
+thread_local! {
+    static INDIRECT_WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+pub const INDIRECT_DRAW_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 const MESH_GROUPS_MAX: u32 = 65_535;
 
@@ -2295,17 +2608,25 @@ pub fn dispatch_mesh(list: *mut Header, x: u32, y: u32, z: u32, flags: u64, payl
 }
 
 fn launch(list: *mut Header, launch: Launch) {
+    let indirect = if let Launch::Indirect(c) = launch { Some(c) } else { None };
     let (indexed, count, instances, start, base_vertex, start_instance) = match launch {
         Launch::Draw { indexed, count, instances, start, base_vertex, start_instance } => (indexed, count, instances, start, base_vertex, start_instance),
         Launch::Mesh { groups } => (false, groups, 1, 0, 0, 0),
+        Launch::Indirect(c) => (c.kind == crate::signature::IndirectKind::DrawIndexed, 0, 0, 0, 0, 0),
     };
-    let mesh = matches!(launch, Launch::Mesh { .. });
+    let mesh = matches!(launch, Launch::Mesh { .. }) || indirect.is_some_and(|c| c.kind == crate::signature::IndirectKind::Mesh);
+    let kind = match (indirect.is_some(), mesh) {
+        (false, false) => "draw",
+        (false, true) => "mesh draw",
+        (true, false) => "indirect draw",
+        (true, true) => "indirect mesh draw",
+    };
     let s = unsafe { crate::list::state(list) };
     let (pso, d) = {
         let r = s.rec.lock().unwrap();
         (r.pso, r.draw.clone())
     };
-    if !mesh && crate::framenotes::on() {
+    if !mesh && indirect.is_none() && crate::framenotes::on() {
         let (va, size, stride) = d.vertex_buffers[0];
         let mut first = String::new();
         if !indexed && count <= 6 && va != 0 && stride >= 8 && size as u64 >= (start as u64 + count as u64) * stride as u64 {
@@ -2320,7 +2641,7 @@ fn launch(list: *mut Header, launch: Launch) {
         crate::framenotes::note(format!("draw-state pipeline {pso:#x}: topology {} {} count {count} instances {instances} start {start} base {base_vertex}; first vertices' first two floats:{first}", d.topology, if indexed { "indexed" } else { "plain" }));
     }
     static LOGGED: AtomicU32 = AtomicU32::new(0);
-    if !mesh && LOGGED.fetch_add(1, Relaxed) < 12 {
+    if !mesh && indirect.is_none() && LOGGED.fetch_add(1, Relaxed) < 12 {
         crate::warn(format_args!(
             "draw: {} count {count} instances {instances} start {start} base {base_vertex} topology {} vb0 {:?} ib {:?} rtvs {:?}",
             if indexed { "indexed" } else { "plain" }, d.topology, d.vertex_buffers[0], d.index_buffer, d.rtvs
@@ -2349,6 +2670,18 @@ fn launch(list: *mut Header, launch: Launch) {
         if p.mesh != mesh {
             return Err(if p.mesh { "a mesh pipeline used by a draw call" } else { "DispatchMesh with a VS + PS pipeline" });
         }
+        if !mesh {
+            if let Some(e) = unwritten_topology(d.topology) {
+                return Err(e);
+            }
+            if let Some(m) = topology_mismatch(p.topology_type, d.topology) {
+                crate::framenotes::note(format!("draw-type pipeline {pso:#x}: {m}"));
+                static SAID: AtomicU32 = AtomicU32::new(0);
+                if SAID.fetch_add(1, Relaxed) < 8 {
+                    crate::warn(format_args!("{m} (pipeline {pso:#x}; drawn as the list says)"));
+                }
+            }
+        }
         let pc = pc().ok_or("the PC heaps or ring could not be made")?;
         let targets: Vec<u32> = d.rtvs.iter().map(|n| crate::descriptors::rtv_format(*n).unwrap_or(28)).collect();
         let depth = d.dsv.and_then(|n| Some((crate::descriptors::handle(crate::descriptors::KIND_DSV, n)?, crate::descriptors::view_resource(crate::descriptors::KIND_DSV, n)?, crate::descriptors::dsv_format(n)?)));
@@ -2358,19 +2691,39 @@ fn launch(list: *mut Header, launch: Launch) {
         let dsv_format = if p.depth.is_some() { depth.as_ref().map(|x| x.2).unwrap_or(0) } else { 0 };
         let pc_pso = pc_ready(&p, &targets, d.topology, dsv_format)?;
         let user = user_data(&d);
-        // A plain draw's start vertex reaches the console shader as the base vertex it adds itself, with the vertex index counted from 0.
-        let bv = if indexed { base_vertex as u32 } else if !mesh && start > 0 { start } else { 0 };
-        let vs_c = constants(pc, &p.vs, &d, &user, bv, s).ok_or("a vertex shader resource could not be resolved")?;
-        let ps_c = constants(pc, &p.ps, &d, &user, bv, s).ok_or("a pixel shader resource could not be resolved")?;
+        let bv = if indexed { base_vertex as u32 } else { start };
+        let vs_c = constants(pc, &p.vs, &d, &user, bv, start_instance, s).ok_or("a vertex shader resource could not be resolved")?;
+        let ps_c = constants(pc, &p.ps, &d, &user, bv, start_instance, s).ok_or("a pixel shader resource could not be resolved")?;
         let mut parts: Vec<(u64, u32)> = Vec::new();
-        if mesh {
+        if mesh && indirect.is_some() {
+            parts.push((vs_c, 0));
+        } else if mesh {
             let mut first = 0;
             while first < count {
-                let c = if first == 0 { vs_c } else { constants(pc, &p.vs, &d, &user, first, s).ok_or("a mesh shader resource could not be resolved")? };
+                let c = if first == 0 { vs_c } else { constants(pc, &p.vs, &d, &user, first, 0, s).ok_or("a mesh shader resource could not be resolved")? };
                 parts.push((c, (count - first).min(MESH_GROUPS_MAX)));
                 first += MESH_GROUPS_MAX;
             }
         }
+        let plan = match &indirect {
+            None => None,
+            Some(call) => Some(indirect_plan(pc, s, call).map_err(|e| {
+                INDIRECT_WHY.with(|w| *w.borrow_mut() = e);
+                "the indirect arguments could not be placed"
+            })?),
+        };
+        let patch = match (&plan, indirect.and_then(|c| draw_start_pair(c.kind))) {
+            (Some(plan), Some(pair)) => {
+                if plan.max != 1 {
+                    return Err("an indirect draw of more than one command is not written yet (each command needs its own draw constants)");
+                }
+                let ring = patch_ring().ok_or("no buffer for indirect draw constants")?;
+                let ((vs_bytes, vs_bv), (ps_bytes, ps_bv)) = (constants_layout(&p.vs), constants_layout(&p.ps));
+                let (vs_at, ps_at) = (ring.alloc(vs_bytes), ring.alloc(ps_bytes));
+                Some((ring, pair, [(vs_c, vs_at, vs_bytes, vs_bv), (ps_c, ps_at, ps_bytes, ps_bv)]))
+            }
+            _ => None,
+        };
         let rt: Vec<(D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> = d
             .rtvs
             .iter()
@@ -2407,6 +2760,19 @@ fn launch(list: *mut Header, launch: Launch) {
                 l.SetDescriptorHeaps(&[Some(pc.views.clone()), Some(pc.samplers.clone())]);
                 l.SetGraphicsRootSignature(&pc.root);
                 l.SetPipelineState(&pc_pso);
+                let (ito, iback) = plan.as_ref().map(|p| p.transitions(INDIRECT_DRAW_READ)).unwrap_or_default();
+                if !ito.is_empty() {
+                    l.ResourceBarrier(&ito);
+                }
+                let (vs_c, ps_c) = match (&patch, &plan) {
+                    (Some((ring, pair, blocks)), Some(plan)) => {
+                        let blocks = blocks.map(|(c, at, bytes, bv)| (c - pc.ring_va, at, bytes, bv));
+                        record_constants_patch(l, &ring.res, &pc.ring, &blocks, &plan.args, *pair);
+                        let va = ring.res.GetGPUVirtualAddress();
+                        (va + blocks[0].1, va + blocks[1].1)
+                    }
+                    _ => (vs_c, ps_c),
+                };
                 l.SetGraphicsRootConstantBufferView(0, vs_c);
                 l.SetGraphicsRootConstantBufferView(1, ps_c);
                 if !mesh {
@@ -2438,33 +2804,47 @@ fn launch(list: *mut Header, launch: Launch) {
                     to.push(crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, ds_state));
                     back.push(crate::present::barrier(r, ds_state, D3D12_RESOURCE_STATE_COMMON));
                 }
+                if let Some((ring, _, _)) = &patch {
+                    back.push(crate::present::barrier(&ring.res, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_RESOURCE_STATE_COMMON));
+                }
+                back.extend(iback);
                 if !to.is_empty() {
                     l.ResourceBarrier(&to);
                 }
+                let described = plan.as_ref().map(|p| format!("{}; ", p.describe())).unwrap_or_default();
                 match ib {
                     Some(v) => {
                         l.IASetIndexBuffer(Some(&v));
-                        l.DrawIndexedInstanced(count, instances, start, base_vertex, start_instance);
+                        match &plan {
+                            Some(plan) => plan.call(l),
+                            None => l.DrawIndexedInstanced(count, instances, start, base_vertex, start_instance),
+                        }
                     }
                     None if mesh => match l.cast::<ID3D12GraphicsCommandList6>() {
                         Ok(l6) => {
-                            let notes = take_bind_notes();
+                            let notes = format!("{described}{}", take_bind_notes());
                             shown_draw_note(&d, pso, &notes);
-                            capture_note("mesh draw", pso, &d, &notes);
+                            capture_note(kind, pso, &d, &notes);
                             for (c, n) in &parts {
                                 l6.SetGraphicsRootConstantBufferView(MESH_ROOT_PARAMETER, *c);
-                                l6.DispatchMesh(*n, 1, 1);
+                                match &plan {
+                                    Some(plan) => plan.call(l),
+                                    None => l6.DispatchMesh(*n, 1, 1),
+                                }
                                 crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, false, pso, notes.clone());
                             }
                         }
                         Err(e) => crate::warn(format_args!("the PC list has no ID3D12GraphicsCommandList6 (DispatchMesh): {e}")),
                     },
-                    None => l.DrawInstanced(count, instances, if indexed { start } else { 0 }, start_instance),
+                    None => match &plan {
+                        Some(plan) => plan.call(l),
+                        None => l.DrawInstanced(count, instances, start, start_instance),
+                    },
                 }
                 if !mesh {
-                    let notes = take_bind_notes();
+                    let notes = format!("{described}{}", take_bind_notes());
                     shown_draw_note(&d, pso, &notes);
-                    capture_note("draw", pso, &d, &notes);
+                    capture_note(kind, pso, &d, &notes);
                     crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, false, pso, notes);
                 }
                 if !back.is_empty() {
@@ -2477,13 +2857,22 @@ fn launch(list: *mut Header, launch: Launch) {
     match ok {
         Ok(()) => {
             DRAWN.fetch_add(1, Relaxed);
+            if indirect.is_some() {
+                INDIRECT_DRAWN.fetch_add(1, Relaxed);
+            }
         }
         Err(why) => {
             NOT_DRAWN.fetch_add(1, Relaxed);
-            let detail = if why == "the pipeline is not translated" && pso != 0 { pipeline(pso).err().unwrap_or_default() } else { why.to_string() };
+            let detail = if why == "the pipeline is not translated" && pso != 0 {
+                pipeline(pso).err().unwrap_or_default()
+            } else if why == "the indirect arguments could not be placed" {
+                format!("{why}: {}", INDIRECT_WHY.with(|w| w.borrow().clone()))
+            } else {
+                why.to_string()
+            };
             note_skip(&detail);
             let unbound = if why.ends_with("could not be resolved") { LAST_BIND_FAILURE.with(|l| l.borrow().clone()) } else { String::new() };
-            note_skipped(if mesh { "mesh draw" } else { "draw" }, pso, &d, &format!("{detail} {unbound}"));
+            note_skipped(kind, pso, &d, &format!("{detail} {unbound}"));
             if d.rtvs.iter().any(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n).is_some_and(|r| crate::present::is_shown(&r))) {
                 let detail = if pso == 0 { String::new() } else { pipeline(pso).err().unwrap_or_default() };
                 let detail = if why.ends_with("resource could not be resolved") { LAST_BIND_FAILURE.with(|f| f.borrow().clone()) } else { detail };
@@ -2537,12 +2926,12 @@ fn capture_note(kind: &str, pso: usize, d: &DrawState, notes: &str) {
         crate::framenotes::note(format!("{kind} pipeline {pso:#x} {}: {notes}", note_targets(kind, d)));
         let rtvs = d.rtvs.iter().filter_map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n));
         let dsv = d.dsv.and_then(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_DSV, n));
-        crate::probe::made(if kind == "dispatch" { None } else { Some(rtvs.chain(dsv)) }.into_iter().flatten());
+        crate::probe::made(if kind.ends_with("dispatch") { None } else { Some(rtvs.chain(dsv)) }.into_iter().flatten());
     }
     let Some(frame) = capture_frame() else { return };
     let targets: Vec<String> = d.rtvs.iter().filter_map(|n| crate::descriptors::view_resource_if_made(crate::descriptors::KIND_RTV, *n)).map(|r| format!("{:#x}", windows::core::Interface::as_raw(&r) as usize)).collect();
     let line = format!("{kind} pipeline {pso:#x} targets [{}]: {notes}
-", if kind == "dispatch" { String::new() } else { targets.join(", ") });
+", if kind.ends_with("dispatch") { String::new() } else { targets.join(", ") });
     let Some(dir) = std::env::var_os("LOCALAPPDATA").map(|d| std::path::PathBuf::from(d).join("Blackbebe").join("runs")) else { return };
     let _ = std::fs::create_dir_all(&dir);
     let path = dir.join(format!("capture-notes-{frame}.txt"));
@@ -2569,14 +2958,18 @@ fn note_targets(kind: &str, d: &DrawState) -> String {
 fn note_resource(r: usize) -> String {
     let st = unsafe { crate::resource::state(r as *mut Header) };
     match st.pc.lock().unwrap().as_ref() {
-        Some(p) => format!("{:#x}", windows::core::Interface::as_raw(p) as usize),
-        None => format!("console{r:#x} {}x{}x{} format {}", st.desc.width, st.desc.height, st.desc.depth_or_array_size, st.desc.format),
+        Some(p) => format!("{:#x} va {:#x}", windows::core::Interface::as_raw(p) as usize, st.va),
+        None => format!("console{r:#x} {}x{}x{} format {} va {:#x}", st.desc.width, st.desc.height, st.desc.depth_or_array_size, st.desc.format, st.va),
     }
 }
 
 fn note_table_uavs(d: &DrawState) -> String {
+    note_uavs_of(&d.compute_root)
+}
+
+fn note_uavs_of(root: &[RootArg]) -> String {
     let mut out: Vec<String> = Vec::new();
-    for arg in &d.compute_root {
+    for arg in root {
         let RootArg::Table(h) = arg else { continue };
         if *h == 0 {
             continue;
@@ -2599,9 +2992,204 @@ fn note_table_uavs(d: &DrawState) -> String {
 fn note_skipped(kind: &str, pso: usize, d: &DrawState, why: &str) {
     crate::probe::not_made();
     if crate::framenotes::on() {
-        let may = if kind == "dispatch" { format!(" may-write [{}]", note_table_uavs(d)) } else { String::new() };
+        let may = if kind.ends_with("dispatch") { format!(" may-write [{}]", note_table_uavs(d)) } else { format!(" may-write [{}]", note_uavs_of(&d.root)) };
         crate::framenotes::note(format!("skipped {kind} pipeline {pso:#x} {}{may}: {why}", note_targets(kind, d)));
     }
+}
+
+pub static INDIRECT_NOT_RUN: AtomicU64 = AtomicU64::new(0);
+pub static INDIRECT_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+pub static INDIRECT_EMPTY: AtomicU64 = AtomicU64::new(0);
+pub static INDIRECT_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+pub fn execute_indirect(list: *mut Header, sig: *mut Header, max: u32, args: *mut Header, args_offset: u64, count: *mut Header, count_offset: u64) {
+    let call = (|| -> Result<IndirectCall, String> {
+        if sig.is_null() || crate::object::kind_of(sig).map(|k| k.name) != Some("ID3D12CommandSignature") {
+            return Err("no command signature".into());
+        }
+        let st = unsafe { crate::signature::state(sig) };
+        let kind = crate::signature::indirect_kind(st.byte_stride, &st.arguments)?;
+        for (r, what) in [(args, "argument"), (count, "count")] {
+            if !r.is_null() && crate::object::kind_of(r).map(|k| k.name) != Some("ID3D12Resource") {
+                return Err(format!("the {what} buffer is not a resource"));
+            }
+        }
+        if args.is_null() {
+            return Err("no argument buffer".into());
+        }
+        Ok(IndirectCall { kind, stride: st.byte_stride, max, args, args_offset, count, count_offset })
+    })();
+    match call {
+        Ok(_) if max == 0 => {
+            INDIRECT_EMPTY.fetch_add(1, Relaxed);
+        }
+        Ok(c) if c.kind == crate::signature::IndirectKind::Dispatch => dispatch_as(list, DispatchHow::Indirect(c)),
+        Ok(_) if !indirect_draws_on() => execute_indirect_not_run(list, "an indirect draw (off by default since run 114's device loss; BLACKBEBE_INDIRECT_DRAWS=1)"),
+        Ok(c) => {
+            let _t = crate::timing::timed(crate::timing::DRAW);
+            launch(list, Launch::Indirect(c));
+        }
+        Err(why) => execute_indirect_not_run(list, &format!("ExecuteIndirect (up to {max} commands): {why}")),
+    }
+}
+
+fn indirect_draws_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("BLACKBEBE_INDIRECT_DRAWS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[derive(Clone, Copy)]
+pub struct IndirectCall {
+    pub kind: crate::signature::IndirectKind,
+    pub stride: u32,
+    pub max: u32,
+    pub args: *mut Header,
+    pub args_offset: u64,
+    pub count: *mut Header,
+    pub count_offset: u64,
+}
+
+#[derive(Clone)]
+pub struct IndirectSource {
+    pub resource: ID3D12Resource,
+    pub offset: u64,
+    pub transition: bool,
+    pub va: u64,
+    pub from: &'static str,
+}
+
+pub struct IndirectPlan {
+    pub signature: ID3D12CommandSignature,
+    pub max: u32,
+    pub args: IndirectSource,
+    pub count: Option<IndirectSource>,
+}
+
+impl IndirectPlan {
+    fn describe(&self) -> String {
+        let count = match &self.count {
+            Some(c) => format!("count at title va {:#x} ({})", c.va, c.from),
+            None => "no count buffer".into(),
+        };
+        format!("args at title va {:#x} ({}), {count}, up to {} commands", self.args.va, self.args.from, self.max)
+    }
+}
+
+pub fn pc_command_signature(dev: &ID3D12Device, kind: crate::signature::IndirectKind, stride: u32) -> Result<ID3D12CommandSignature, String> {
+    static MADE: Mutex<Option<HashMap<(crate::signature::IndirectKind, u32, usize), ID3D12CommandSignature>>> = Mutex::new(None);
+    let key = (kind, stride, dev.as_raw() as usize);
+    let mut g = MADE.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(s) = m.get(&key) {
+        return Ok(s.clone());
+    }
+    let arg = D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind.pc_type() as i32), ..Default::default() };
+    let desc = D3D12_COMMAND_SIGNATURE_DESC { ByteStride: stride, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0 };
+    let mut s: Option<ID3D12CommandSignature> = None;
+    unsafe { dev.CreateCommandSignature(&desc, None, &mut s) }.map_err(|e| format!("the PC refused a {kind:?} command signature of stride {stride}: {e}"))?;
+    let s = s.ok_or("no command signature")?;
+    m.insert(key, s.clone());
+    Ok(s)
+}
+
+pub unsafe fn record_indirect(l: &ID3D12GraphicsCommandList, plan: &IndirectPlan, read: D3D12_RESOURCE_STATES) {
+    let (to, back) = plan.transitions(read);
+    unsafe {
+        if !to.is_empty() {
+            l.ResourceBarrier(&to);
+        }
+        plan.call(l);
+        if !back.is_empty() {
+            l.ResourceBarrier(&back);
+        }
+    }
+}
+
+impl IndirectPlan {
+    pub fn transitions(&self, read: D3D12_RESOURCE_STATES) -> (Vec<D3D12_RESOURCE_BARRIER>, Vec<D3D12_RESOURCE_BARRIER>) {
+        let mut moved: Vec<&ID3D12Resource> = Vec::new();
+        for src in std::iter::once(&self.args).chain(self.count.as_ref()) {
+            if src.transition && !moved.iter().any(|r| r.as_raw() == src.resource.as_raw()) {
+                moved.push(&src.resource);
+            }
+        }
+        let to = moved.iter().map(|r| crate::present::barrier(r, D3D12_RESOURCE_STATE_COMMON, read)).collect();
+        let back = moved.iter().map(|r| crate::present::barrier(r, read, D3D12_RESOURCE_STATE_COMMON)).collect();
+        (to, back)
+    }
+
+    pub unsafe fn call(&self, l: &ID3D12GraphicsCommandList) {
+        unsafe { l.ExecuteIndirect(&self.signature, self.max, &self.args.resource, self.args.offset, self.count.as_ref().map(|c| &c.resource), self.count.as_ref().map_or(0, |c| c.offset)) };
+    }
+}
+
+fn indirect_source(pc: &Pc, list: &crate::list::State, obj: *mut Header, offset: u64, bytes: u64) -> Result<IndirectSource, String> {
+    let st = unsafe { crate::resource::state(obj) };
+    if st.desc.dimension != crate::resource::DIMENSION_BUFFER {
+        return Err("an indirect argument or count buffer that is not a buffer".into());
+    }
+    if offset % 4 != 0 {
+        return Err(format!("an indirect buffer offset of {offset} (D3D12: a multiple of 4)"));
+    }
+    if offset.saturating_add(bytes) > st.desc.width {
+        return Err(format!("indirect bytes {offset}..{} past the end of a {}-byte buffer", offset.saturating_add(bytes), st.desc.width));
+    }
+    let va = st.va + offset;
+    let candidates = std::iter::once((obj, st.va, st.desc.width)).chain(crate::resource::buffer_objects_containing(va));
+    for (r, start, width) in candidates {
+        if !is_gpu_written(r) {
+            continue;
+        }
+        if va + bytes > start + width {
+            return Err(format!("indirect bytes at {va:#x} run past the end of the GPU-written buffer holding them"));
+        }
+        let resource = unsafe { crate::resource::pc_resource(r) }.ok_or("a GPU-written buffer with no PC resource")?;
+        return Ok(IndirectSource { resource, offset: va - start, transition: true, va, from: "GPU-written buffer" });
+    }
+    let at = pc.upload_for(list, va, bytes).ok_or("indirect arguments too big for the ring")?;
+    Ok(IndirectSource { resource: pc.ring.clone(), offset: at, transition: false, va, from: "title memory via the ring" })
+}
+
+fn indirect_plan(pc: &Pc, list: &crate::list::State, call: &IndirectCall) -> Result<IndirectPlan, String> {
+    let device = crate::device::device().ok_or("no device")?;
+    let dev = unsafe { &crate::device::state(device).pc };
+    let signature = pc_command_signature(dev, call.kind, call.stride)?;
+    let arg = call.kind.arg_bytes() as u64;
+    let stride = call.stride as u64;
+    let mut max = call.max;
+    if !call.count.is_null() {
+        let width = unsafe { crate::resource::state(call.args) }.desc.width;
+        let fit = width.saturating_sub(call.args_offset).checked_sub(arg).map_or(0, |b| b / stride + 1);
+        max = max.min(fit.min(u32::MAX as u64) as u32);
+        if max == 0 {
+            return Err("the argument buffer holds no whole command".into());
+        }
+    }
+    let bytes = (max as u64 - 1) * stride + arg;
+    let args = indirect_source(pc, list, call.args, call.args_offset, bytes)?;
+    let count = if call.count.is_null() { None } else { Some(indirect_source(pc, list, call.count, call.count_offset, 4)?) };
+    Ok(IndirectPlan { signature, max, args, count })
+}
+
+pub fn execute_indirect_not_run(list: *mut Header, why: &str) {
+    let n = INDIRECT_NOT_RUN.fetch_add(1, Relaxed);
+    if n % 100_000 == 0 {
+        crate::warn(format_args!("ExecuteIndirect not carried out: {} calls so far (latest: {why}); {} indirect dispatches made", n + 1, INDIRECT_DISPATCHED.load(Relaxed)));
+    }
+    if !crate::framenotes::on() {
+        return;
+    }
+    let s = unsafe { crate::list::state(list) };
+    let (pso, d) = {
+        let r = s.rec.lock().unwrap();
+        (r.pso, r.draw.clone())
+    };
+    let compute = pso != 0 && unsafe { crate::pso::state(pso as *const Header) }.compute;
+    let kind = if compute { "dispatch" } else { "draw" };
+    crate::probe::not_made();
+    let may = note_uavs_of(if compute { &d.compute_root } else { &d.root });
+    let targets = if compute { "targets []".to_string() } else { note_targets(kind, &d) };
+    crate::framenotes::note(format!("skipped {kind} pipeline {pso:#x} {targets} may-write [{may}]: {why}"));
 }
 
 static SKIPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
@@ -2689,7 +3277,10 @@ fn null_views_on(t: &Translation) -> bool {
     static MODE: OnceLock<Option<bool>> = OnceLock::new();
     match *MODE.get_or_init(|| std::env::var("BLACKBEBE_NULL_VIEWS").ok().map(|v| v.trim() != "0")) {
         Some(on) => on,
-        None => t.stage != translate::Stage::Compute,
+        None => {
+            let _ = t;
+            true
+        }
     }
 }
 
@@ -2954,6 +3545,15 @@ fn wave2d_held(hlsl: &str, hash: u64, numthreads: [u32; 3]) -> bool {
 
 fn finish_compute(t: Translation, hash: u64, numthreads: [u32; 3]) -> Result<ComputePipeline, String> {
     let hlsl = t.hlsl(0);
+    {
+        static LIST: OnceLock<Vec<u64>> = OnceLock::new();
+        if LIST.get_or_init(|| std::env::var("BLACKBEBE_REFUSE_COMPUTE").ok().map(|v| v.split(',').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()).unwrap_or_default()).contains(&hash) {
+            return Err("refused by BLACKBEBE_REFUSE_COMPUTE (a diagnostic)".into());
+        }
+    }
+    if hash == 0x3e0f_bc97_2544_c3f2 && !std::env::var_os("BLACKBEBE_ALLOW_011994").is_some_and(|v| v == "1") {
+        return Err("corpus 011994 (volumetric fog composite): its half-res transmittance and inscatter inputs are written by nothing on the PC, so it blacks out the frame (runs 98-109); refused until their writer runs".into());
+    }
     if wave2d_held(&hlsl, hash, numthreads) {
         return Err("a wave-level compute shader of a 2D group, held back by BLACKBEBE_WAVE2D_ONLY (it wrote nothing on this card before the lane-order change)".into());
     }
@@ -2965,10 +3565,22 @@ pub static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 pub static NOT_DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
 pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
+    dispatch_as(list, DispatchHow::Direct(x, y, z));
+}
+
+enum DispatchHow {
+    Direct(u32, u32, u32),
+    Indirect(IndirectCall),
+}
+
+pub const INDIRECT_DISPATCH_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0);
+
+fn dispatch_as(list: *mut Header, how: DispatchHow) {
     let _t = crate::timing::timed(crate::timing::DISPATCH);
     if std::env::var_os("BLACKBEBE_NO_DISPATCH").is_some() {
         return;
     }
+    let kind = if matches!(how, DispatchHow::Indirect(_)) { "indirect dispatch" } else { "dispatch" };
     let s = unsafe { crate::list::state(list) };
     let (pso, d) = {
         let r = s.rec.lock().unwrap();
@@ -2979,8 +3591,10 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
             return Err("no pipeline or compute root signature set".into());
         }
         let p = compute_pipeline(pso)?;
-        if x > 65_535 || y > 65_535 || z > 65_535 {
-            return Err(format!("a dispatch of {x} x {y} x {z} thread groups (the PC takes 65,535 per dimension)"));
+        if let DispatchHow::Direct(x, y, z) = how {
+            if x > 65_535 || y > 65_535 || z > 65_535 {
+                return Err(format!("a dispatch of {x} x {y} x {z} thread groups (the PC takes 65,535 per dimension)"));
+            }
         }
         let pc = pc().ok_or("no PC heaps")?;
         let mut view = d.clone();
@@ -2994,16 +3608,32 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
             let fresh = ours && { let mut g = SEEN.lock().unwrap(); let f = g.len() < 12 && !g.contains(&last); if f { g.push(last); } f };
             if fresh {
                 let layout = user_layout(&unsafe { crate::rootsig::state(view.root_signature as *const Header) }.blob);
-                crate::warn(format_args!("user data of compute pipeline {pso:#x} ({x} {y} {z} groups): {:x?}; root layout (type, dwords, first) {layout:?}; root args {:x?}", user, view.root));
+                let groups = match how {
+                    DispatchHow::Direct(x, y, z) => format!("{x} {y} {z} groups"),
+                    DispatchHow::Indirect(_) => "indirect".into(),
+                };
+                crate::warn(format_args!("user data of compute pipeline {pso:#x} ({groups}): {:x?}; root layout (type, dwords, first) {layout:?}; root args {:x?}", user, view.root));
             }
         }
         UAVS.with(|u| u.borrow_mut().clear());
-        let c = constants(pc, &p.t, &view, &user, 0, s).ok_or("a compute resource could not be resolved")?;
+        let c = constants(pc, &p.t, &view, &user, 0, 0, s).ok_or("a compute resource could not be resolved")?;
         let mut uavs: Vec<ID3D12Resource> = UAVS.with(|u| std::mem::take(&mut *u.borrow_mut()));
         let mut seen = std::collections::HashSet::new();
         uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));
         let root = compute_root().ok_or("no compute root signature")?;
         let pc_pso = ComputePipeline::ready(&p)?;
+        let plan = match &how {
+            DispatchHow::Direct(..) => None,
+            DispatchHow::Indirect(call) => {
+                let plan = indirect_plan(pc, s, call)?;
+                for src in std::iter::once(&plan.args).chain(plan.count.as_ref()) {
+                    if src.transition && uavs.iter().any(|u| u.as_raw() == src.resource.as_raw()) {
+                        return Err("an indirect dispatch's argument or count buffer is one it writes".into());
+                    }
+                }
+                Some(plan)
+            }
+        };
         crate::list::with_current(s, |l| {
             unsafe {
                 l.SetDescriptorHeaps(&[Some(pc.views.clone()), Some(pc.samplers.clone())]);
@@ -3015,10 +3645,22 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
                 if !to.is_empty() {
                     l.ResourceBarrier(&to);
                 }
-                l.Dispatch(x, y, z);
-                let notes = take_bind_notes();
-                capture_note("dispatch", pso, &d, &notes);
+                let mut notes = take_bind_notes();
+                match (&how, &plan) {
+                    (DispatchHow::Indirect(_), Some(plan)) => {
+                        record_indirect(l, plan, INDIRECT_DISPATCH_READ);
+                        notes = format!("{}; {notes}", plan.describe());
+                    }
+                    (DispatchHow::Direct(x, y, z), _) => l.Dispatch(*x, *y, *z),
+                    _ => unreachable!(),
+                }
+                capture_note(kind, pso, &d, &notes);
                 crate::diagnose::piece_record(windows::core::Interface::as_raw(l) as usize, true, pso, notes);
+                if let (DispatchHow::Indirect(_), Some(plan)) = (&how, &plan) {
+                    let piece = windows::core::Interface::as_raw(l) as usize;
+                    crate::sched::piece_last_indirect(piece);
+                    crate::sched::piece_last_args(piece, &plan.args.resource, plan.args.offset, plan.args.va, plan.args.transition);
+                }
                 if !back.is_empty() {
                     l.ResourceBarrier(&back);
                 }
@@ -3029,17 +3671,20 @@ pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
     match ok {
         Ok(()) => {
             DISPATCHED.fetch_add(1, Relaxed);
+            if matches!(how, DispatchHow::Indirect(_)) {
+                INDIRECT_DISPATCHED.fetch_add(1, Relaxed);
+            }
         }
         Err(why) => {
             NOT_DISPATCHED.fetch_add(1, Relaxed);
-            note_skip(&format!("dispatch: {why}"));
+            note_skip(&format!("{kind}: {why}"));
             let unbound = if why.ends_with("could not be resolved") { LAST_BIND_FAILURE.with(|l| l.borrow().clone()) } else { String::new() };
-            note_skipped("dispatch", pso, &d, &format!("{why} {unbound}"));
+            note_skipped(kind, pso, &d, &format!("{why} {unbound}"));
             static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
             let mut said = SAID.lock().unwrap();
             if said.len() < 10 && !said.contains(&why) {
                 said.push(why.clone());
-                crate::warn(format_args!("a dispatch is not run: {why}"));
+                crate::warn(format_args!("a{} {kind} is not run: {why}", if kind == "dispatch" { "" } else { "n" }));
             }
             drop(said);
             static BY_MODULE: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
@@ -3796,6 +4441,22 @@ static FILLED_TIMES: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
 pub static XG_FILLS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(clippy::too_many_arguments)]
+unsafe fn detile_subresource(computer: &crate::xg::Computer, desc: &crate::resource::ResourceDesc, mips: u32, sub: u32, rows: u32, row_bytes: u64, pitch: u32, size: u64, tiled: *const u8, dst: *mut u8) -> crate::HRESULT {
+    let mips = mips.max(1);
+    match detiler_for(computer, desc, sub, sub % mips, sub / mips, rows, row_bytes, pitch, size) {
+        Some(d) => {
+            DETILED.fetch_add(1, Relaxed);
+            unsafe { d.copy(tiled, dst, pitch as u64) };
+            0
+        }
+        None => {
+            XG_FILLS.fetch_add(1, Relaxed);
+            unsafe { computer.copy_from(dst, sub, tiled, pitch, pitch * rows.max(1)) }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn detiler_for(computer: &crate::xg::Computer, desc: &crate::resource::ResourceDesc, sub: u32, mip: u32, slice: u32, rows: u32, row_bytes: u64, pitch: u32, size: u64) -> Option<Arc<Detiler>> {
     static CACHE: Mutex<Option<HashMap<[u64; 9], Option<Arc<Detiler>>>>> = Mutex::new(None);
     let key = [desc.width, desc.height as u64, desc.depth_or_array_size as u64, desc.mip_levels as u64, desc.format as u64, desc.flags as u64, desc.layout as u64, sub as u64, pitch as u64];
@@ -3887,8 +4548,9 @@ fn detiler_for(computer: &crate::xg::Computer, desc: &crate::resource::ResourceD
 
 fn table_slot(d: &DrawState, user: u8, offset: u32) -> Result<u64, String> {
     let rs = unsafe { crate::rootsig::state(d.root_signature as *const Header) };
-    let layout = user_layout(&rs.blob);
-    let (views, samplers) = heap_slots(&rs.blob);
+    let parsed = layout_of(rs);
+    let layout = &parsed.layout;
+    let (views, samplers) = parsed.heaps;
     for (slot, base, what) in [(views, d.view_heap, "CBV/SRV/UAV"), (samplers, d.sampler_heap, "sampler")] {
         if slot == Some(user as u32) {
             return if base == 0 { Err(format!("no {what} descriptor heap set for a shader that indexes it")) } else { Ok(base + offset as u64) };
@@ -3998,6 +4660,68 @@ mod depth_tests {
 }
 
 #[cfg(test)]
+mod memo_tests {
+    #[test]
+    fn slots_alive_until_half_a_lap() {
+        let (ring, views) = (super::RING, super::views() - 16);
+        assert!(super::memo_slots_alive(1000, 1000, 5, 5));
+        assert!(super::memo_slots_alive(1000 + ring / 2 - 1, 1000, 5 + views / 2 - 1, 5));
+        assert!(!super::memo_slots_alive(1000 + ring / 2, 1000, 5, 5));
+        assert!(!super::memo_slots_alive(1000, 1000, 5 + views / 2, 5));
+        assert!(super::memo_slots_alive(0, 0, 3, u32::MAX - 2));
+        assert!(!super::memo_slots_alive(0, 0, views / 2, u32::MAX));
+    }
+}
+
+#[cfg(test)]
+mod blend_tests {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    #[test]
+    fn blend_words_decode_to_what_the_kit_serialized() {
+        let packet = |word: u32| -> Vec<u8> {
+            let mut w = vec![0u32; 97];
+            w[60] = u32::MAX;
+            w[86] = u32::MAX;
+            for k in 0..8 {
+                w[52 + k] = word;
+            }
+            w.iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+        let rt = |word: u32| super::decode_blend(&packet(word)).map(|d| d.RenderTarget[0]);
+        let rows: [(u32, i32, i32, i32, i32, i32, i32); 14] = [
+            (0xe0010f01, 2, 16, 1, 2, 1, 1),
+            (0xe0011001, 2, 17, 1, 2, 1, 1),
+            (0xe0011101, 2, 18, 1, 2, 1, 1),
+            (0xe0011201, 2, 19, 1, 2, 1, 1),
+            (0xe0010d01, 2, 14, 1, 2, 1, 1),
+            (0xe0010e01, 2, 15, 1, 2, 1, 1),
+            (0xe0010a01, 2, 11, 1, 2, 1, 1),
+            (0xe001000f, 16, 1, 1, 2, 1, 1),
+            (0xe0110001, 2, 1, 1, 18, 1, 1),
+            (0xf1010001, 2, 1, 1, 2, 18, 1),
+            (0xe1010121, 2, 2, 2, 2, 2, 1),
+            (0xe1010181, 2, 2, 3, 2, 2, 1),
+            (0xe1010141, 2, 2, 4, 2, 2, 1),
+            (0xe1610101, 2, 2, 1, 2, 2, 5),
+        ];
+        for (word, s, d, o, sa, da, oa) in rows {
+            let r = rt(word).unwrap_or_else(|e| panic!("{word:#x}: {e}"));
+            assert!(r.BlendEnable.as_bool(), "{word:#x}");
+            assert_eq!((r.SrcBlend.0, r.DestBlend.0, r.BlendOp.0, r.SrcBlendAlpha.0, r.DestBlendAlpha.0, r.BlendOpAlpha.0), (s, d, o, sa, da, oa), "{word:#x}");
+        }
+        assert!(!rt(0x80000000).unwrap().BlendEnable.as_bool());
+        let d = super::decode_blend(&packet(0xf1010f01)).unwrap();
+        assert!(super::dual_source(&d) && d.RenderTarget[0].DestBlend.0 == 16 && d.RenderTarget[0].DestBlendAlpha.0 == 18);
+        assert!(d.RenderTarget[1..].iter().all(|r| !r.BlendEnable.as_bool()));
+        let d = super::decode_blend(&packet(0xe5010504)).unwrap();
+        assert!(!super::dual_source(&d) && d.RenderTarget.iter().all(|r| r.BlendEnable.as_bool() && r.SrcBlend.0 == 5 && r.DestBlend.0 == 6));
+        assert!(rt(0xe0010b01).is_err() && rt(0xe0010c01).is_err() && rt(0xe0011301).is_err());
+        let _ = D3D12_BLEND_SRC1_COLOR;
+    }
+}
+
+#[cfg(test)]
 mod copy_format_tests {
     use super::copy_formats;
 
@@ -4063,6 +4787,128 @@ mod detiler_tests {
         assert!(detiled > 40, "only {detiled} subresources detiled");
         println!("{detiled} subresources detiled, every one equal to XG");
     }
+
+    #[test]
+    fn console_textures_come_back_whole_through_the_fill_path() {
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        if crate::xg::Computer::new(&ResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, ..Default::default() }).is_none() {
+            println!("skipped: no XG");
+            return;
+        }
+        let (dev, queue) = unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+                println!("skipped: no device");
+                return;
+            }
+            let dev = dev.unwrap();
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            (dev, queue)
+        };
+        let shapes: &[(u64, u32, u16, u16, u32)] = &[
+            (512, 256, 1, 7, 98),
+            (512, 512, 1, 8, 83),
+            (512, 256, 1, 7, 71),
+            (64, 1024, 1, 5, 71),
+            (64, 1024, 1, 5, 72),
+            (1024, 1024, 1, 11, 71),
+            (256, 256, 64, 9, 83),
+            (256, 256, 64, 9, 71),
+            (512, 512, 32, 10, 98),
+            (128, 256, 8, 1, 29),
+            (1536, 1748, 1, 1, 56),
+            (64, 64, 32, 1, 56),
+            (512, 1056, 1, 1, 95),
+            (384, 384, 1, 5, 10),
+            (4, 4, 1, 1, 71),
+            (130, 66, 1, 0, 98),
+        ];
+        let mut checked = 0u32;
+        for &(w, h, a, mips, f) in shapes {
+            let desc = ResourceDesc { dimension: 3, alignment: 0, width: w, height: h, depth_or_array_size: a, mip_levels: mips, format: f, sample_count: 1, sample_quality: 0, layout: 0, flags: 0x300000 };
+            let size = crate::xg::layout(&desc).expect("XG layout").size;
+            let c = crate::xg::Computer::new(&desc).expect("XG computer");
+            let pd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: w, Height: h, DepthOrArraySize: a, MipLevels: mips, Format: DXGI_FORMAT(f as i32), SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+            unsafe {
+                let mut tex: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &pd, D3D12_RESOURCE_STATE_COMMON, None, &mut tex).unwrap();
+                let tex = tex.unwrap();
+                let pd = tex.GetDesc();
+                let pc_mips = pd.MipLevels.max(1) as u32;
+                let subs = pc_mips * a as u32;
+                let mut fps = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs as usize];
+                let mut rows = vec![0u32; subs as usize];
+                let mut row_bytes = vec![0u64; subs as usize];
+                let mut total = 0u64;
+                dev.GetCopyableFootprints(&pd, 0, subs, 0, Some(fps.as_mut_ptr()), Some(rows.as_mut_ptr()), Some(row_bytes.as_mut_ptr()), Some(&mut total));
+                let mut source = vec![0u8; total as usize];
+                let mut x = 0x9E37_79B9_7F4A_7C15u64 ^ (w << 20) ^ ((h as u64) << 4) ^ f as u64;
+                for b in source.iter_mut() {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    *b = x as u8;
+                }
+                let mut tiled = vec![0u8; size as usize];
+                for sub in 0..subs {
+                    let fp = fps[sub as usize];
+                    let p = fp.Footprint.RowPitch;
+                    assert_eq!(c.copy_into(tiled.as_mut_ptr(), sub, source.as_ptr().add(fp.Offset as usize), p, p * rows[sub as usize].max(1)), 0, "{w}x{h}x{a} format {f}: XG lays out subresource {sub}");
+                }
+                let buffer = |heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES| {
+                    let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+                    let mut r: Option<ID3D12Resource> = None;
+                    dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, state, None, &mut r).unwrap();
+                    r.unwrap()
+                };
+                let up = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                let mut map = std::ptr::null_mut();
+                up.Map(0, None, Some(&mut map)).unwrap();
+                for sub in 0..subs {
+                    let fp = fps[sub as usize];
+                    let hr = super::detile_subresource(&c, &desc, pc_mips, sub, rows[sub as usize], row_bytes[sub as usize], fp.Footprint.RowPitch, size, tiled.as_ptr(), (map as *mut u8).add(fp.Offset as usize));
+                    assert_eq!(hr, 0, "{w}x{h}x{a} format {f}: subresource {sub} detiled");
+                }
+                up.Unmap(0, None);
+                let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let at = |r: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub } };
+                let placed = |r: &ID3D12Resource, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+                list.ResourceBarrier(&[crate::present::barrier(&tex, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                for sub in 0..subs {
+                    list.CopyTextureRegion(&at(&tex, sub), 0, 0, 0, &placed(&up, fps[sub as usize]), None);
+                }
+                list.ResourceBarrier(&[crate::present::barrier(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                for sub in 0..subs {
+                    list.CopyTextureRegion(&placed(&back, fps[sub as usize]), 0, 0, 0, &at(&tex, sub), None);
+                }
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                queue.Signal(&fence, 1).unwrap();
+                fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                let mut map = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut map)).unwrap();
+                let got = std::slice::from_raw_parts(map as *const u8, total as usize);
+                for sub in 0..subs {
+                    let fp = fps[sub as usize];
+                    for y in 0..rows[sub as usize] as usize {
+                        let r = fp.Offset as usize + y * fp.Footprint.RowPitch as usize;
+                        let r = r..r + row_bytes[sub as usize] as usize;
+                        assert!(got[r.clone()] == source[r], "{w}x{h}x{a} mips {mips} format {f}: subresource {sub} (mip {}, slice {}) row {y} differs from the console texture's", sub % pc_mips, sub / pc_mips);
+                    }
+                    checked += 1;
+                }
+                back.Unmap(0, None);
+                println!("{w}x{h}x{a} mips {mips} (PC {pc_mips}) format {f}: {subs} subresources, {size} console bytes, every row back as the console texture held it");
+            }
+        }
+        println!("{checked} subresources checked");
+    }
 }
 
 #[cfg(test)]
@@ -4113,5 +4959,260 @@ mod view_range_tests {
             assert!(view_range_at(at, 64, 1000, false).unwrap_err().contains("multiple of 16"), "{at}");
         }
         assert!(view_range_at(u64::MAX - 3, 64, 1000, true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod topology_tests {
+    use crate::pso::serialized_topology_type;
+
+    fn probe(name: &str) -> Option<Vec<u8>> {
+        std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/pso_probe/out_h42").join(name)).ok()
+    }
+
+    #[test]
+    fn the_kit_serializer_keeps_the_topology_type_in_the_pipeline_metadata() {
+        for pair in ["a", "b"] {
+            let Some(triangle) = probe(&format!("{pair}_t3_packet.bin")) else { return };
+            let base = probe(&format!("{pair}_t3_meta.bin")).unwrap();
+            for t in [1u32, 2, 3, 4, 19, 32] {
+                let meta = probe(&format!("{pair}_t{t}_meta.bin")).unwrap();
+                assert_eq!(serialized_topology_type(&meta), Some(t), "pair {pair} type {t}");
+                assert_eq!(probe(&format!("{pair}_t{t}_packet.bin")).unwrap(), triangle, "pair {pair} type {t}: the packet does not change with the type");
+                let differing: Vec<usize> = (0..meta.len()).filter(|i| meta[*i] != base[*i]).collect();
+                assert!(meta.len() == base.len() && differing.iter().all(|i| *i < 4 || *i == 38), "pair {pair} type {t}: bytes {differing:?}");
+            }
+        }
+        assert_eq!(serialized_topology_type(&[0u8; 40]), None);
+    }
+
+    #[test]
+    fn the_title_pipelines_read_as_triangle_and_rect() {
+        let dir = match std::env::var_os("BLACKBEBE_CORPUS") {
+            Some(d) => std::path::PathBuf::from(d),
+            None => std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runs/corpus"),
+        };
+        let read = |n: &str| std::fs::read(dir.join(format!("{n}_sg_meta.bin"))).ok();
+        let Some(scene) = read("017676") else {
+            println!("skipped: no corpus at {}", dir.display());
+            return;
+        };
+        assert_eq!(serialized_topology_type(&scene), Some(3));
+        assert_eq!(serialized_topology_type(&read("017685").unwrap()), Some(3));
+        assert_eq!(serialized_topology_type(&read("027256").unwrap()), Some(3));
+        assert_eq!(serialized_topology_type(&read("000085").unwrap()), Some(crate::pso::TOPOLOGY_TYPE_RECT));
+        if std::env::var_os("BLACKBEBE_CORPUS_TALLY").is_some() {
+            let mut tally = std::collections::BTreeMap::new();
+            for e in std::fs::read_dir(&dir).unwrap().flatten() {
+                if e.file_name().to_string_lossy().ends_with("_sg_meta.bin") {
+                    *tally.entry(serialized_topology_type(&std::fs::read(e.path()).unwrap())).or_insert(0u32) += 1;
+                }
+            }
+            println!("the title's graphics pipelines by primitive topology type: {tally:?}");
+            assert!(tally.keys().all(|k| matches!(k, Some(3) | Some(19))), "{tally:?}");
+        }
+    }
+
+    #[test]
+    fn mismatches_and_unwritten_topologies_are_named() {
+        use super::{topology_mismatch, unwritten_topology};
+        assert_eq!(topology_mismatch(Some(3), 4), None);
+        assert_eq!(topology_mismatch(Some(3), 5), None);
+        assert_eq!(topology_mismatch(Some(19), 17), None);
+        assert_eq!(topology_mismatch(None, 17), None);
+        assert!(topology_mismatch(Some(19), 4).unwrap().contains("type 19 drawn with list topology 4"));
+        assert!(topology_mismatch(Some(3), 17).is_some());
+        assert!(topology_mismatch(Some(32), 4).is_some());
+        assert_eq!(topology_mismatch(Some(32), 19), None);
+        for t in [1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 17, 33] {
+            assert!(unwritten_topology(t).is_none(), "topology {t}");
+        }
+        assert!(unwritten_topology(18).unwrap().contains("line loop"));
+        assert!(unwritten_topology(19).unwrap().contains("quad list"));
+        assert!(unwritten_topology(20).unwrap().contains("quad strip"));
+    }
+}
+
+#[cfg(test)]
+mod rect_tests {
+    use windows::Win32::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    const W: u32 = 64;
+    const H: u32 = 48;
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct Rig {
+        dev: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        root: ID3D12RootSignature,
+    }
+
+    fn rig() -> Option<Rig> {
+        crate::dxc::WAIT_FULLY.with(|w| w.set(true));
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+                println!("skipped: no device");
+                return None;
+            }
+            let dev = dev?;
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).ok()?;
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1::default() } };
+            let mut blob = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).ok()?;
+            let blob = blob?;
+            let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).ok()?;
+            Some(Rig { dev, queue, root })
+        }
+    }
+
+    const PS: &str = "float4 main(float4 pos : SV_Position, float4 a0 : A0, nointerpolation float4 f0 : F0) : SV_Target { return float4(a0.xyz, f0.x); }\n";
+
+    fn draw(rig: &Rig, vs: &str, rect: bool, topology: D3D_PRIMITIVE_TOPOLOGY, count: u32, start: u32) -> Vec<[f32; 4]> {
+        let vs = crate::dxc::compile(vs, "vs_6_6").expect("the vertex shader compiles");
+        let ps = crate::dxc::compile(PS, "ps_6_6").expect("the pixel shader compiles");
+        let gs = if rect { crate::dxc::compile(&super::rect_gs_source(1), "gs_6_6").expect("the rect list geometry shader compiles") } else { Vec::new() };
+        let code = |b: &Vec<u8>| if b.is_empty() { D3D12_SHADER_BYTECODE::default() } else { D3D12_SHADER_BYTECODE { pShaderBytecode: b.as_ptr() as *const _, BytecodeLength: b.len() } };
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xF;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(rig.root.clone())),
+            VS: code(&vs),
+            GS: code(&gs),
+            PS: code(&ps),
+            BlendState: blend,
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC { FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE, DepthClipEnable: true.into(), ..Default::default() },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: formats,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        unsafe {
+            let pso: windows::core::Result<ID3D12PipelineState> = rig.dev.CreateGraphicsPipelineState(&desc);
+            drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
+            let pso = pso.expect("the PC makes the pipeline");
+            let td = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: W as u64, Height: H, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32G32B32A32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default() };
+            let mut target: Option<ID3D12Resource> = None;
+            rig.dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target).unwrap();
+            let target = target.unwrap();
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0u64;
+            rig.dev.GetCopyableFootprints(&td, 0, 1, 0, Some(&mut fp), None, None, Some(&mut total));
+            let bd = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut back: Option<ID3D12Resource> = None;
+            rig.dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back).unwrap();
+            let back = back.unwrap();
+            let heap: ID3D12DescriptorHeap = rig.dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() }).unwrap();
+            let rtv = heap.GetCPUDescriptorHandleForHeapStart();
+            rig.dev.CreateRenderTargetView(&target, None, rtv);
+            let alloc: ID3D12CommandAllocator = rig.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = rig.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            list.SetGraphicsRootSignature(&rig.root);
+            list.SetPipelineState(&pso);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+            list.RSSetViewports(&[D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: W as f32, Height: H as f32, MinDepth: 0.0, MaxDepth: 1.0 }]);
+            list.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: 0, top: 0, right: W as i32, bottom: H as i32 }]);
+            list.IASetPrimitiveTopology(topology);
+            list.DrawInstanced(count, 1, start, 0);
+            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(&target), Subresource: 0, StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET, StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE }) },
+            }]);
+            let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&target), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+            let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&back), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().expect("the list closes");
+            rig.queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = rig.dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            rig.queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let mut out = Vec::with_capacity((W * H) as usize);
+            for y in 0..H as usize {
+                let row = (p as *const u8).add(fp.Offset as usize + y * fp.Footprint.RowPitch as usize) as *const [f32; 4];
+                for x in 0..W as usize {
+                    out.push(row.add(x).read_unaligned());
+                }
+            }
+            back.Unmap(0, None);
+            out
+        }
+    }
+
+    fn vs(corners: &[[f32; 2]], scale: [f32; 2], offset: [f32; 2], w: f32, base: u32) -> String {
+        let list: Vec<String> = corners.iter().map(|c| format!("float2({:?}, {:?})", c[0], c[1])).collect();
+        format!(
+            "struct V {{ float4 pos : SV_Position; float4 a0 : A0; nointerpolation float4 f0 : F0; }};\n\
+             static const float2 P[{n}] = {{ {} }};\n\
+             V main(uint id : SV_VertexID) {{\n    float2 p = P[id + {base}u] * float2({:?}, {:?}) + float2({:?}, {:?});\n    V o;\n    o.pos = float4(p * {w:?}, 0.25 * {w:?}, {w:?});\n    o.a0 = float4(p.x, p.y, 2.0 * p.x + 3.0 * p.y + 1.0, 1.0);\n    o.f0 = float4(7.0, 7.0, 7.0, 7.0);\n    return o;\n}}\n",
+            list.join(", "),
+            scale[0],
+            scale[1],
+            offset[0],
+            offset[1],
+            n = corners.len()
+        )
+    }
+
+    fn check(name: &str, px: &[[f32; 4]], (x0, x1, y0, y1): (f32, f32, f32, f32)) {
+        let mut covered = 0;
+        for y in 0..H {
+            for x in 0..W {
+                let (nx, ny) = ((x as f32 + 0.5) / W as f32 * 2.0 - 1.0, 1.0 - (y as f32 + 0.5) / H as f32 * 2.0);
+                let p = px[(y * W + x) as usize];
+                let inside = nx > x0 && nx < x1 && ny > y0 && ny < y1;
+                assert_eq!(p[3] == 7.0, inside, "{name}: pixel ({x}, {y}) covered {} but inside {inside}", p[3] == 7.0);
+                if inside {
+                    covered += 1;
+                    let want = [nx, ny, 2.0 * nx + 3.0 * ny + 1.0];
+                    assert!((0..3).all(|k| (p[k] - want[k]).abs() < 1e-4), "{name}: pixel ({x}, {y}) carries {p:?}, wanted {want:?}");
+                }
+            }
+        }
+        assert!(covered > 0, "{name}: nothing covered");
+    }
+
+    #[test]
+    fn rect_lists_cover_their_whole_rectangle_in_every_vertex_order() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rig) = rig() else { return };
+        let full = [[-1.0f32, 1.0], [-1.0, -1.0], [1.0, -1.0]];
+        let inner = [[-0.5f32, 0.5], [-0.5, -0.25], [0.75, -0.25]];
+        for (set, corners, bounds) in [("full", full, (-1.0f32, 1.0f32, -1.0f32, 1.0f32)), ("inner", inner, (-0.5, 0.75, -0.25, 0.5))] {
+            for order in [[0usize, 1, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0], [1, 0, 2], [0, 2, 1]] {
+                let c: Vec<[f32; 2]> = order.iter().map(|k| corners[*k]).collect();
+                for w in [1.0f32, 2.0] {
+                    let px = draw(&rig, &vs(&c, [1.0, 1.0], [0.0, 0.0], w, 0), true, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3, 0);
+                    check(&format!("{set} order {order:?} w {w}"), &px, bounds);
+                }
+            }
+        }
+        let px = draw(&rig, &vs(&[[0.0, 0.0], [0.0, 1.0], [1.0, 1.0]], [2.0, -2.0], [-1.0, 1.0], 1.0, 0), true, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3, 0);
+        check("unit corners scaled", &px, (-1.0, 1.0, -1.0, 1.0));
+        let px = draw(&rig, &vs(&[[0.0, 0.0], [0.0, 2160.0], [3840.0, 2160.0]], [2.0 / 3840.0, -2.0 / 2160.0], [-1.0, 1.0], 1.0, 0), true, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3, 0);
+        check("pixel corners scaled", &px, (-1.0, 1.0, -1.0, 1.0));
+        let px = draw(&rig, &vs(&full, [1.0, 1.0], [0.0, 0.0], 1.0, 0), false, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, 3, 0);
+        assert_eq!(px.iter().filter(|p| p[3] == 7.0).count() as u32, W * H / 2);
+    }
+
+    #[test]
+    fn a_plain_draws_start_vertex_reaches_the_shader_only_through_the_base_vertex() {
+        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rig) = rig() else { return };
+        let buffer = [[1.0f32, 1.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.0, 2.0], [2.0, 0.0]];
+        let covered = |base: u32, start: u32| draw(&rig, &vs(&buffer, [2.0, -2.0], [-1.0, 1.0], 1.0, base), false, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, 3, start).iter().filter(|p| p[3] == 7.0).count() as u32;
+        assert_eq!(covered(0, 0), W * H / 2, "vertices 0-2: the half triangle");
+        assert_eq!(covered(0, 3), W * H / 2, "start 3 with no base vertex: SV_VertexID still counts from 0 (the bug of runs 83-87)");
+        assert_eq!(covered(3, 3), W * H, "start 3 handed over as the base vertex: the whole target");
     }
 }

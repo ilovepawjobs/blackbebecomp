@@ -5,6 +5,34 @@ const NULL_KINDS: u32 = 7;
 pub(super) const PAGE_SLOTS: u32 = 2048;
 const SAMPLER_RING_MIN: u32 = 256;
 const FILLS_PER_SYNC: usize = 64;
+const MAKES_PER_SYNC: usize = 16;
+const MAKE_MS: u128 = 4;
+const MAKE_BUDGET_SHARE: f64 = 0.85;
+
+pub(super) fn take_later(later: &mut std::collections::VecDeque<u32>, queued: &mut std::collections::HashSet<u32>, max: usize, mut room: impl FnMut() -> bool) -> Vec<u32> {
+    let mut out = Vec::new();
+    while out.len() < max && room() {
+        let Some(k) = later.pop_front() else { break };
+        queued.remove(&k);
+        out.push(k);
+    }
+    out
+}
+
+fn srv_null_kind(n: u64) -> u32 {
+    use crate::descriptors::*;
+    match view_desc(KIND_SRV, n).and_then(|(_, d)| d) {
+        Some(ViewDesc::Srv(d)) => match d.ViewDimension.0 {
+            2 => 1,
+            3 => 2,
+            5 => 4,
+            8 => 5,
+            9 => 6,
+            _ => 3,
+        },
+        _ => 3,
+    }
+}
 pub(super) const VIEWS_MAX: u32 = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,12 +189,94 @@ pub(super) fn null_index(m: &Layout, r: &Resource) -> Result<u32, String> {
     })
 }
 
+pub(super) const NOT_NULL: u8 = 0xFF;
+
+pub(super) enum Put<'a> {
+    Null(u32),
+    Copy(D3D12_CPU_DESCRIPTOR_HANDLE),
+    Srv(&'a ID3D12Resource, &'a D3D12_SHADER_RESOURCE_VIEW_DESC),
+}
+
+pub(super) fn put(dev: &ID3D12Device, dst: D3D12_CPU_DESCRIPTOR_HANDLE, held: &mut u8, v: Put) -> bool {
+    match v {
+        Put::Null(k) => {
+            if *held as u32 == k {
+                return false;
+            }
+            write_null(dev, dst, k);
+            *held = k as u8;
+        }
+        Put::Copy(src) => {
+            unsafe { dev.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+            *held = NOT_NULL;
+        }
+        Put::Srv(res, desc) => {
+            unsafe { dev.CreateShaderResourceView(res, Some(desc), dst) };
+            *held = NOT_NULL;
+        }
+    }
+    true
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub(super) struct SyncCost {
+    pub syncs: u64,
+    pub us: u64,
+    pub us_max: u64,
+    pub us_scan: u64,
+    pub written: u64,
+    pub null_kept: u64,
+    pub words_skipped: u64,
+    pub ring_frame_max: u32,
+}
+
+impl SyncCost {
+    pub fn line(&self, ring: u32) -> String {
+        let n = self.syncs.max(1) as f64;
+        let frames = if self.ring_frame_max > 0 { format!("{:.1}", ring as f64 / self.ring_frame_max as f64) } else { "-".into() };
+        format!(
+            "sync cost over the last {} syncs: {:.2} ms a sync (most {:.2} ms; the scan {:.2} ms), {:.0} slots written a sync, {:.0} null views already in place (no D3D12 call), {:.0} words entries not computed; per-frame ring views at most {} of a ring of {} ({frames} frames)",
+            self.syncs,
+            self.us as f64 / n / 1000.0,
+            self.us_max as f64 / 1000.0,
+            self.us_scan as f64 / n / 1000.0,
+            self.written as f64 / n,
+            self.null_kept as f64 / n,
+            self.words_skipped as f64 / n,
+            self.ring_frame_max,
+            ring
+        )
+    }
+}
+
+pub(super) fn pages_with_records(mem: &[u8]) -> u32 {
+    let slots = mem.len() / 32;
+    let mut pages = 0;
+    for first in (0..slots).step_by(PAGE_SLOTS as usize) {
+        let end = (first + PAGE_SLOTS as usize).min(slots);
+        if (first..end).any(|k| unsafe { (mem.as_ptr().add(k * 32) as *const u32).read_unaligned() } == crate::descriptors::MAGIC) {
+            pages += 1;
+        }
+    }
+    pages
+}
+
 #[derive(Default)]
 pub(super) struct SyncState {
+    held: Vec<u8>,
+    pub cost: SyncCost,
+    words_stale: bool,
+    last_ring: Option<u32>,
+    refused_page: Vec<bool>,
+    pub pages_refused_distinct: u32,
     views: Vec<[u64; 3]>,
     samplers: Vec<[u64; 2]>,
     frame: Option<u64>,
     unfilled: Vec<usize>,
+    unfilled_set: std::collections::HashSet<usize>,
+    later: std::collections::VecDeque<u32>,
+    later_set: std::collections::HashSet<u32>,
+    pub made_later: u64,
     pub cpu_buffers: u64,
     pub uav_textures: u64,
     pub other: u64,
@@ -203,7 +313,15 @@ pub(super) fn make_page_table(dev: &ID3D12Device, views: &ID3D12DescriptorHeap, 
         let h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.GetCPUDescriptorHandleForHeapStart().ptr + (m.page_table * view_size) as usize };
         dev.CreateShaderResourceView(&res, Some(&v), h);
         let words = make_words_table(dev, views, view_size, m);
-        Some(SyncState { page_of: vec![u32::MAX; pages as usize], page_table: Some((res, p as usize)), words, words_unknown: vec![false; m.pool_slots() as usize], ..Default::default() })
+        Some(SyncState {
+            page_of: vec![u32::MAX; pages as usize],
+            page_table: Some((res, p as usize)),
+            words,
+            words_unknown: vec![false; m.pool_slots() as usize],
+            held: vec![NOT_NULL; m.pool_slots() as usize],
+            refused_page: vec![false; pages as usize],
+            ..Default::default()
+        })
     }
 }
 
@@ -294,22 +412,51 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     }
     st.frame = Some(frame);
     st.syncs += 1;
+    let t_sync = std::time::Instant::now();
+    let ring_now = pc.next_view.load(Relaxed);
+    if let Some(was) = st.last_ring.replace(ring_now) {
+        st.cost.ring_frame_max = st.cost.ring_frame_max.max(ring_now.wrapping_sub(was));
+    }
     let Some(device) = crate::device::device() else { return };
     let dev = unsafe { &crate::device::state(device).pc };
     let heaps = crate::heap::HEAPS.lock().unwrap();
     let alive = |base: u64, bytes: usize| heaps.iter().any(|h| h.0 == base && h.1 >= bytes);
     let view_bytes = m.view_slots as usize * 32;
+    let mut record_pages = None;
     if alive(m.view_base, view_bytes) {
         let mem = unsafe { std::slice::from_raw_parts(m.view_base as *const u8, view_bytes) };
+        let t_scan = std::time::Instant::now();
         let mut cache = std::mem::take(&mut st.views);
         let changed = changed_slots::<3>(mem, 32, &mut cache);
         st.views = cache;
+        st.cost.us_scan += t_scan.elapsed().as_micros() as u64;
         st.changed += changed.len() as u64;
+        if st.syncs <= 3 || st.syncs.is_power_of_two() {
+            record_pages = Some(pages_with_records(mem));
+        }
         let start = unsafe { pc.views.GetCPUDescriptorHandleForHeapStart() }.ptr;
-        let write = |st: &mut SyncState, k: u32, base: u32| {
+        let write = |st: &mut SyncState, k: u32, base: u32, make: bool| {
+            let q = base + k % PAGE_SLOTS - m.pool_first;
             let dst = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + ((base + k % PAGE_SLOTS) * pc.view_size) as usize };
-            mirror_view(dev, m.view_base + k as u64 * 32, dst, st);
-            write_slot_words(st, base + k % PAGE_SLOTS - m.pool_first, m.view_base + k as u64 * 32);
+            let was = st.held.get(q as usize).copied().unwrap_or(NOT_NULL);
+            let (later, held, called) = mirror_view(dev, m.view_base + k as u64 * 32, dst, st, make, was);
+            if let Some(h) = st.held.get_mut(q as usize) {
+                *h = held;
+            }
+            if called {
+                st.cost.written += 1;
+            } else {
+                st.cost.null_kept += 1;
+            }
+            if later && st.later_set.insert(k) {
+                st.later.push_back(k);
+            }
+            if st.pages_refused == 0 {
+                write_slot_words(st, q, m.view_base + k as u64 * 32);
+            } else {
+                st.words_stale = true;
+                st.cost.words_skipped += 1;
+            }
         };
         for k in changed {
             let page = (k / PAGE_SLOTS) as usize;
@@ -320,21 +467,39 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
                     }
                     if st.pages_used >= m.pool_pages {
                         st.pages_refused += 1;
+                        if let Some(r) = st.refused_page.get_mut(page) {
+                            if !*r {
+                                *r = true;
+                                st.pages_refused_distinct += 1;
+                            }
+                        }
                         continue;
                     }
                     let base = m.pool_first + st.pages_used * PAGE_SLOTS;
                     st.pages_used += 1;
                     let first = page as u32 * PAGE_SLOTS;
                     for j in first..(first + PAGE_SLOTS).min(m.view_slots) {
-                        write(&mut st, j, base);
+                        write(&mut st, j, base, false);
                     }
                     st.page_of[page] = base;
                     if let Some((_, p)) = &st.page_table {
                         unsafe { (*p as *mut u32).add(page).write_volatile(base) };
                     }
                 }
-                Some(base) => write(&mut st, k, base),
+                Some(base) => write(&mut st, k, base, false),
                 None => {}
+            }
+        }
+        let t0 = std::time::Instant::now();
+        for _ in 0..MAKES_PER_SYNC {
+            if t0.elapsed().as_millis() >= MAKE_MS || !crate::overlay::vram_room(MAKE_BUDGET_SHARE) {
+                break;
+            }
+            let SyncState { later, later_set, .. } = &mut *st;
+            let Some(k) = take_later(later, later_set, 1, || true).pop() else { break };
+            if let Some(base) = st.page_of.get((k / PAGE_SLOTS) as usize).copied().filter(|b| *b != u32::MAX) {
+                write(&mut st, k, base, true);
+                st.made_later += 1;
             }
         }
     }
@@ -360,88 +525,106 @@ pub(super) fn sync(pc: &Pc, m: &Layout, list: &crate::list::State) {
     drop(heaps);
     let n = st.unfilled.len().min(FILLS_PER_SYNC);
     let fill: Vec<usize> = st.unfilled.drain(..n).collect();
+    for r in &fill {
+        st.unfilled_set.remove(r);
+    }
     let said = st.syncs;
     let (cpu, uav, other, changed, used, refused) = (st.cpu_buffers, st.uav_textures, st.other, st.changed, st.pages_used, st.pages_refused);
+    let (held, made_later, unfilled, refused_pages) = (st.later.len(), st.made_later, st.unfilled.len(), st.pages_refused_distinct);
+    let us = t_sync.elapsed().as_micros() as u64;
+    st.cost.syncs += 1;
+    st.cost.us += us;
+    st.cost.us_max = st.cost.us_max.max(us);
+    let line = said <= 3 || said.is_power_of_two();
+    let cost = if line { std::mem::take(&mut st.cost) } else { SyncCost::default() };
     drop(st);
     for r in fill {
         pc.fill_texture(r, list);
     }
-    if said <= 3 || said.is_power_of_two() {
+    if line {
+        let pages = record_pages.map_or("not counted".to_string(), |n| format!("{n} of {}", m.pages()));
         crate::warn(format_args!(
-            "mirrored heap sync {said}: {changed} slot changes so far; pages mirrored {used} of a pool of {} ({refused} times a page with descriptors found no room); slots held as null views: {cpu} CPU-written buffers, {uav} unordered access textures, {other} other",
-            m.pool_pages
+            "mirrored heap sync {said}: {changed} slot changes so far; pages mirrored {used} of a pool of {} ({refused} slot writes into {refused_pages} pages with descriptors that found no room; pages of the title's heap holding descriptors now {pages}); slots held as null views: {cpu} CPU-written buffers, {uav} unordered access textures, {other} other; texture views waiting for their PC resource {held} ({made_later} made later so far; at most {MAKES_PER_SYNC} / {MAKE_MS} ms a sync, below {:.0} % of the card's budget); textures waiting to be filled {unfilled}; PC resources {}; {}",
+            m.pool_pages,
+            MAKE_BUDGET_SHARE * 100.0,
+            crate::resource::PC_MADE.load(Relaxed),
+            cost.line(m.pool_first)
         ));
     }
 }
 
-fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, st: &mut SyncState) {
+fn mirror_view(dev: &ID3D12Device, slot: u64, dst: D3D12_CPU_DESCRIPTOR_HANDLE, st: &mut SyncState, make: bool, mut held: u8) -> (bool, u8, bool) {
     use crate::descriptors::*;
-    let null = |k: u32| write_null(dev, dst, k);
     let rec = unsafe { read_record(slot) };
-    let raw = |va: u64, bytes: u64| -> bool {
-        let Some((r, start, width)) = crate::resource::buffer_object_containing(va) else { return false };
+    let raw = |va: u64, bytes: u64| -> Option<(ID3D12Resource, D3D12_SHADER_RESOURCE_VIEW_DESC)> {
+        let (r, start, width) = crate::resource::buffer_object_containing(va)?;
         if !is_gpu_written(r) || (va - start) % 4 != 0 {
-            return false;
+            return None;
         }
-        let Some(res) = (unsafe { crate::resource::pc_resource(r) }) else { return false };
+        let res = unsafe { crate::resource::pc_resource(r) }?;
         let n = (bytes.min(start + width - va).next_multiple_of(4) / 4).max(1) as u32;
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: (va - start) / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
-        };
-        unsafe { dev.CreateShaderResourceView(&res, Some(&desc), dst) };
-        true
+        Some((
+            res,
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: (va - start) / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
+            },
+        ))
     };
-    let copy = |src: D3D12_CPU_DESCRIPTOR_HANDLE| unsafe { dev.CopyDescriptorsSimple(1, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
-    match rec {
+    let mut later = false;
+    let buffer = |st: &mut SyncState, held: &mut u8, v: Option<(ID3D12Resource, D3D12_SHADER_RESOURCE_VIEW_DESC)>| match v {
+        Some((res, desc)) => put(dev, dst, held, Put::Srv(&res, &desc)),
+        None => {
+            st.cpu_buffers += 1;
+            put(dev, dst, held, Put::Null(0))
+        }
+    };
+    let called = match rec {
         Some((KIND_SRV, n)) => match buffer_view(n) {
-            Some((va, bytes)) => {
-                if !raw(va, bytes) {
-                    st.cpu_buffers += 1;
-                    null(0);
-                }
-            }
-            None => match handle(KIND_SRV, n) {
-                Some(h) => {
-                    copy(h);
-                    if let Some(r) = srv_resource(n) {
-                        st.unfilled.push(r);
+            Some((va, bytes)) => buffer(st, &mut held, raw(va, bytes)),
+            None => {
+                let r = srv_resource(n);
+                if !make && r.is_some_and(|r| !unsafe { crate::resource::pc_made(r as *mut Header) }) {
+                    later = true;
+                    put(dev, dst, &mut held, Put::Null(srv_null_kind(n)))
+                } else {
+                    match handle(KIND_SRV, n) {
+                        Some(h) => {
+                            if let Some(r) = r {
+                                if st.unfilled_set.insert(r) {
+                                    st.unfilled.push(r);
+                                }
+                            }
+                            put(dev, dst, &mut held, Put::Copy(h))
+                        }
+                        None => {
+                            st.other += 1;
+                            put(dev, dst, &mut held, Put::Null(3))
+                        }
                     }
                 }
-                None => {
-                    st.other += 1;
-                    null(3);
-                }
-            },
+            }
         },
         Some((KIND_UAV, n)) => match (uav_buffer_view(n), uav_resource(n)) {
             (Some((off, bytes)), Some(r)) => {
                 let va = unsafe { crate::resource::state(r as *mut Header) }.va + off;
-                if !raw(va, bytes) {
-                    st.cpu_buffers += 1;
-                    null(0);
-                }
+                buffer(st, &mut held, raw(va, bytes))
             }
             _ => {
                 st.uav_textures += 1;
-                null(3);
+                put(dev, dst, &mut held, Put::Null(3))
             }
         },
-        Some((KIND_CBV, n)) => {
-            let ok = cbv(n).is_some_and(|(va, size)| raw(va, size as u64));
-            if !ok {
-                st.cpu_buffers += 1;
-                null(0);
-            }
-        }
+        Some((KIND_CBV, n)) => buffer(st, &mut held, cbv(n).and_then(|(va, size)| raw(va, size as u64))),
         Some(_) => {
             st.other += 1;
-            null(3);
+            put(dev, dst, &mut held, Put::Null(3))
         }
-        None => null(3),
-    }
+        None => put(dev, dst, &mut held, Put::Null(3)),
+    };
+    (later, held, called)
 }
 
 pub(super) fn heap_rows(pc: &Pc, d: &DrawState, t: &Translation, list: &crate::list::State) -> Result<[u32; 8], String> {
@@ -463,7 +646,7 @@ pub(super) fn heap_rows(pc: &Pc, d: &DrawState, t: &Translation, list: &crate::l
         if st.words_unknown_slots > 0 {
             return Err(format!("a shader reads the size words of descriptors at run-time addresses and {} mirrored slots hold descriptors whose size words are not derived (the last: {})", st.words_unknown_slots, st.words_unknown_why));
         }
-        if st.pages_refused > 0 {
+        if st.pages_refused > 0 || st.words_stale {
             return Err(format!("a shader reads the size words of descriptors at run-time addresses and pages of the title's heap with descriptors are not mirrored ({} times no room)", st.pages_refused));
         }
     }
@@ -795,6 +978,172 @@ mod tests {
         mem[5 * 32 + 20] = 7;
         mem[6 * 32 + 28] = 7;
         assert_eq!(changed_slots::<3>(&mem, 32, &mut cache), vec![3, 5]);
+    }
+
+    #[test]
+    fn held_views_are_made_a_few_per_sync() {
+        let mut later = std::collections::VecDeque::new();
+        let mut queued = std::collections::HashSet::new();
+        for k in (0..23_840u32).chain([7]) {
+            if queued.insert(k) {
+                later.push_back(k);
+            }
+        }
+        assert_eq!(later.len(), 23_840);
+        let first = take_later(&mut later, &mut queued, MAKES_PER_SYNC, || true);
+        assert_eq!(first, (0..MAKES_PER_SYNC as u32).collect::<Vec<_>>());
+        assert!(!queued.contains(&0) && queued.contains(&(MAKES_PER_SYNC as u32)));
+        assert!(take_later(&mut later, &mut queued, MAKES_PER_SYNC, || false).is_empty());
+        assert_eq!(later.len(), 23_840 - MAKES_PER_SYNC);
+        let mut left = 3;
+        let some = take_later(&mut later, &mut queued, MAKES_PER_SYNC, || {
+            left -= 1;
+            left >= 0
+        });
+        assert_eq!(some.len(), 3);
+        let mut syncs = 2;
+        while !later.is_empty() {
+            assert!(take_later(&mut later, &mut queued, MAKES_PER_SYNC, || true).len() <= MAKES_PER_SYNC);
+            syncs += 1;
+        }
+        assert!(queued.is_empty());
+        println!("23,840 held views made over {syncs} syncs at {MAKES_PER_SYNC} a sync");
+    }
+
+    #[test]
+    fn pages_with_records_and_the_cost_line() {
+        let mut mem = vec![0u8; 32 * (PAGE_SLOTS as usize * 3 + 5)];
+        assert_eq!(pages_with_records(&mem), 0);
+        let magic = crate::descriptors::MAGIC.to_le_bytes();
+        mem[32 * (PAGE_SLOTS as usize - 1)..][..4].copy_from_slice(&magic);
+        mem[32 * (PAGE_SLOTS as usize * 3)..][..4].copy_from_slice(&magic);
+        assert_eq!(pages_with_records(&mem), 2);
+        mem[32 * PAGE_SLOTS as usize + 4..][..4].copy_from_slice(&magic);
+        assert_eq!(pages_with_records(&mem), 2);
+        let c = SyncCost { syncs: 4, us: 8000, us_max: 3500, us_scan: 2000, written: 40, null_kept: 8, words_skipped: 4, ring_frame_max: 40_500 };
+        let l = c.line(1 << 19);
+        assert!(l.contains("2.00 ms a sync (most 3.50 ms; the scan 0.50 ms), 10 slots written a sync, 2 null views already in place"), "{l}");
+        assert!(l.contains("at most 40500 of a ring of 524288 (12.9 frames)"), "{l}");
+        assert!(SyncCost::default().line(1 << 19).contains("(- frames)"));
+    }
+
+    #[test]
+    fn put_keeps_mirrored_slots_exact_on_the_card() {
+        crate::dxc::WAIT_FULLY.with(|w| w.set(true));
+        unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err() {
+                println!("skipped: no device");
+                return;
+            }
+            let dev = dev.unwrap();
+            let buf = |w: u64, t: D3D12_HEAP_TYPE, s: D3D12_RESOURCE_STATES, f: D3D12_RESOURCE_FLAGS| {
+                let d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: w, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: f, ..Default::default() };
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: t, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &d, s, None, &mut r).unwrap();
+                r.unwrap()
+            };
+            let td = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1, Height: 1, DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32G32B32A32_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default() };
+            let tex = |_: u32| {
+                let mut t: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut t).unwrap();
+                t.unwrap()
+            };
+            let (ta, tb) = (tex(0), tex(1));
+            let up = buf(1024, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            (p as *mut [f32; 4]).write([1.0, 2.0, 3.0, 4.0]);
+            (p as *mut u8).add(512).cast::<[f32; 4]>().write([5.0, 6.0, 7.0, 8.0]);
+            up.Unmap(0, None);
+            const SLOTS: u32 = 4;
+            let out = buf(SLOTS as u64 * 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let back = buf(SLOTS as u64 * 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+            let heap = |n: u32, f: D3D12_DESCRIPTOR_HEAP_FLAGS| -> ID3D12DescriptorHeap { dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: n, Flags: f, NodeMask: 0 }).unwrap() };
+            let views = heap(70_000, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+            let staging = heap(2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE);
+            let step = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let at = |h: &ID3D12DescriptorHeap, k: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: h.GetCPUDescriptorHandleForHeapStart().ptr + k * step };
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D, Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } } };
+            dev.CreateShaderResourceView(&ta, Some(&srv), at(&staging, 0));
+            dev.CreateShaderResourceView(&tb, Some(&srv), at(&staging, 1));
+            let (a, b) = (at(&staging, 0), at(&staging, 1));
+            let mut held = [NOT_NULL; SLOTS as usize];
+            let mut calls = Vec::new();
+            let mut put_at = |k: usize, v: Put| calls.push(put(&dev, at(&views, k), &mut held[k], v));
+            put_at(0, Put::Copy(a));
+            put_at(0, Put::Null(3));
+            put_at(0, Put::Null(3));
+            put_at(0, Put::Copy(b));
+            put_at(1, Put::Null(3));
+            put_at(1, Put::Null(3));
+            put_at(1, Put::Null(0));
+            put_at(1, Put::Null(3));
+            put_at(2, Put::Copy(a));
+            put_at(2, Put::Copy(a));
+            put_at(3, Put::Null(3));
+            put_at(3, Put::Srv(&ta, &srv));
+            put_at(3, Put::Null(3));
+            assert_eq!(calls, [true, true, false, true, true, false, true, true, true, true, true, true, true]);
+            assert_eq!(held, [NOT_NULL, 3, NOT_NULL, 3]);
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC { Format: DXGI_FORMAT_UNKNOWN, ViewDimension: D3D12_UAV_DIMENSION_BUFFER, Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: SLOTS, StructureByteStride: 16, ..Default::default() } } };
+            dev.CreateUnorderedAccessView(&out, None, Some(&uav), at(&views, SLOTS as usize));
+            const CS: &str = "[numthreads(4, 1, 1)] void main(uint3 id : SV_DispatchThreadID) { RWStructuredBuffer<float4> o = ResourceDescriptorHeap[4]; Texture2D<float4> t = ResourceDescriptorHeap[NonUniformResourceIndex(id.x)]; o[id.x] = t.Load(int3(0, 0, 0)); }";
+            let cs = crate::dxc::compile(CS, "cs_6_6").expect("the shader compiles");
+            let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC { Version: D3D_ROOT_SIGNATURE_VERSION_1_1, Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 { Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 { Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, ..Default::default() } } };
+            let mut blob = None;
+            D3D12SerializeVersionedRootSignature(&desc, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature = dev.CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize())).unwrap();
+            let pso: ID3D12PipelineState = dev.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC { pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())), CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr() as *const _, BytecodeLength: cs.len() }, ..Default::default() }).unwrap();
+            let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }).unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            for (t, off) in [(&ta, 0u64), (&tb, 512)] {
+                let fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: off, Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R32G32B32A32_FLOAT, Width: 1, Height: 1, Depth: 1, RowPitch: 256 } };
+                let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(t), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+                let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&up), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            }
+            let barrier = |r: &ID3D12Resource, a: D3D12_RESOURCE_STATES, b: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE, Anonymous: D3D12_RESOURCE_BARRIER_0 { Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER { pResource: std::mem::transmute_copy(r), Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, StateBefore: a, StateAfter: b }) } };
+            list.ResourceBarrier(&[barrier(&ta, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE), barrier(&tb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+            list.SetDescriptorHeaps(&[Some(views.clone())]);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[barrier(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&back, 0, &out, 0, SLOTS as u64 * 16);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            let mut p = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut p)).unwrap();
+            let v = std::slice::from_raw_parts(p as *const [f32; 4], SLOTS as usize).to_vec();
+            back.Unmap(0, None);
+            println!("slots read: {v:?}; device removed reason: {:?}", dev.GetDeviceRemovedReason());
+            assert_eq!(v, [[5.0, 6.0, 7.0, 8.0], [0.0; 4], [1.0, 2.0, 3.0, 4.0], [0.0; 4]]);
+            let mut held = vec![NOT_NULL; 61_500];
+            let t = std::time::Instant::now();
+            for (k, h) in held.iter_mut().enumerate() {
+                put(&dev, at(&views, 8 + k), h, Put::Null(0));
+            }
+            let made = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            let mut kept = 0;
+            for (k, h) in held.iter_mut().enumerate() {
+                kept += !put(&dev, at(&views, 8 + k), h, Put::Null(0)) as usize;
+            }
+            let skipped = t.elapsed().as_secs_f64() * 1000.0;
+            let t = std::time::Instant::now();
+            for k in 0..61_500 {
+                dev.CopyDescriptorsSimple(1, at(&views, 8 + k), a, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            let copied = t.elapsed().as_secs_f64() * 1000.0;
+            println!("61,500 slots: null views made {made:.2} ms, kept {skipped:.3} ms ({kept} kept), texture views copied {copied:.2} ms");
+            assert_eq!(kept, 61_500);
+        }
     }
 
     #[test]

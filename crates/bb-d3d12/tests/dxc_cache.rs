@@ -28,7 +28,6 @@ impl Drop for Directory {
 #[test]
 fn native_cache_round_trip_and_nonfatal_write_failures() {
     let dir = Directory::new();
-    // Initialize OnceLocks and environment in a fresh process, never in other tests.
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", "native_cache_child", "--nocapture"])
         .env("LOCALAPPDATA", &dir.0)

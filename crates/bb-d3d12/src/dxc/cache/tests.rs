@@ -42,7 +42,6 @@ fn preserves_v1_encoding_and_replaces_an_existing_entry() {
     let dir = Directory::new();
     let path = dir.0.join("entry.bin");
     let source = "[numthreads(1,1,1)] void main() {}";
-    // Filesystem fixtures; native compiled payloads are exercised by dxc_cache.rs.
     for payload in [
         b"first compiled fixture".as_slice(),
         b"second compiled fixture".as_slice(),
@@ -118,7 +117,6 @@ fn concurrent_same_entry_readers_observe_only_complete_entries() {
             s.spawn(move || {
                 start.wait();
                 for _ in 0..16 {
-                    // Windows may deny a competing rename; persistence is best effort.
                     if publish(path, |file| file.write_all(entry)).is_ok() {
                         published.fetch_add(1, Relaxed);
                     }
@@ -196,7 +194,6 @@ fn publication_failure_cleans_its_scratch_without_removing_other_files() {
     assert!(path.is_dir());
     assert_eq!(fs::read(&other).unwrap(), b"untouched fixture");
     assert_eq!(dir.entries().len(), 2);
-    // The public best-effort writer must not turn a persistence error into failure.
     write(
         &path,
         "[numthreads(1,1,1)] void main() {}",

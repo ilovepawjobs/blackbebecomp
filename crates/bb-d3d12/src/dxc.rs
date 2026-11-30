@@ -154,7 +154,9 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
         let m = running.get_or_insert_with(HashMap::new);
         match m.get(&key) {
             Some(s) => {
-                wait = std::time::Duration::ZERO;
+                if !background {
+                    wait = std::time::Duration::ZERO;
+                }
                 s.clone()
             }
             None => {

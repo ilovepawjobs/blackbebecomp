@@ -18,7 +18,7 @@ impl Tx {
         format!("(bb_gidx % {}u)", self.wave_width())
     }
 
-    fn pc_lanes(&mut self, what: &str) -> Result<(), Error> {
+    pub(super) fn pc_lanes(&mut self, what: &str) -> Result<(), Error> {
         if self.stage != Stage::Compute {
             return err(format!("{what} outside a compute shader is not written yet"));
         }
@@ -39,6 +39,9 @@ impl Tx {
             return err(format!("S_MOV_B64 from VCC into special register {d} is not written yet"));
         }
         let (lo, hi) = (self.s[106].clone(), self.s[107].clone());
+        if self.h47_mov64_vcc(&lo, &hi) {
+            return self.mov64_values(d, 106, &lo, &hi);
+        }
         let carried = |v: &S| !matches!(v, S::Value | S::Mask(_) | S::MaskHi(_));
         if !matches!(lo, S::Mask(_) | S::MaskHi(_)) && !matches!(hi, S::Mask(_) | S::MaskHi(_)) && (lo == S::Value || hi == S::Value) {
             return self.mov64_values(d, 106, &lo, &hi);
@@ -512,6 +515,8 @@ impl Tx {
             let Some(slot) = self.slot(v, k, true) else { return err("V_WRITELANE_B32: more spill slots than written".into()) };
             let val = match src {
                 Operand::Sgpr(n) => self.s[n as usize].clone(),
+                Operand::VccLo if self.h39_mask_slot() || self.h44_vcc_slot() => self.s[106].clone(),
+                Operand::VccHi if self.h39_mask_slot() || self.h44_vcc_slot() => self.s[107].clone(),
                 Operand::Int(c) => S::Const(c as u32),
                 Operand::Literal(l) => S::Const(l),
                 Operand::Float(f) => S::Const(f.to_bits()),
@@ -523,6 +528,7 @@ impl Tx {
                     self.line(format!("s{slot} = {e};"));
                     self.declare_s(slot);
                 }
+                S::Mask(id) if self.h39_mask_slot() || self.h63_mask_slot() => self.sset(slot, S::Mask(id)),
                 S::Mask(_) | S::MaskHi(_) => self.sset(slot, S::Unknown),
                 other => self.sset(slot, other),
             }
@@ -557,7 +563,7 @@ impl Tx {
 
     pub(super) fn readlane(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(7, 0);
-        if d >= 106 {
+        if d >= 106 && !self.h39_vcc_dest(d) && !self.h44_vcc_dest(d) {
             return err(format!("V_READLANE_B32 into special register {d} is not written yet"));
         }
         let Operand::Vgpr(v) = i.src(40, 32) else { return err(format!("V_READLANE_B32 from {:?} is not written yet", i.src(40, 32))) };
@@ -572,12 +578,19 @@ impl Tx {
                     self.declare_s(d);
                     return Ok(());
                 }
+                S::Mask(id) if self.h39_mask_slot() || self.h63_mask_slot() => {
+                    self.set_mask(d, id);
+                    return Ok(());
+                }
                 S::Unknown | S::Diverged | S::Mask(_) | S::MaskHi(_) => {}
                 other => {
                     self.sset(d, other);
                     return Ok(());
                 }
             }
+        }
+        if d >= 106 {
+            return err(format!("V_READLANE_B32 into special register {d} is not written yet"));
         }
         if self.lanes_differ(v) {
             return err(format!("V_READLANE_B32 of v{v} lane {k:?}, whose lanes hold SGPR spills the PC keeps apart, is not written yet"));

@@ -23,6 +23,7 @@ mod network;
 mod xuser;
 mod gamesave;
 mod vpad;
+mod rtbuild;
 mod modules;
 mod window;
 
@@ -34,7 +35,45 @@ pub extern "C" fn blackbebe_run() -> i32 {
     0
 }
 
+#[global_allocator]
+static ALLOCATOR: bb_d3d12::bigalloc::Tracking = bb_d3d12::bigalloc::Tracking;
+
+fn say_which_build() {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
+    fn age(p: &Path) -> Option<std::time::Duration> {
+        std::fs::metadata(p).ok()?.modified().ok()?.elapsed().ok()
+    }
+    fn words(d: std::time::Duration) -> String {
+        let m = d.as_secs() / 60;
+        if m < 120 { format!("{m} minutes ago") } else if m < 48 * 60 { format!("{} hours ago", m / 60) } else { format!("{} days ago", m / 1440) }
+    }
+    let mut name = [0u16; 1024];
+    let mut module = std::ptr::null_mut();
+    let n = unsafe {
+        if GetModuleHandleExW(0x4 | 0x2, say_which_build as *const u16, &mut module) == 0 {
+            return;
+        }
+        GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) as usize
+    };
+    let core = PathBuf::from(String::from_utf16_lossy(&name[..n]));
+    let (core_age, exe) = (age(&core), std::env::current_exe().ok());
+    let exe_age = exe.as_deref().and_then(age);
+    eprintln!(
+        "Blackbebe: core {} (file written {}); launcher {} (file written {})",
+        core.display(),
+        core_age.map(words).unwrap_or_else(|| "at an unknown time".into()),
+        exe.as_deref().map(|e| e.display().to_string()).unwrap_or_default(),
+        exe_age.map(words).unwrap_or_else(|| "at an unknown time".into())
+    );
+    if let Some(a) = core_age {
+        if a.as_secs() > 86_400 {
+            eprintln!("Blackbebe: NOTE: this blackbebe_core.dll is more than a day old. If you have built since, the new files are in the build's target\release folder: run blackbebe.exe from there, or copy BOTH blackbebe.exe and blackbebe_core.dll over the ones in this folder.");
+        }
+    }
+}
+
 fn main() {
+    say_which_build();
     let Some(game) = std::env::args().nth(1).map(PathBuf::from) else {
         eprintln!("usage: blackbebe <path to the title's executable>");
         return;

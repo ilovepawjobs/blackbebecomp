@@ -112,6 +112,25 @@ mod tests {
         let b = layout(&ResourceDesc { dimension: 1, width: 100, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1, ..Default::default() }).unwrap();
         assert_eq!(b, AllocationInfo { size: 65536, alignment: 65536 });
     }
+
+    #[test]
+    fn alignment_and_4kb_layout_do_not_change_these_layouts() {
+        if library().is_none() {
+            return;
+        }
+        for &(w, h, a, m, f) in &[(512u64, 512u32, 1u16, 8u16, 98u32), (512, 256, 1, 7, 98), (64, 1024, 1, 5, 71), (256, 256, 64, 9, 83), (1024, 1024, 1, 11, 71), (128, 128, 1, 6, 71), (4, 4, 1, 1, 71)] {
+            let shape = |al: u64, lay: u32| {
+                let d = ResourceDesc { dimension: 3, alignment: al, width: w, height: h, depth_or_array_size: a, mip_levels: m, format: f, sample_count: 1, layout: lay, ..Default::default() };
+                let c = Computer::new(&d).expect("XG computer");
+                let places: Vec<u64> = (0..m as u32).flat_map(|mip| [(0, 0), (4, 4), (60, 12), (13, 70)].map(|(x, y)| c.texel_offset(mip, x, y, a as u32 - 1))).collect();
+                (layout(&d), c.swizzle_block(0), places)
+            };
+            let base = shape(0, 0);
+            for (al, lay) in [(4096u64, 0u32), (65536, 0), (4096, 261), (0, 261)] {
+                assert_eq!(shape(al, lay), base, "{w}x{h}x{a} mips {m} format {f}: alignment {al} layout {lay}");
+            }
+        }
+    }
 }
 
 #[repr(C)]
@@ -164,6 +183,13 @@ impl Computer {
         unsafe {
             let f = *(*self.0).add(9);
             std::mem::transmute::<usize, unsafe extern "C" fn(*mut *const usize, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT>(f)(self.0, linear, 0, sub, 0, tiled, row_pitch, slice_pitch)
+        }
+    }
+
+    pub unsafe fn copy_into(&self, tiled: *mut u8, sub: u32, linear: *const u8, row_pitch: u32, slice_pitch: u32) -> HRESULT {
+        unsafe {
+            let f = *(*self.0).add(8);
+            std::mem::transmute::<usize, unsafe extern "C" fn(*mut *const usize, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT>(f)(self.0, tiled, 0, sub, linear, row_pitch, slice_pitch)
         }
     }
 }

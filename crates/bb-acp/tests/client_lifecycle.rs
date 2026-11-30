@@ -1,4 +1,3 @@
-//! Process-isolated lifecycle checks; all audio is generated in memory.
 use bb_acp::xapu::*;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
@@ -6,8 +5,6 @@ use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 struct CountingAllocator;
 static LIVE_BYTES: AtomicIsize = AtomicIsize::new(0);
 
-// Requested live Rust allocation sizes, excluding libopus' C allocations and
-// allocator overhead. One test in this binary keeps the measurement isolated.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { System.alloc(layout) };
@@ -127,7 +124,6 @@ fn clients_remain_independent() {
 
     let c = connect(3);
     assert!(c > b && b > a);
-    // A disconnected handle must not address c or consume b's queued result.
     let mut result = [0u8; 80];
     let mut total = 123;
     unsafe {
@@ -159,7 +155,6 @@ fn clients_remain_independent() {
     dequeue(c);
     unsafe { assert_eq!(XApuDisconnect(c), 0) };
 
-    // Preserve the existing ownership/result behavior when results remain queued.
     for kind in [3, 1] {
         let pending = connect(kind);
         enqueue(pending, &command(1, 1));
@@ -172,9 +167,6 @@ fn clients_remain_independent() {
 
 #[test]
 fn normal_client_lifecycles_release_bookkeeping() {
-    // libtest normally retains eprintln! output, which would be counted as
-    // client storage. Measure in a child with capture disabled; the parent's
-    // output buffer cannot affect the child's allocator.
     const CHILD: &str = "BB_XAPU_LIFECYCLE_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())

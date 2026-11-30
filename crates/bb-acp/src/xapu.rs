@@ -72,7 +72,6 @@ impl ClientRegistry {
     }
 
     fn insert(&mut self, client: Client) -> Result<usize, Client> {
-        // Never recycle handles, including after the registry becomes empty.
         let Some(handle) = self.last_handle.checked_add(1) else { return Err(client) };
         self.clients.insert(handle, client);
         self.last_handle = handle;
@@ -415,7 +414,6 @@ mod tests {
 
     fn check_pcm(channels: u32, first: u32, wanted: u32, capacity: usize, expected: &[f32], status: i32) {
         let client = PcmClient::new(channels);
-        // Distinct samples expose both a frame-offset error and a channel-stride error.
         let input: Vec<u8> = if channels == 1 { vec![10.0f32, 20.0, 30.0, 40.0] } else { vec![10.0f32, 11.0, 20.0, 21.0, 30.0, 31.0, 40.0, 41.0] }
             .into_iter().flat_map(f32::to_le_bytes).collect();
         let mut output = vec![0xA5u8; 8 + capacity + 8];

@@ -54,6 +54,14 @@ impl H4 {
         self.code = Some(Arc::new(code.to_vec()));
     }
 
+    pub(super) fn raw(&self) -> Option<Arc<Vec<u8>>> {
+        self.bytes.clone()
+    }
+
+    pub(super) fn program(&self) -> Option<(Arc<Vec<Instr>>, Arc<HashMap<usize, usize>>, bool)> {
+        Some((self.code.clone()?, self.at.clone(), self.indirect))
+    }
+
     pub(super) fn decl(&self) -> String {
         let (Some((lo, hi)), Some(b)) = (self.used, self.bytes.as_ref()) else { return String::new() };
         let words: Vec<String> = (lo..hi).map(|k| {
@@ -95,13 +103,13 @@ pub(super) enum Reg {
     V(u32),
 }
 
-enum Wr {
+pub(super) enum Wr {
     None,
     Range(u32, u32),
     All,
 }
 
-fn sgpr_writes(i: &Instr) -> Wr {
+pub(super) fn sgpr_writes(i: &Instr) -> Wr {
     let wide = |n: &str| n.contains("_B64") || n.contains("_I64") || n.contains("_U64") || n.contains("SAVEEXEC") || n.contains("WREXEC");
     match i.format {
         Format::Sopp | Format::Sopc | Format::Exp | Format::Ds | Format::Mubuf | Format::Mtbuf | Format::Mimg | Format::Flat | Format::Global | Format::Scratch | Format::Vintrp | Format::Vop3p => Wr::None,
@@ -161,7 +169,7 @@ fn sgpr_writes(i: &Instr) -> Wr {
     }
 }
 
-fn vgpr_writes(i: &Instr) -> Wr {
+pub(super) fn vgpr_writes(i: &Instr) -> Wr {
     match i.format {
         Format::Sop1 | Format::Sop2 | Format::Sopk | Format::Sopc | Format::Sopp | Format::Smem | Format::Exp | Format::Vopc => Wr::None,
         Format::Vop3a | Format::Vop3b if i.op < 256 => Wr::None,
@@ -494,13 +502,16 @@ impl Tx {
         };
         let imm = ((i.bits(52, 32) << 11) as i32 >> 11) as u32;
         let soff_reg = i.bits(63, 57);
+        let mut h71_clamp = false;
         let (soff, run): (u64, Option<(Operand, u64)>) = match soff_reg {
             125 => (0, None),
             r if r < 106 => match self.s[r as usize] {
                 S::Const(c) => (c as u64, None),
                 _ => {
                     let k = self.here(i).ok_or_else(|| Error(format!("{}: no index", i.name)))?;
-                    match self.bound(k, Reg::S(r), 0) {
+                    let (b, clamp) = super::h71::sharpen(self, k, r, self.bound(k, Reg::S(r), 0), imm, n, num);
+                    h71_clamp = clamp;
+                    match b {
                         Some((m, z)) if z >= 2 => (0, Some((Operand::Sgpr(r as u8), m))),
                         _ => return err(format!("{} from a code address with a run-time offset not bounded by the code before it is not written yet", i.name)),
                     }
@@ -536,6 +547,7 @@ impl Tx {
             Some((o, _)) => {
                 self.h4.use_range(first as u32, last as u32 + 4 * n);
                 let x = self.u(o)?;
+                let x = if h71_clamp { format!("min({x}, {}u)", run.map(|r| r.1).unwrap_or(0)) } else { x };
                 for k in 0..n {
                     self.line(format!("s{} = bb_pcd[(({}u + {x}) >> 2) + {k}u - bb_pcd0];", d + k, first));
                     self.sgprs_used = self.sgprs_used.max(d + k + 1);
@@ -613,9 +625,9 @@ impl Tx {
         let comps: Vec<char> = (0..4).filter(|c| dmask >> c & 1 == 1).map(|c| ['x', 'y', 'z', 'w'][c as usize]).collect();
         for (k, pair) in comps.chunks(2).enumerate() {
             let v = self.vgpr(vdata + k as u32);
-            let lo = format!("bb_h16({t}.{})", pair[0]);
+            let lo = format!("bb_f16_rne({t}.{})", pair[0]);
             match pair.get(1) {
-                Some(c) => self.line(format!("{v} = {lo} | (bb_h16({t}.{c}) << 16);")),
+                Some(c) => self.line(format!("{v} = {lo} | (bb_f16_rne({t}.{c}) << 16);")),
                 None => self.line(format!("{v} = ({v} & 0xFFFF0000u) | {lo};")),
             }
         }
@@ -747,7 +759,7 @@ mod tests {
         let t = translate_compute(&ins, 0x10 << 1 | 1 << 7, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0));
         assert!(t.resources.iter().any(|r| matches!(r, crate::translate::Resource::TableImage { d16: true, uav: false, dim: 0, .. })));
         let h = t.hlsl(0);
-        assert!(h.contains("v4 = bb_h16(c12.x) | (bb_h16(c12.y) << 16);") && h.contains("v5 = (v5 & 0xFFFF0000u) | bb_h16(c12.z);"), "{h}");
+        assert!(h.contains("v4 = bb_f16_rne(c12.x) | (bb_f16_rne(c12.y) << 16);") && h.contains("v5 = (v5 & 0xFFFF0000u) | bb_f16_rne(c12.z);"), "{h}");
         dxc(&h, "cs_6_6", "d16");
     }
 }

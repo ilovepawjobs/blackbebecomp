@@ -56,6 +56,37 @@ static STATE: Mutex<State> = Mutex::new(State {
     allocated: 0,
 });
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SectionView {
+    pub handle: HANDLE,
+    pub key: usize,
+    pub section_bytes: u64,
+    pub title: usize,
+    pub offset: u64,
+    pub len: usize,
+}
+
+unsafe impl Send for SectionView {}
+
+pub fn section_view(va: usize) -> Option<SectionView> {
+    let st = STATE.lock().unwrap();
+    let base = reservation_of(&st, va)?;
+    let (&at, piece) = st.reservations.get(&base)?.pieces.range(..=va).next_back()?;
+    if va >= at + piece.len {
+        return None;
+    }
+    let v = piece.view?;
+    let s = st.sections.get(&v.section)?;
+    let mut len = piece.len;
+    for (&next, p) in st.reservations.get(&base)?.pieces.range(at + piece.len..) {
+        match p.view {
+            Some(w) if next == at + len && w.section == v.section && w.offset == v.offset + len as u64 => len += p.len,
+            _ => break,
+        }
+    }
+    Some(SectionView { handle: s.handle, key: v.section, section_bytes: (s.pages * KB64) as u64, title: at, offset: v.offset, len })
+}
+
 pub fn allocated_pages() -> usize {
     STATE.lock().unwrap().allocated
 }

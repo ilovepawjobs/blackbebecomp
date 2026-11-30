@@ -54,10 +54,282 @@ pub fn compare(func: u32, value: u64, reference: u64) -> bool {
 }
 
 pub fn start(name: &str, queue: ID3D12CommandQueue) -> Arc<Worker> {
+    let device = crate::device::device().expect("the device exists before its queues");
+    let pc = unsafe { crate::device::state(device).pc.clone() };
+    start_on(name, queue, &pc)
+}
+
+pub fn start_on(name: &str, queue: ID3D12CommandQueue, pc: &windows::Win32::Graphics::Direct3D12::ID3D12Device) -> Arc<Worker> {
+    let fence: ID3D12Fence = unsafe { pc.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.expect("a PC fence");
+    let watch = {
+        let mut all = WATCHES.lock().unwrap();
+        let w = Arc::new(Watch { name: format!("{name} #{}", all.len()), fence: fence.clone(), worker: Mutex::new(WorkerNow::Idle), pending: Mutex::new(std::collections::VecDeque::new()), completer_since: Mutex::new(None), gpu_waits: Mutex::new(Vec::new()), submitted: Mutex::new(std::collections::VecDeque::new()) });
+        all.push(w.clone());
+        w
+    };
     let (sender, receiver) = mpsc::channel::<Work>();
     let q = queue.clone();
-    std::thread::Builder::new().name(format!("blackbebe queue {name}")).spawn(move || run(q, receiver)).expect("a queue worker thread");
+    std::thread::Builder::new().name(format!("blackbebe queue {name}")).spawn(move || run(q, fence, watch, receiver)).expect("a queue worker thread");
     Arc::new(Worker { sender: Mutex::new(sender) })
+}
+
+pub struct Watch {
+    name: String,
+    fence: ID3D12Fence,
+    worker: Mutex<WorkerNow>,
+    pending: Mutex<std::collections::VecDeque<(u64, Pending)>>,
+    completer_since: Mutex<Option<std::time::Instant>>,
+    gpu_waits: Mutex<Vec<(ID3D12Fence, u64)>>,
+    submitted: Mutex<std::collections::VecDeque<(u64, usize)>>,
+}
+
+static CONTENT: Mutex<Option<(std::collections::HashMap<usize, Vec<(u8, usize, Option<ArgsAt>)>>, std::collections::VecDeque<usize>)>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct ArgsAt {
+    resource: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    offset: u64,
+    va: u64,
+    gpu: bool,
+}
+
+unsafe impl Send for ArgsAt {}
+
+pub fn piece_new(piece: usize) {
+    let mut g = CONTENT.lock().unwrap();
+    let (m, order) = g.get_or_insert_with(Default::default);
+    if m.insert(piece, Vec::new()).is_none() {
+        order.push_back(piece);
+        if order.len() > 8192
+            && let Some(old) = order.pop_front()
+        {
+            m.remove(&old);
+        }
+    }
+}
+
+pub fn piece_op(piece: usize, compute: bool, pso: usize) {
+    let mut g = CONTENT.lock().unwrap();
+    if let Some(v) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece))
+        && v.len() < 64
+    {
+        v.push((compute as u8, pso, None));
+    }
+}
+
+pub fn piece_last_indirect(piece: usize) {
+    let mut g = CONTENT.lock().unwrap();
+    if let Some(last) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece)).and_then(|v| v.last_mut()) {
+        last.0 = 2;
+    }
+}
+
+pub fn piece_last_args(piece: usize, resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64, va: u64, gpu: bool) {
+    let mut g = CONTENT.lock().unwrap();
+    if let Some(last) = g.as_mut().and_then(|(m, _)| m.get_mut(&piece)).and_then(|v| v.last_mut()) {
+        last.2 = Some(ArgsAt { resource: resource.clone(), offset, va, gpu });
+    }
+}
+
+fn read_counts(resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, offset: u64) -> Result<[u32; 3], String> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    unsafe {
+        let mut dev: Option<ID3D12Device> = None;
+        resource.GetDevice(&mut dev).map_err(|e| e.to_string())?;
+        let dev = dev.ok_or("no device")?;
+        let q: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() }).map_err(|e| e.to_string())?;
+        let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut rb: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut rb).map_err(|e| e.to_string())?;
+        let rb = rb.ok_or("no read-back buffer")?;
+        let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).map_err(|e| e.to_string())?;
+        let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &a, None).map_err(|e| e.to_string())?;
+        l.CopyBufferRegion(&rb, 0, resource, offset, 12);
+        l.Close().map_err(|e| e.to_string())?;
+        q.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&l).map_err(|e: windows::core::Error| e.to_string())?)]);
+        let f: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+        q.Signal(&f, 1).map_err(|e| e.to_string())?;
+        let t = std::time::Instant::now();
+        while f.GetCompletedValue() < 1 {
+            if t.elapsed().as_secs() >= 2 {
+                return Err("the read-back copy did not finish in 2 s".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut p: *mut std::ffi::c_void = std::ptr::null_mut();
+        rb.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 12 }), Some(&mut p)).map_err(|e| e.to_string())?;
+        let w = std::slice::from_raw_parts(p as *const u32, 3);
+        let out = [w[0], w[1], w[2]];
+        rb.Unmap(0, None);
+        Ok(out)
+    }
+}
+
+fn counts_text(a: &ArgsAt) -> String {
+    let counts = if a.gpu {
+        read_counts(&a.resource, a.offset)
+    } else {
+        Ok(unsafe { std::ptr::read_volatile(a.va as *const [u32; 3]) })
+    };
+    match counts {
+        Ok([x, y, z]) => format!(" (args at title va {:#x}, {}: {x} x {y} x {z} groups now{})", a.va, if a.gpu { "GPU-written buffer" } else { "title memory" }, if x > 65_535 || y > 65_535 || z > 65_535 { "; the PC takes 65,535 per dimension" } else { "" }),
+        Err(e) => format!(" (args at title va {:#x}: not read: {e})", a.va),
+    }
+}
+
+fn piece_text(piece: usize) -> String {
+    let ops = CONTENT.lock().unwrap().as_ref().and_then(|(m, _)| m.get(&piece).cloned());
+    match ops {
+        None => "(not recorded)".into(),
+        Some(v) if v.is_empty() => "(no draw or dispatch: copies, barriers or clears)".into(),
+        Some(v) => v
+            .iter()
+            .enumerate()
+            .map(|(i, (c, p, a))| format!("{} {p:#x}{}", ["draw", "dispatch", "indirect dispatch"][*c as usize % 3], a.as_ref().filter(|_| v[..i].iter().filter(|o| o.2.is_some()).count() < 8).map(counts_text).unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+unsafe impl Send for Watch {}
+unsafe impl Sync for Watch {}
+
+#[derive(Clone, Copy)]
+enum WorkerNow {
+    Idle,
+    Busy,
+    Waiting { address: u64, func: u32, reference: u64, bytes: u8, since: std::time::Instant },
+}
+
+#[derive(Clone, Copy)]
+enum Pending {
+    Write { address: u64, value: Value },
+    Signal { pc_fence: usize, value: u64 },
+    ReadBack,
+    Mark,
+}
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pending::Write { address, value: Value::Plain(v) } => write!(f, "a write of {v:#x} to {address:#x}"),
+            Pending::Write { address, value: Value::Timestamp } => write!(f, "a timestamp write to {address:#x}"),
+            Pending::Signal { pc_fence, value } => write!(f, "a fence signal (PC fence {pc_fence:#x}) to {value:#x}"),
+            Pending::ReadBack => write!(f, "a read-back into title memory"),
+            Pending::Mark => write!(f, "a drain"),
+        }
+    }
+}
+
+static WATCHES: Mutex<Vec<Arc<Watch>>> = Mutex::new(Vec::new());
+
+static STORED: Mutex<Option<std::collections::HashMap<u64, (String, u64, std::time::Instant)>>> = Mutex::new(None);
+
+static REPORT_AFTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5000);
+
+pub fn report_after_ms(ms: u64) {
+    REPORT_AFTER_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn report_after() -> std::time::Duration {
+    std::time::Duration::from_millis(REPORT_AFTER_MS.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+pub fn stall_report(address: u64) -> Vec<String> {
+    let now = std::time::Instant::now();
+    let watches: Vec<Arc<Watch>> = WATCHES.lock().unwrap().clone();
+    let mut out = Vec::new();
+    let mut writers = Vec::new();
+    for w in &watches {
+        let pending = w.pending.lock().unwrap();
+        for (i, (at, p)) in pending.iter().enumerate() {
+            if let Pending::Write { address: a, .. } = p
+                && *a == address
+            {
+                let done = unsafe { w.fence.GetCompletedValue() };
+                writers.push(format!("{p} is pending on queue {} ({i} completer items before it; it waits for the queue's GPU work up to its fence value {at}, done so far {done})", w.name));
+            }
+        }
+    }
+    if writers.is_empty() {
+        let stored = STORED.lock().unwrap();
+        match stored.as_ref().and_then(|m| m.get(&address)) {
+            Some((q, v, t)) => out.push(format!("no queue write to {address:#x} is pending; the last one stored {v:#x} from queue {q} {:.1} s ago", now.duration_since(*t).as_secs_f64())),
+            None => out.push(format!("no queue write to {address:#x} is pending and none has been stored in this run (the title's processor or a shader writes it, or its write was never submitted)")),
+        }
+    } else {
+        out.extend(writers);
+    }
+    for w in &watches {
+        let worker = match *w.worker.lock().unwrap() {
+            WorkerNow::Idle => "worker idle".to_string(),
+            WorkerNow::Busy => "worker submitting".to_string(),
+            WorkerNow::Waiting { address, func, reference, bytes, since } => {
+                let v = unsafe { if bytes == 8 { (address as *const u64).read_volatile() } else { (address as *const u32).read_volatile() as u64 } };
+                format!("worker in a memory wait at {address:#x} (func {func}, reference {reference:#x}; value now {v:#x}) for {:.1} s", now.duration_since(since).as_secs_f64())
+            }
+        };
+        let pending = w.pending.lock().unwrap();
+        let done = unsafe { w.fence.GetCompletedValue() };
+        let completer = match (pending.front(), *w.completer_since.lock().unwrap()) {
+            (Some((at, p)), Some(t)) => format!("completer waiting {:.1} s for the GPU work before {p} (fence value {at}, done {done}); {} items queued", now.duration_since(t).as_secs_f64(), pending.len()),
+            (Some((at, p)), None) => format!("completer at {p} (fence value {at}, done {done}); {} items queued", pending.len()),
+            (None, _) => format!("completer idle (fence done {done})"),
+        };
+        let gpu_waits: Vec<String> = w
+            .gpu_waits
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(f, v)| {
+                let c = unsafe { f.GetCompletedValue() };
+                (c < *v).then(|| format!("PC fence {:#x} to reach {v:#x} (now {c:#x})", windows::core::Interface::as_raw(f) as usize))
+            })
+            .collect();
+        let gpu = if gpu_waits.is_empty() { String::new() } else { format!("; its GPU waits for {}", gpu_waits.join(", ")) };
+        drop(pending);
+        let unfinished: Vec<usize> = w.submitted.lock().unwrap().iter().filter(|(v, _)| *v > done).map(|(_, p)| *p).collect();
+        let pieces = match unfinished.first() {
+            Some(first) => format!("; {} PC pieces not finished, the first (the GPU is on it or on a wait before it) {first:#x}: {}", unfinished.len(), piece_text(*first)),
+            None => String::new(),
+        };
+        out.push(format!("queue {}: {worker}; {completer}{gpu}{pieces}", w.name));
+    }
+    out
+}
+
+static REPORTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn print_report(headline: String, address: Option<u64>) {
+    crate::warn(format_args!("{headline}"));
+    if REPORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        let lines = match address {
+            Some(a) => stall_report(a),
+            None => stall_report(u64::MAX).into_iter().skip(1).collect(),
+        };
+        for l in lines {
+            crate::warn(format_args!("  {l}"));
+        }
+    }
+}
+
+struct Completer {
+    sender: mpsc::Sender<(u64, Done)>,
+    watch: Arc<Watch>,
+}
+
+impl Completer {
+    fn send(&self, item: (u64, Done)) -> Result<(), mpsc::SendError<(u64, Done)>> {
+        let p = match &item.1 {
+            Done::Write { address, value, .. } => Pending::Write { address: *address, value: *value },
+            Done::Signal(f, v) => Pending::Signal { pc_fence: crate::fence::pc_of(*f as *const crate::object::Header).map_or(0, |p| windows::core::Interface::as_raw(p) as usize), value: *v },
+            Done::ReadBack { .. } => Pending::ReadBack,
+            Done::Mark(_) => Pending::Mark,
+        };
+        self.watch.pending.lock().unwrap().push_back((item.0, p));
+        self.sender.send(item)
+    }
 }
 
 enum Done {
@@ -108,12 +380,25 @@ fn wait_fence(fence: &ID3D12Fence, value: u64, event: windows::Win32::Foundation
     }
 }
 
-fn complete_in_order(fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) {
+fn complete_in_order(fence: ID3D12Fence, watch: Arc<Watch>, receiver: mpsc::Receiver<(u64, Done)>) {
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     while let Ok((at, done)) = receiver.recv() {
         let t = std::time::Instant::now();
-        wait_fence(&fence, at, event);
+        *watch.completer_since.lock().unwrap() = Some(t);
+        wait_fence_reported(&fence, at, event, &watch);
+        *watch.completer_since.lock().unwrap() = None;
         add(0, t);
+        if let Done::Write { address, value, .. } = &done {
+            let v = match value {
+                Value::Plain(v) => *v,
+                Value::Timestamp => 0,
+            };
+            let mut s = STORED.lock().unwrap();
+            let m = s.get_or_insert_with(std::collections::HashMap::new);
+            if m.len() < 4096 || m.contains_key(address) {
+                m.insert(*address, (watch.name.clone(), v, std::time::Instant::now()));
+            }
+        }
         match done {
             Done::Write { address, value, bytes } => {
                 let v = match value {
@@ -149,21 +434,72 @@ fn complete_in_order(fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) 
                 let _ = s.send(());
             }
         }
+        watch.pending.lock().unwrap().pop_front();
     }
 }
 
-fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
-    let device = crate::device::device().expect("the device exists before its queues");
-    let pc = unsafe { &crate::device::state(device).pc };
-    let fence: ID3D12Fence = unsafe { pc.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.expect("a PC fence");
-    let (to_completer, completer_rx) = mpsc::channel::<(u64, Done)>();
+fn wait_fence_reported(fence: &ID3D12Fence, value: u64, event: windows::Win32::Foundation::HANDLE, watch: &Watch) {
+    use windows::Win32::System::Threading::WaitForSingleObject;
+    unsafe {
+        if fence.GetCompletedValue() >= value {
+            return;
+        }
+        if event.is_invalid() || fence.SetEventOnCompletion(value, event).is_err() {
+            let _ = fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default());
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut reported = false;
+        loop {
+            let ms = report_after().as_millis().clamp(1, u32::MAX as u128 - 1) as u32;
+            if WaitForSingleObject(event, ms) == windows::Win32::Foundation::WAIT_OBJECT_0 || fence.GetCompletedValue() >= value {
+                break;
+            }
+            if !reported {
+                reported = true;
+                let what = watch.pending.lock().unwrap().front().map(|(_, p)| p.to_string()).unwrap_or_default();
+                let address = match watch.pending.lock().unwrap().front() {
+                    Some((_, Pending::Write { address, .. })) => Some(*address),
+                    _ => None,
+                };
+                print_report(
+                    format!(
+                        "queue {}: the GPU work before {what} has not finished after {:.1} s (its fence value {value}, done {})",
+                        watch.name,
+                        started.elapsed().as_secs_f64(),
+                        fence.GetCompletedValue()
+                    ),
+                    address,
+                );
+            }
+        }
+        if reported {
+            crate::warn(format_args!("queue {}: the GPU work before fence value {value} finished after {:.1} s", watch.name, started.elapsed().as_secs_f64()));
+        }
+    }
+}
+
+fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receiver: mpsc::Receiver<Work>) {
+    let (to_completer_raw, completer_rx) = mpsc::channel::<(u64, Done)>();
     let cf = fence.clone();
-    std::thread::Builder::new().name("blackbebe queue completer".into()).spawn(move || complete_in_order(cf, completer_rx)).expect("a completer thread");
+    let cw = watch.clone();
+    std::thread::Builder::new().name("blackbebe queue completer".into()).spawn(move || complete_in_order(cf, cw, completer_rx)).expect("a completer thread");
+    let to_completer = Completer { sender: to_completer_raw, watch: watch.clone() };
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     let mut submitted = 0u64;
     let mut pending: Vec<Option<ID3D12CommandList>> = Vec::new();
-    let flush = |pending: &mut Vec<Option<ID3D12CommandList>>| {
+    let flush = |pending: &mut Vec<Option<ID3D12CommandList>>, submitted: u64| {
         if !pending.is_empty() {
+            {
+                let done = unsafe { fence.GetCompletedValue() };
+                let mut q = watch.submitted.lock().unwrap();
+                while q.front().is_some_and(|(v, _)| *v <= done) || q.len() > 4096 {
+                    q.pop_front();
+                }
+                for l in pending.iter().flatten() {
+                    q.push_back((submitted + 1, windows::core::Interface::as_raw(l) as usize));
+                }
+            }
             unsafe { queue.ExecuteCommandLists(pending) };
             crate::diagnose::removed_after(&format!("ExecuteCommandLists of {} title lists", pending.len()));
             pending.clear();
@@ -183,7 +519,10 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
         wait_fence(&fence, v, event);
         add(1, t);
     };
-    while let Ok(work) = receiver.recv() {
+    loop {
+        *watch.worker.lock().unwrap() = WorkerNow::Idle;
+        let Ok(work) = receiver.recv() else { break };
+        *watch.worker.lock().unwrap() = WorkerNow::Busy;
         match work {
             Work::Ops(ops) => {
                 for op in ops {
@@ -191,53 +530,74 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
                         Op::Pc(l) => pending.push(Some(windows::core::Interface::cast(&l).expect("a PC command list"))),
                         Op::Refresh(items) => crate::draw::refresh(&items),
                         Op::Copy { dst, src, bytes } => {
-                            flush(&mut pending);
+                            flush(&mut pending, submitted);
                             drain(&mut submitted);
                             copy_memory(dst, src, bytes);
                         }
                         Op::ReadBack { from, bytes, dst } => {
-                            flush(&mut pending);
+                            flush(&mut pending, submitted);
                             let at = mark(&mut submitted);
                             let _ = to_completer.send((at, Done::ReadBack { from, bytes, dst }));
                         }
                         Op::Write { address, value, bytes } => {
-                            flush(&mut pending);
+                            flush(&mut pending, submitted);
                             let at = mark(&mut submitted);
                             let _ = to_completer.send((at, Done::Write { address, value, bytes }));
                         }
                         Op::Wait { address, func, reference, mask, bytes } => {
-                            flush(&mut pending);
+                            flush(&mut pending, submitted);
                             let started = std::time::Instant::now();
                             let mut reported = false;
+                            *watch.worker.lock().unwrap() = WorkerNow::Waiting { address, func, reference, bytes, since: started };
+                            let mut v;
                             loop {
-                                let v = unsafe { if bytes == 8 { (address as *const u64).read_volatile() } else { (address as *const u32).read_volatile() as u64 } };
+                                v = unsafe { if bytes == 8 { (address as *const u64).read_volatile() } else { (address as *const u32).read_volatile() as u64 } };
                                 if compare(func, v & mask, reference) {
                                     break;
                                 }
-                                if !reported && started.elapsed().as_secs() >= 5 {
+                                if !reported && started.elapsed() >= report_after() {
                                     reported = true;
-                                    crate::trace(format_args!("queue wait at {address:#x} (func {func}, reference {reference:#x}) not satisfied after 5 s: value {v:#x}"));
+                                    print_report(
+                                        format!(
+                                            "queue {}: memory wait at {address:#x} (func {func}, mask {mask:#x}, reference {reference:#x}, {bytes} bytes) not satisfied after {:.1} s: value {v:#x}",
+                                            watch.name,
+                                            started.elapsed().as_secs_f64()
+                                        ),
+                                        Some(address),
+                                    );
                                 }
                                 std::thread::yield_now();
                             }
+                            if reported {
+                                crate::warn(format_args!("queue {}: memory wait at {address:#x} satisfied after {:.1} s (value {v:#x})", watch.name, started.elapsed().as_secs_f64()));
+                            }
+                            *watch.worker.lock().unwrap() = WorkerNow::Busy;
                             add(2, started);
                         }
                     }
                 }
-                flush(&mut pending);
+                flush(&mut pending, submitted);
             }
             Work::Signal(f, v) => {
-                flush(&mut pending);
+                flush(&mut pending, submitted);
                 let at = mark(&mut submitted);
                 let _ = to_completer.send((at, Done::Signal(f, v)));
             }
             Work::WaitFence(f, v) => {
-                flush(&mut pending);
+                flush(&mut pending, submitted);
+                {
+                    let mut g = watch.gpu_waits.lock().unwrap();
+                    g.retain(|(f, v)| unsafe { f.GetCompletedValue() } < *v);
+                    if g.len() >= 64 {
+                        g.remove(0);
+                    }
+                    g.push((f.clone(), v));
+                }
                 let _ = unsafe { queue.Wait(&f, v) };
                 crate::diagnose::removed_after("a queue Wait on a fence");
             }
             Work::Then(f) => {
-                flush(&mut pending);
+                flush(&mut pending, submitted);
                 drain(&mut submitted);
                 f();
             }

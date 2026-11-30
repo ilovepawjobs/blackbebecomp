@@ -102,6 +102,7 @@ fn new_piece(list_type: u32, allocator: &ID3D12CommandAllocator) -> Option<ID3D1
     let r: windows::core::Result<ID3D12GraphicsCommandList> = unsafe { crate::device::state(device).pc.CreateCommandList(0, crate::queue::pc_type(list_type), allocator, None) };
     match r {
         Ok(l) => {
+            crate::sched::piece_new(windows::core::Interface::as_raw(&l) as usize);
             if crate::diagnose::dred_on() {
                 let n = crate::diagnose::new_piece(windows::core::Interface::as_raw(&l) as usize);
                 let _ = unsafe { l.SetName(&windows::core::HSTRING::from(format!("bb-piece-{n}"))) };
@@ -436,8 +437,10 @@ unsafe extern "system" fn dispatch_mesh_x(this: *mut Header, x: u32, flags: u64,
     census_draw(this, false);
     crate::draw::dispatch_mesh(this, x, 1, 1, flags, payload);
 }
-unsafe extern "system" fn execute_indirect(this: *mut Header, _sig: *mut Header, _max: u32, _args: *mut Header, _ao: u64, _count: *mut Header, _co: u64) {
-    census_draw(this, false);
+unsafe extern "system" fn execute_indirect(this: *mut Header, sig: *mut Header, max: u32, args: *mut Header, ao: u64, count: *mut Header, co: u64) {
+    let compute = { let pso = unsafe { state(this) }.rec.lock().unwrap().pso; pso != 0 && unsafe { crate::pso::state(pso as *const Header) }.compute };
+    census_draw(this, compute);
+    crate::draw::execute_indirect(this, sig, max, args, ao, count, co);
 }
 
 fn graphics_table() -> *const usize {

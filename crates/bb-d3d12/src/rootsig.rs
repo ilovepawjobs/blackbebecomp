@@ -84,6 +84,12 @@ pub const SIZE: usize = 24;
 pub struct State {
     pub pc: ID3D12RootSignature,
     pub blob: Vec<u8>,
+    pub parsed: OnceLock<Parsed>,
+}
+
+pub struct Parsed {
+    pub layout: Vec<(u32, u32, u32)>,
+    pub heaps: (Option<u32>, Option<u32>),
 }
 
 pub unsafe fn state(rs: *const Header) -> &'static State {
@@ -132,6 +138,6 @@ pub unsafe extern "system" fn create_root_signature(device: *mut Header, _node_m
         }
     };
     let object = object::new_object(table(), SIZE);
-    unsafe { ((object as *mut u8).add(16) as *mut *mut State).write(Box::into_raw(Box::new(State { pc, blob: bytes }))) };
+    unsafe { ((object as *mut u8).add(16) as *mut *mut State).write(Box::into_raw(Box::new(State { pc, blob: bytes, parsed: OnceLock::new() }))) };
     unsafe { crate::common::hand_out(object, riid, out) }
 }
