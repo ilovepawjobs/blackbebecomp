@@ -480,7 +480,7 @@ impl Tx {
         };
         let base = i.bits(5, 0) * 2;
         let d = i.bits(12, 6);
-        if d + n > 106 {
+        if d + n > 108 {
             return err(format!("{} from a code address into special registers is not written yet", i.name));
         }
         let a = self.pc_pair(base)?;
@@ -674,6 +674,16 @@ mod tests {
                 _ => (s * (1.0 + m as f64 / 1024.0) * 2f64.powi(e as i32 - 15)) as f32,
             };
             assert_eq!(super::h16(f), h, "half {h:#06x}");
+        }
+    }
+
+    #[test]
+    fn code_loads_reject_destinations_past_vcc() {
+        for (d, op) in [(108u32, 0u32), (107, 1), (106, 2), (104, 3), (96, 4)] {
+            let bytes = words(&[0xBE941F00, 0xF400000A | (op << 18) | (d << 6), 0xFA000000, 0xBF810000]);
+            let ins = crate::decode::decode(&bytes).unwrap();
+            let e = with_code(&bytes, || translate_compute(&ins, 8 << 1 | 1 << 7, [64, 1, 1])).err().expect("special destination rejected");
+            assert!(e.0.contains("into special registers"), "{d}, {op}: {}", e.0);
         }
     }
 

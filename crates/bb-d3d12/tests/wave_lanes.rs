@@ -359,6 +359,121 @@ fn translated_scalar_exec_writes_preserve_the_other_half() {
 }
 
 #[test]
+fn translated_scalar_packing_writes_exec_halves() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("scalar packing test needs a device") };
+    for wave32 in [false, true] {
+        for high in [false, true] {
+            if wave32 && high { continue; }
+            for op in [50u32, 51, 52] {
+                for dynamic in [false, true] {
+                    let source = if dynamic { 8 } else { 128 };
+                    let words = [
+                        0x800AFF00 | source, 0x80001234,
+                        0x7E0202FF, 777,
+                        0x8000FF0A | (op << 23) | ((126 + high as u32) << 16), 0x12345678,
+                        0x7E020289, 0xBEFE04C1, 0xBF810000,
+                    ];
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let code = bb_shader::decode::decode(&bytes).unwrap();
+                    assert!(code[2].name.starts_with("S_PACK_"));
+                    let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                    let h = t.hlsl(0);
+                    let end = h.rfind('}').unwrap();
+                    let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4((bb_gid.x * 64u + bb_gidx) * 16u, uint4(v1, 0u, 0u, 0u));\n}}", &h[..end]);
+                    let values = unsafe { run(&dev, &queue, &h, 64, 16) }.expect("scalar packing executes");
+                    for (lane, value) in values.iter().enumerate() {
+                        let a = 0x80001234u32 + if dynamic { (lane / 64) as u32 } else { 0 };
+                        let packed = match op {
+                            50 => (a & 0xFFFF) | 0x56780000,
+                            51 => (a & 0xFFFF) | 0x12340000,
+                            _ => (a >> 16) | 0x12340000,
+                        };
+                        let local = lane as u32 % if wave32 { 32 } else { 64 };
+                        let selected = wave32 || (local >= 32) == high;
+                        let active = !selected || packed >> (local & 31) & 1 != 0;
+                        assert_eq!(value[0], if active { 9 } else { 777 }, "wave32 {wave32}, high {high}, op {op}, dynamic {dynamic}, lane {lane}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_scalar_add_immediates_write_vcc() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("scalar arithmetic test needs a device") };
+    for wave32 in [false, true] {
+        for d in [106u32, 107] {
+            for (base, immediate) in [(0u32, 228i16), (0x7FFFFFF8, 1), (0x80000000, -1), (0xFFFF8000, 32767), (0x7FFF8000, -32768)] {
+                let words = [
+                    0xBE800300 | (d << 16) | 8,
+                    0x8000FF00 | (d << 16) | d, base,
+                    0xB7800000 | (d << 16) | immediate as u16 as u32,
+                    0xBE940300 | d, 0x7E020214, 0x7E0402FD,
+                    0xBF810000,
+                ];
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                assert_eq!(code[2].name, "S_ADDK_I32");
+                let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                let h = t.hlsl(0);
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4((bb_gid.x * 64u + bb_gidx) * 16u, uint4(v1, v2, 0u, 0u));\n}}", &h[..end]);
+                let values = unsafe { run(&dev, &queue, &h, 64, 16) }.expect("scalar arithmetic executes");
+                for (lane, value) in values.iter().enumerate() {
+                    let input = base.wrapping_add((lane / 64) as u32) as i32;
+                    let (result, overflow) = input.overflowing_add(immediate as i32);
+                    assert_eq!(*value, [result as u32, overflow as u32, 0, 0], "wave32 {wave32}, d {d}, base {base:#x}, immediate {immediate}, lane {lane}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_code_loads_write_vcc() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("code load test needs a device") };
+    let table = [0x7FFFFFFFu32, 0x80000000, 0x01234567, 0xFEDCBA98, 0, 1, u32::MAX, 0x12345678];
+    for wave32 in [false, true] {
+        for buffer in [false, true] {
+            for dynamic in [false, true] {
+                for (d, count, op) in [(106u32, 1u32, 0u32), (107, 1, 0), (106, 2, 1), (104, 4, 2)] {
+                    let mut words = vec![
+                        0xBE941F00, 0xBE9603FF, 0,
+                        0x870A8C08,
+                        0xBEE803FF, 10, 0xBEE903FF, 11,
+                        0xBEEA03FF, 12, 0xBEEB03FF, 13,
+                        0xF400000A | ((op + if buffer { 8 } else { 0 }) << 18) | (d << 6), 0,
+                        0xBF8CC07F,
+                        0x7E02026A, 0x7E04026B, 0x7E060268, 0x7E080269,
+                        0xBF810000,
+                    ];
+                    let offset = words.len() as u32 * 4 - 4;
+                    words[2] = offset + table.len() as u32 * 4;
+                    words[13] = ((if dynamic { 10 } else { 125 }) << 25) | offset;
+                    words.extend(table);
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let code = bb_shader::decode::decode(&bytes).unwrap();
+                    let t = bb_shader::translate::with_code(&bytes, || {
+                        bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false)
+                    }).unwrap();
+                    let h = t.hlsl(0);
+                    let end = h.rfind('}').unwrap();
+                    let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4((bb_gid.x * 64u + bb_gidx) * 16u, uint4(v1, v2, v3, v4));\n}}", &h[..end]);
+                    let values = unsafe { run(&dev, &queue, &h, 64, 16) }.expect("code load executes");
+                    for (lane, value) in values.iter().enumerate() {
+                        let index = if dynamic { (lane / 64 & 12) / 4 } else { 0 };
+                        let mut registers = [10u32, 11, 12, 13];
+                        registers[(d - 104) as usize..(d - 104 + count) as usize].copy_from_slice(&table[index..index + count as usize]);
+                        assert_eq!(*value, [registers[2], registers[3], registers[0], registers[1]], "wave32 {wave32}, buffer {buffer}, dynamic {dynamic}, d {d}, count {count}, lane {lane}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn translated_scalar_buffer_loads_preserve_out_of_range_dwords() {
     let Some((dev, queue)) = (unsafe { device() }) else { return };
     for offset in [1008u32, 1016, 1024] {

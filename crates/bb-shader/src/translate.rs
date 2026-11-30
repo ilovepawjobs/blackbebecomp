@@ -1055,7 +1055,7 @@ impl Tx {
             "S_ADDK_I32" => {
                 let d = i.bits(22, 16);
                 let k = i.bits(15, 0) as u16 as i16 as i32;
-                if d >= 106 {
+                if d >= 108 {
                     return err(format!("S_ADDK_I32 on special register {d} is not written yet"));
                 }
                 match self.s[d as usize].clone() {
@@ -1779,6 +1779,7 @@ impl Tx {
     fn sop2(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(22, 16);
         let (a, b) = (i.src(7, 0), i.src(15, 8));
+        let pack_exec = matches!(d, 126 | 127) && matches!(i.name, "S_PACK_LL_B32_B16" | "S_PACK_LH_B32_B16" | "S_PACK_HH_B32_B16");
         if i.name == "S_BFM_B32" && matches!(d, 126 | 127) {
             let (x, y) = (self.u(a)?, self.u(b)?);
             let e = format!("(((1u << ({x} & 31u)) - 1u) << ({y} & 31u))");
@@ -1833,6 +1834,9 @@ impl Tx {
         }
         if let (S::Const(x), S::Const(y)) = (&sa, &sb) {
             if let Some((v, scc)) = const_sop2(i.name, *x, *y) {
+                if pack_exec {
+                    return self.scalar_exec(d, &format!("{v}u"));
+                }
                 if d >= 108 {
                     return err(format!("{} into special register {d} is not written yet", i.name));
                 }
@@ -1880,6 +1884,9 @@ impl Tx {
             "S_LSHL3_ADD_U32" => format!("({x} << 3u) + {y}"),
             _ => format!("({x} << 4u) + {y}"),
         };
+        if pack_exec {
+            return self.scalar_exec(d, &e);
+        }
         if d >= 108 {
             return err(format!("{} into special register {d} is not written yet", i.name));
         }
@@ -5102,6 +5109,10 @@ impl Tx {
     fn sval(&self, o: Operand) -> S {
         match o {
             Operand::Sgpr(n) => self.s[n as usize].clone(),
+            Operand::VccLo | Operand::VccHi => match &self.s[if o == Operand::VccLo { 106 } else { 107 }] {
+                S::Mask(_) | S::MaskHi(_) => S::Unknown,
+                value => value.clone(),
+            },
             Operand::Int(c) => S::Const(c as u32),
             Operand::Literal(l) => S::Const(l),
             Operand::Float(f) => S::Const(f.to_bits()),
@@ -8503,6 +8514,26 @@ mod h1_tests {
         ]);
         let tv = super::translate_exports_wave(super::Stage::Pixel, &vcchi_cselect, &[], None, Some(true)).unwrap_or_else(|e| panic!("{}", e.0));
         assert!(tv.hlsl(0).contains("scc != 0u ?"));
+    }
+
+    #[test]
+    fn scalar_vcc_immediates_preserve_constants_and_reject_special_destinations() {
+        for wave32 in [false, true] {
+            for d in [106u32, 107] {
+                let c = code(&[
+                    0xBE8003FF | (d << 16), 0x7FFFFFFF,
+                    0xB7800001 | (d << 16),
+                    0xBE940300 | d,
+                    0x7E020214, 0x7E0402FD, 0xBF810000,
+                ]);
+                let h = super::translate_compute_wave(&c, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap().hlsl(0);
+                assert!(h.contains("v1 = 2147483648u;") && h.contains("scc = 1u;"), "{h}");
+            }
+            for d in [108u32, 124, 125, 126, 127] {
+                let c = code(&[0xB7800001 | (d << 16), 0xBF810000]);
+                assert!(super::translate_compute_wave(&c, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).is_err(), "destination {d}");
+            }
+        }
     }
 
     #[test]
