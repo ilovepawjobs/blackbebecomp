@@ -216,8 +216,9 @@ impl Client {
                         } else if self.process != CONVERT_PCM && !self.decode_into(index, input, input_len, start, count, channels, output) {
                             error = XAPU_E_BAD_OPUS_PACKET;
                         } else {
-                            if self.process == CONVERT_PCM {
-                                unsafe { std::ptr::copy_nonoverlapping(input, output, bytes.min(input_len) as usize) };
+                            if self.process == CONVERT_PCM && bytes != 0 {
+                                let offset = start as usize * channels * 4;
+                                unsafe { std::ptr::copy_nonoverlapping(input.add(offset), output, bytes as usize) };
                             }
                             put(&mut r, 48, &count.to_le_bytes());
                             put(&mut r, 52, &bytes.to_le_bytes());
@@ -313,6 +314,113 @@ pub fn export(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct PcmClient(usize);
+
+    impl PcmClient {
+        fn new(channels: u32) -> Self {
+            let params = ConnectInput { process_type: CONVERT_PCM, max_stream_count: 1, max_queued_commands_per_stream: 1, base_data_length: 16, max_frame_count_per_output: 0, options: 0 };
+            let (mut data, mut handle) = ([0usize; 2], 0usize);
+            unsafe { assert_eq!(XApuConnect(&params, &mut data, &mut handle), S_OK) };
+            let client = Self(handle);
+            let mut command = [0u8; 64];
+            command[0..4].copy_from_slice(&ACTIVATE.to_le_bytes());
+            command[24..28].copy_from_slice(&channels.to_le_bytes());
+            let result = client.submit(&command);
+            assert_eq!(i32::from_le_bytes(result[44..48].try_into().unwrap()), S_OK);
+            client
+        }
+
+        fn submit(&self, command: &[u8; 64]) -> [u8; RESULT_SIZE] {
+            let mut result = [0u8; RESULT_SIZE];
+            unsafe {
+                assert_eq!(XApuEnqueueCommand(self.0, command.as_ptr(), std::ptr::null_mut()), S_OK);
+                assert_eq!(XApuDequeueResult(self.0, result.as_mut_ptr()), S_OK);
+            }
+            result
+        }
+    }
+
+    impl Drop for PcmClient {
+        fn drop(&mut self) {
+            unsafe { XApuDisconnect(self.0) };
+        }
+    }
+
+    fn check_pcm(channels: u32, first: u32, wanted: u32, capacity: usize, expected: &[f32], status: i32) {
+        let client = PcmClient::new(channels);
+        // Distinct samples expose both a frame-offset error and a channel-stride error.
+        let input: Vec<u8> = if channels == 1 { vec![10.0f32, 20.0, 30.0, 40.0] } else { vec![10.0f32, 11.0, 20.0, 21.0, 30.0, 31.0, 40.0, 41.0] }
+            .into_iter().flat_map(f32::to_le_bytes).collect();
+        let mut output = vec![0xA5u8; 8 + capacity + 8];
+        let out = unsafe { output.as_mut_ptr().add(8) };
+        let mut command = [0u8; 64];
+        command[0..4].copy_from_slice(&PROCESS.to_le_bytes());
+        command[32..36].copy_from_slice(&first.to_le_bytes());
+        command[36..40].copy_from_slice(&wanted.to_le_bytes());
+        command[40..44].copy_from_slice(&(input.len() as u32).to_le_bytes());
+        command[44..52].copy_from_slice(&(input.as_ptr() as usize).to_le_bytes());
+        command[52..56].copy_from_slice(&(capacity as u32).to_le_bytes());
+        command[56..64].copy_from_slice(&(out as usize).to_le_bytes());
+        let result = client.submit(&command);
+        assert_eq!(i32::from_le_bytes(result[44..48].try_into().unwrap()), status);
+        let expected: Vec<u8> = expected.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let mut guarded = vec![0xA5u8; output.len()];
+        guarded[8..8 + expected.len()].copy_from_slice(&expected);
+        assert_eq!(output, guarded, "samples, unused output capacity and both guards");
+        if status == S_OK {
+            assert_eq!(u32::from_le_bytes(result[24..28].try_into().unwrap()), OUTPUT_READY);
+            assert_eq!(u32::from_le_bytes(result[48..52].try_into().unwrap()), (expected.len() / (channels as usize * 4)) as u32);
+            assert_eq!(u32::from_le_bytes(result[52..56].try_into().unwrap()), expected.len() as u32);
+            assert_eq!(usize::from_le_bytes(result[56..64].try_into().unwrap()), out as usize);
+        }
+        assert_eq!(u32::from_le_bytes(result[68..72].try_into().unwrap()), input.len() as u32);
+        assert_eq!(usize::from_le_bytes(result[72..80].try_into().unwrap()), input.as_ptr() as usize);
+    }
+
+    #[test]
+    fn pcm_mono_nonzero_start() {
+        check_pcm(1, 2, 1, 4, &[30.0], S_OK);
+    }
+
+    #[test]
+    fn pcm_stereo_nonzero_start() {
+        check_pcm(2, 1, 2, 24, &[20.0, 21.0, 30.0, 31.0], S_OK);
+    }
+
+    #[test]
+    fn pcm_frame_zero_is_unchanged() {
+        check_pcm(1, 0, 2, 8, &[10.0, 20.0], S_OK);
+        check_pcm(2, 0, 1, 8, &[10.0, 11.0], S_OK);
+    }
+
+    #[test]
+    fn pcm_output_too_small_leaves_buffer_untouched() {
+        check_pcm(1, 1, 2, 7, &[], XAPU_E_BUFFER_TOO_SMALL);
+        check_pcm(2, 1, 2, 15, &[], XAPU_E_BUFFER_TOO_SMALL);
+        check_pcm(1, 1, 1, 0, &[], XAPU_E_BUFFER_TOO_SMALL);
+    }
+
+    #[test]
+    fn pcm_request_is_clamped_at_input_end() {
+        check_pcm(1, 3, u32::MAX, 4, &[40.0], S_OK);
+        check_pcm(2, 2, u32::MAX, 16, &[30.0, 31.0, 40.0, 41.0], S_OK);
+    }
+
+    #[test]
+    fn pcm_zero_requested_count_means_remaining_frames() {
+        check_pcm(1, 2, 0, 8, &[30.0, 40.0], S_OK);
+        check_pcm(2, 3, 0, 8, &[40.0, 41.0], S_OK);
+    }
+
+    #[test]
+    fn pcm_start_at_or_beyond_end_returns_zero_frames() {
+        for channels in [1, 2] {
+            check_pcm(channels, 4, 0, 0, &[], S_OK);
+            check_pcm(channels, 5, 1, 8, &[], S_OK);
+            check_pcm(channels, u32::MAX, u32::MAX, 0, &[], S_OK);
+        }
+    }
 
     #[test]
     fn opus_table_of_contents_gives_frame_counts() {
