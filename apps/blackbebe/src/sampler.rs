@@ -45,11 +45,8 @@ fn core_frame(ctx: &CONTEXT, stack: &[u64]) -> u32 {
     }
     for &w in stack {
         let w = w as usize;
-        if w >= base + 8 && w < base + size {
-            let b = |k: usize| unsafe { ((w - k) as *const u8).read() };
-            if b(5) == 0xE8 || (2..=7).any(|k| b(k) == 0xFF && (b(k - 1) >> 3) & 7 == 2) {
-                return (w - base) as u32;
-            }
+        if after_call(base, size, w) {
+            return (w - base) as u32;
         }
     }
     0
@@ -92,15 +89,19 @@ unsafe fn sample(thread: windows_sys::Win32::Foundation::HANDLE, ctx: &mut Align
     }
 }
 
-fn after_call(g: &Game, w: usize) -> bool {
-    if w < g.base + 8 || w >= g.base + g.size {
+fn after_call(base: usize, size: usize, w: usize) -> bool {
+    if !w.checked_sub(base).is_some_and(|offset| offset >= 8 && offset < size) {
         return false;
     }
-    let b = |k: usize| unsafe { ((w - k) as *const u8).read() };
-    if b(5) == 0xE8 {
-        return true;
+    let mut bytes = [0u8; 7];
+    for len in (2..=bytes.len()).rev() {
+        let mut read = 0usize;
+        let copied = unsafe { ReadProcessMemory(GetCurrentProcess(), (w - len) as *const _, bytes.as_mut_ptr().cast(), len, &mut read) };
+        if copied != 0 && read == len {
+            return len >= 5 && bytes[len - 5] == 0xE8 || (2..=len).any(|k| bytes[len - k] == 0xFF && (bytes[len - k + 1] >> 3) & 7 == 2);
+        }
     }
-    (2..=7).any(|k| b(k) == 0xFF && (b(k - 1) >> 3) & 7 == 2)
+    false
 }
 
 fn place_of(ctx: &CONTEXT, stack: &[u64]) -> (String, u32) {
@@ -112,7 +113,7 @@ fn place_of(ctx: &CONTEXT, stack: &[u64]) -> (String, u32) {
     }
     for &w in stack {
         let w = w as usize;
-        if after_call(g, w) {
+        if after_call(g.base, g.size, w) {
             return (module, function_of(g, (w - g.base) as u32).unwrap_or(0));
         }
     }
@@ -287,4 +288,44 @@ pub fn report(frames: u64) {
         total as f64 / 1e7 / wall,
         parts.join("; ")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::after_call;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+    #[test]
+    fn call_candidates_can_cross_unmapped_image_pages() {
+        struct Region(*mut core::ffi::c_void);
+        impl Drop for Region {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE) };
+            }
+        }
+        let region = Region(unsafe { VirtualAlloc(std::ptr::null(), 12288, MEM_RESERVE, PAGE_NOACCESS) });
+        assert!(!region.0.is_null());
+        let base = region.0 as usize;
+        let code = unsafe { VirtualAlloc((base + 8192) as *const _, 4096, MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_eq!(code as usize, base + 8192);
+        unsafe {
+            std::ptr::write_bytes(code, 0x90, 128);
+            std::ptr::copy_nonoverlapping([0xE8, 0, 0, 0, 0].as_ptr(), code, 5);
+            std::ptr::copy_nonoverlapping([0xFF, 0xD0].as_ptr(), code.add(32), 2);
+            std::ptr::copy_nonoverlapping([0xFF, 0x15, 0, 0, 0, 0].as_ptr(), code.add(64), 6);
+            std::ptr::copy_nonoverlapping([0xFF, 0xE0].as_ptr(), code.add(96), 2);
+        }
+        assert!(!after_call(base, 12288, base + 4096));
+        assert!(!after_call(base, 12288, base + 8192));
+        assert!(after_call(base, 12288, code as usize + 5));
+        assert!(after_call(base, 12288, code as usize + 34));
+        assert!(after_call(base, 12288, code as usize + 70));
+        unsafe { std::ptr::copy_nonoverlapping([0xFF, 0xD0].as_ptr(), code, 2) };
+        assert!(after_call(base, 12288, code as usize + 2));
+        assert!(!after_call(base, 12288, code as usize + 98));
+        assert!(!after_call(base, 12288, code as usize + 120));
+        assert!(!after_call(base, 12288, base + 12288));
+        assert!(!after_call(base, 12288, base - 1));
+        assert!(!after_call(usize::MAX - 4, 16, usize::MAX));
+    }
 }
