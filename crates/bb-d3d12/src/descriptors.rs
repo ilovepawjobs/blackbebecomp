@@ -454,6 +454,7 @@ pub unsafe extern "system" fn create_sampler(_device: *mut Header, desc: *const 
         if let Some(d) = desc.as_ref() {
             crate::device::state(device).pc.CreateSampler(d, handle);
         }
+        keep_sampler_desc(number, desc.as_ref().copied().map(SamplerDesc::Basic));
         write_record(dest, KIND_SAMPLER, number);
     }
 }
@@ -626,6 +627,7 @@ pub unsafe extern "system" fn create_placed_unordered_access_view_x(device: *mut
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct SamplerDescX {
     pub flags: u32,
     pub filter_mag: u32,
@@ -645,6 +647,34 @@ pub struct SamplerDescX {
     pub anisotropy_threshold: u32,
     pub comparison_func: u32,
     pub border_color: [f32; 4],
+    pub performance_mip: u32,
+    pub performance_z: u32,
+    pub min_mip_slope_u: u32,
+    pub min_mip_offset_u: u32,
+    pub min_mip_slope_v_or_w: u32,
+    pub min_mip_offset_v_or_w: u32,
+}
+
+#[derive(Clone, Copy)]
+pub enum SamplerDesc {
+    Basic(windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC),
+    Extended(SamplerDescX),
+}
+
+static SAMPLER_DESCS: Mutex<Option<std::collections::HashMap<u64, SamplerDesc>>> = Mutex::new(None);
+
+fn keep_sampler_desc(number: u64, desc: Option<SamplerDesc>) {
+    let mut all = SAMPLER_DESCS.lock().unwrap();
+    let all = all.get_or_insert_with(Default::default);
+    if let Some(desc) = desc {
+        all.insert(number, desc);
+    } else {
+        all.remove(&number);
+    }
+}
+
+pub fn sampler_desc(number: u64) -> Option<SamplerDesc> {
+    SAMPLER_DESCS.lock().unwrap().as_ref()?.get(&number).copied()
 }
 
 pub fn pc_sampler(x: &SamplerDescX) -> windows::Win32::Graphics::Direct3D12::D3D12_SAMPLER_DESC {
@@ -683,6 +713,7 @@ pub unsafe extern "system" fn create_sampler_x(_device: *mut Header, desc: *cons
         if let Some(x) = desc.as_ref() {
             crate::device::state(device).pc.CreateSampler(&pc_sampler(x), handle);
         }
+        keep_sampler_desc(number, desc.as_ref().copied().map(SamplerDesc::Extended));
         write_record(dest, KIND_SAMPLER, number);
     }
 }

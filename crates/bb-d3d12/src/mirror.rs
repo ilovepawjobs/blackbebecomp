@@ -865,6 +865,31 @@ fn view_words(va: u64, r: crate::resource::ResourceDesc, desc: crate::descriptor
     Ok(texture_layout_words(texture_view_words(words, desc), &r, desc))
 }
 
+pub fn sampler_words(desc: crate::descriptors::SamplerDesc) -> Words {
+    use crate::descriptors::SamplerDesc;
+    let mut words = Words::default();
+    let color = match desc {
+        SamplerDesc::Basic(d) => d.BorderColor,
+        SamplerDesc::Extended(d) => {
+            if d.flags & !0x13f != 0 || [d.performance_mip, d.performance_z, d.min_mip_slope_u, d.min_mip_offset_u, d.min_mip_slope_v_or_w, d.min_mip_offset_v_or_w].iter().any(|&v| v != 0) {
+                return words;
+            }
+            d.border_color
+        }
+    };
+    let kind = if color == [0.0; 4] {
+        0
+    } else if color == [0.0, 0.0, 0.0, 1.0] {
+        1
+    } else if color == [1.0; 4] {
+        2
+    } else {
+        return words;
+    };
+    words.set(3, 0, 32, kind << 30);
+    words
+}
+
 pub fn console_words(slot: u64) -> Result<Words, String> {
     use crate::descriptors::*;
     let (kind, n) = unsafe { read_record(slot) }.ok_or_else(|| format!("no descriptor record at {slot:#x} (its dwords are read as values)"))?;
@@ -880,7 +905,7 @@ pub fn console_words(slot: u64) -> Result<Words, String> {
             let r = rs.desc;
             view_words(rs.va, r.desc(), desc)
         }
-        KIND_SAMPLER => Err("a sampler's dwords read as values are not written yet (its S# is not recorded)".into()),
+        KIND_SAMPLER => sampler_desc(n).map(sampler_words).ok_or_else(|| "a sampler with no recorded description".into()),
         k => Err(format!("the dwords of a descriptor of kind {k} read as values")),
     }
 }
@@ -912,6 +937,99 @@ pub(super) fn draw_desc_word(slot: u64, word: u8) -> Result<u32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn sampler_words_match_native_descriptors() {
+        use crate::descriptors::{SamplerDesc, SamplerDescX};
+        assert_eq!(std::mem::size_of::<SamplerDescX>(), 108);
+        let path = std::env::var_os("BLACKBEBE_SAMPLER_CASES").expect("native sampler cases");
+        let cases = std::fs::read_to_string(path).unwrap();
+        let mut count = 0;
+        for line in cases.lines().filter(|line| !line.is_empty()) {
+            let fields: Vec<u32> = line.split_whitespace().map(|word| u32::from_str_radix(word, 16).unwrap()).collect();
+            let desc = match fields[0] {
+                0 => {
+                    assert_eq!(fields.len(), 18);
+                    SamplerDesc::Basic(unsafe { fields.as_ptr().add(1).cast::<D3D12_SAMPLER_DESC>().read_unaligned() })
+                }
+                1 => {
+                    assert_eq!(fields.len(), 32);
+                    SamplerDesc::Extended(unsafe { fields.as_ptr().add(1).cast::<SamplerDescX>().read_unaligned() })
+                }
+                _ => panic!("unknown sampler input"),
+            };
+            let words = sampler_words(desc);
+            let reads = translate::WordReads { bits: [0, 0, 0, u32::MAX, 0, 0, 0, 0], zero: vec![] };
+            words.check(&reads).unwrap();
+            assert_eq!(words.w[3], fields[fields.len() - 1], "native sampler case {count}");
+            assert_eq!(words.known, [0, 0, 0, u32::MAX, 0, 0, 0, 0]);
+            count += 1;
+        }
+        assert!(count >= 120);
+        println!("native sampler cases: {count}");
+    }
+
+    #[test]
+    fn sampler_words_reject_unmeasured_fields() {
+        use crate::descriptors::{SamplerDesc, SamplerDescX};
+        let d = D3D12_SAMPLER_DESC { BorderColor: [0.5; 4], ..Default::default() };
+        assert_eq!(sampler_words(SamplerDesc::Basic(d)).known, [0; 8]);
+        let d = D3D12_SAMPLER_DESC { BorderColor: [0.0; 4], ..Default::default() };
+        let words = sampler_words(SamplerDesc::Basic(d));
+        for word in [0, 1, 2, 4, 5, 6, 7] {
+            let mut reads = translate::WordReads::default();
+            reads.bits[word] = u32::MAX;
+            assert!(words.check(&reads).is_err());
+        }
+        let mut d: SamplerDescX = unsafe { std::mem::zeroed() };
+        d.flags = 0x200;
+        assert_eq!(sampler_words(SamplerDesc::Extended(d)).known, [0; 8]);
+        d.flags = 0;
+        d.min_mip_offset_u = 1;
+        assert_eq!(sampler_words(SamplerDesc::Extended(d)).known, [0; 8]);
+    }
+
+    #[test]
+    #[ignore]
+    fn sampler_records_preserve_copied_descriptions() {
+        use crate::descriptors::{SamplerDescX, copy_descriptors_simple, create_sampler, create_sampler_x};
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, crate::S_OK);
+        let device = crate::device::device().unwrap();
+        let mut source = [0u64; 2];
+        let mut copied = [0u64; 2];
+        let source = source.as_mut_ptr() as u64;
+        let copied = copied.as_mut_ptr() as u64;
+        for extended in [false, true] {
+            for (color, expected) in [([0.0; 4], 0), ([0.0, 0.0, 0.0, 1.0], 0x40000000), ([1.0; 4], 0x80000000)] {
+                let d = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER(0x15), AddressU: D3D12_TEXTURE_ADDRESS_MODE(3), AddressV: D3D12_TEXTURE_ADDRESS_MODE(3), AddressW: D3D12_TEXTURE_ADDRESS_MODE(3), MaxAnisotropy: 1, ComparisonFunc: D3D12_COMPARISON_FUNC(1), BorderColor: color, MaxLOD: 15.0, ..Default::default() };
+                unsafe {
+                    if extended {
+                        let mut x: SamplerDescX = std::mem::zeroed();
+                        x.filter_mag = 1;
+                        x.filter_min = 1;
+                        x.filter_mip = 2;
+                        x.filter_z = 2;
+                        x.address_u = 3;
+                        x.address_v = 3;
+                        x.address_w = 3;
+                        x.max_lod = 15.0;
+                        x.max_anisotropy = 1;
+                        x.comparison_func = 1;
+                        x.border_color = color;
+                        create_sampler_x(device, &x, source);
+                    } else {
+                        create_sampler(device, &d, source);
+                    }
+                    copy_descriptors_simple(device, 1, copied, source, 1);
+                    let replacement = D3D12_SAMPLER_DESC { BorderColor: [0.5; 4], ..d };
+                    create_sampler(device, &replacement, source);
+                }
+                assert_eq!(console_words(copied).unwrap().w[3], expected);
+                assert_eq!(console_words(source).unwrap().known, [0; 8]);
+            }
+        }
+    }
 
     #[test]
     #[ignore]
