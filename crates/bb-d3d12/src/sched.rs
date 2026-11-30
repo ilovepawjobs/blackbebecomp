@@ -1,21 +1,31 @@
 
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY,
+    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_RANGE,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12QueryHeap, ID3D12Resource,
+};
 use windows::core::Interface;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Value {
     Plain(u64),
-    Timestamp,
+    GpuTimestamp,
+    SystemTimestamp,
 }
 
 #[derive(Clone)]
 pub enum Op {
     Pc(ID3D12GraphicsCommandList),
     Indirect(std::sync::Arc<crate::indirect::Call>),
-    Write { address: u64, value: Value, bytes: u8 },
-    Wait { address: u64, func: u32, reference: u64, mask: u64, bytes: u8 },
+    Write { address: u64, value: Value, bytes: u8, flags: u32, confirm: bool },
+    Wait { address: u64, func: u32, reference: u64, mask: u64, bytes: u8, flags: u32 },
     Refresh(Vec<(u64, u64, usize)>),
     Copy { dst: u64, src: u64, bytes: u64 },
     ReadBack { from: windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64, dst: u64 },
@@ -62,14 +72,109 @@ pub fn start(name: &str, queue: ID3D12CommandQueue) -> Arc<Worker> {
     Arc::new(Worker { sender: Mutex::new(sender) })
 }
 
+enum DoneValue {
+    Plain(u64),
+    GpuTimestamp { buffer: ID3D12Resource, offset: u64 },
+    GpuTimestampFallback,
+    SystemTimestamp,
+}
+
 enum Done {
-    Write { address: u64, value: Value, bytes: u8 },
+    Write { address: u64, value: DoneValue, bytes: u8, release: Option<mpsc::Sender<()>> },
     Signal(usize, u64),
     ReadBack { from: windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64, dst: u64 },
     Mark(mpsc::Sender<()>),
 }
 
 unsafe impl Send for Done {}
+
+const TIMESTAMP_SLOTS: usize = 64;
+
+struct TimestampSlot {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    release: Option<mpsc::Receiver<()>>,
+}
+
+struct TimestampRing {
+    heap: ID3D12QueryHeap,
+    buffer: ID3D12Resource,
+    slots: Vec<TimestampSlot>,
+    next: usize,
+}
+
+impl TimestampRing {
+    fn new(queue: &ID3D12CommandQueue) -> Result<Self, String> {
+        let queue_type = unsafe { queue.GetDesc() }.Type;
+        let heap_type = if queue_type == D3D12_COMMAND_LIST_TYPE_COPY {
+            D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP
+        } else if queue_type == D3D12_COMMAND_LIST_TYPE_DIRECT || queue_type == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+            D3D12_QUERY_HEAP_TYPE_TIMESTAMP
+        } else {
+            return Err(format!("queue type {} does not support timestamp queries", queue_type.0));
+        };
+        let device = crate::device::device().ok_or("no D3D12 device for timestamp queries")?;
+        let pc = unsafe { &crate::device::state(device).pc };
+        let query_desc = D3D12_QUERY_HEAP_DESC { Type: heap_type, Count: TIMESTAMP_SLOTS as u32, NodeMask: 0 };
+        let mut heap: Option<ID3D12QueryHeap> = None;
+        unsafe { pc.CreateQueryHeap(&query_desc, &mut heap) }.map_err(|e| format!("CreateQueryHeap for GPU timestamps: {e}"))?;
+        let heap = heap.ok_or("CreateQueryHeap returned no timestamp heap")?;
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: (TIMESTAMP_SLOTS * std::mem::size_of::<u64>()) as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe {
+            pc.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &buffer_desc,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut buffer,
+            )
+        }.map_err(|e| format!("CreateCommittedResource for GPU timestamps: {e}"))?;
+        let buffer = buffer.ok_or("CreateCommittedResource returned no timestamp buffer")?;
+        let mut slots = Vec::with_capacity(TIMESTAMP_SLOTS);
+        for _ in 0..TIMESTAMP_SLOTS {
+            let allocator: ID3D12CommandAllocator = unsafe { pc.CreateCommandAllocator(queue_type) }
+                .map_err(|e| format!("CreateCommandAllocator for GPU timestamps: {e}"))?;
+            let list: ID3D12GraphicsCommandList = unsafe { pc.CreateCommandList(0, queue_type, &allocator, None) }
+                .map_err(|e| format!("CreateCommandList for GPU timestamps: {e}"))?;
+            unsafe { list.Close() }.map_err(|e| format!("Close timestamp command list: {e}"))?;
+            slots.push(TimestampSlot { allocator, list, release: None });
+        }
+        Ok(Self { heap, buffer, slots, next: 0 })
+    }
+
+    fn record(&mut self, queue: &ID3D12CommandQueue) -> Result<(u64, ID3D12Resource, mpsc::Sender<()>), String> {
+        let index = self.next;
+        self.next = (self.next + 1) % self.slots.len();
+        let slot = &mut self.slots[index];
+        if let Some(release) = slot.release.take() {
+            release.recv().map_err(|_| "timestamp slot completion channel closed".to_owned())?;
+        }
+        unsafe {
+            slot.allocator.Reset().map_err(|e| format!("Reset timestamp allocator: {e}"))?;
+            slot.list.Reset(&slot.allocator, None).map_err(|e| format!("Reset timestamp command list: {e}"))?;
+            slot.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, index as u32);
+            slot.list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, index as u32, 1, &self.buffer, (index * 8) as u64);
+            slot.list.Close().map_err(|e| format!("Close timestamp command list: {e}"))?;
+            let list: ID3D12CommandList = slot.list.cast().map_err(|e| format!("Cast timestamp command list: {e}"))?;
+            queue.ExecuteCommandLists(&[Some(list)]);
+        }
+        crate::diagnose::removed_after("ExecuteCommandLists of a GPU timestamp query");
+        let (release_tx, release_rx) = mpsc::channel();
+        slot.release = Some(release_rx);
+        Ok(((index * 8) as u64, self.buffer.clone(), release_tx))
+    }
+}
 
 static WAITED: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
@@ -112,22 +217,48 @@ fn wait_fence(fence: &ID3D12Fence, value: u64, event: windows::Win32::Foundation
 
 pub(crate) fn queue_trace(args: std::fmt::Arguments<'_>) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("BLACKBEBE_TRACE_QUEUES").is_some()) {
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if *ON.get_or_init(|| std::env::var_os("BLACKBEBE_TRACE_QUEUES").is_some())
+        && COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 50000
+    {
         crate::warn(args);
     }
 }
 
-fn complete_in_order(queue: usize, fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) {
+fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fence, receiver: mpsc::Receiver<(u64, Done)>) {
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
+    let gpu_frequency = unsafe { pc_queue.GetTimestampFrequency() }.unwrap_or(0);
+    let mut timestamp_mapping: Option<(ID3D12Resource, usize)> = None;
+    queue_trace(format_args!("queue {queue:#x} host GPU timestamp frequency {gpu_frequency}"));
     while let Ok((at, done)) = receiver.recv() {
         let t = std::time::Instant::now();
         wait_fence(&fence, at, event);
         add(0, t);
         match done {
-            Done::Write { address, value, bytes } => {
+            Done::Write { address, value, bytes, release } => {
                 let v = match value {
-                    Value::Plain(v) => v,
-                    Value::Timestamp => {
+                    DoneValue::Plain(v) => v,
+                    DoneValue::GpuTimestamp { buffer, offset } => {
+                        if timestamp_mapping.as_ref().is_none_or(|(mapped, _)| mapped.as_raw() != buffer.as_raw()) {
+                            let mut p = std::ptr::null_mut();
+                            if unsafe { buffer.Map(0, None, Some(&mut p)) }.is_ok() && !p.is_null() {
+                                timestamp_mapping = Some((buffer.clone(), p as usize));
+                            } else {
+                                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                                if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                    crate::warn(format_args!("queue {queue:#x} GPU timestamp readback buffer could not be mapped"));
+                                }
+                            }
+                        }
+                        if let Some((_, mapped)) = timestamp_mapping.as_ref() {
+                            let host = unsafe { ((*mapped as *const u8).add(offset as usize) as *const u64).read_volatile() };
+                            crate::queue::scale_gpu_timestamp(host, gpu_frequency)
+                        } else {
+                            gpu_timestamp_fallback(queue, &pc_queue, gpu_frequency)
+                        }
+                    }
+                    DoneValue::GpuTimestampFallback => gpu_timestamp_fallback(queue, &pc_queue, gpu_frequency),
+                    DoneValue::SystemTimestamp => {
                         let mut t = 0i64;
                         unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut t) };
                         t as u64
@@ -139,28 +270,60 @@ fn complete_in_order(queue: usize, fence: ID3D12Fence, receiver: mpsc::Receiver<
                         w.push(address);
                     }
                 }
-                let Some(target) = crate::gpupages::translate(address) else {
-                    crate::warn(format_args!("queue {queue:#x} memory write at {address:#x} targets a null GPU page"));
-                    continue;
-                };
-                unsafe {
-                    if bytes == 8 {
-                        (target as *mut u64).write_volatile(v);
-                    } else {
-                        (target as *mut u32).write_volatile(v as u32);
+                if let Some(target) = crate::gpupages::translate(address) {
+                    unsafe {
+                        if bytes == 8 {
+                            (target as *mut u64).write_volatile(v);
+                        } else {
+                            (target as *mut u32).write_volatile(v as u32);
+                        }
                     }
+                    queue_trace(format_args!("queue {queue:#x} completed memory write at fence {at:#x}: {address:#x} (CPU {target:#x}) = {v:#x}, {bytes} bytes"));
+                } else {
+                    crate::warn(format_args!("queue {queue:#x} memory write at {address:#x} targets a null GPU page"));
                 }
-                queue_trace(format_args!("queue {queue:#x} completed memory write at fence {at:#x}: {address:#x} (CPU {target:#x}) = {v:#x}, {bytes} bytes"));
+                if let Some(release) = release {
+                    let _ = release.send(());
+                }
             }
             Done::Signal(f, v) => {
                 if let Some(ms) = std::env::var("BLACKBEBE_GPU_DELAY_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
                     std::thread::sleep(std::time::Duration::from_millis(ms));
                 }
                 crate::fence::complete(f as *mut crate::object::Header, v);
+                queue_trace(format_args!("queue {queue:#x} completed guest fence signal {f:#x} = {v:#x}"));
             }
             Done::ReadBack { from, bytes, dst } => crate::query::read_back(from, bytes, dst),
             Done::Mark(s) => {
                 let _ = s.send(());
+            }
+        }
+    }
+    if let Some((buffer, _)) = timestamp_mapping {
+        unsafe { buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+    }
+}
+
+fn gpu_timestamp_fallback(queue: usize, pc_queue: &ID3D12CommandQueue, gpu_frequency: u64) -> u64 {
+    let mut gpu = 0u64;
+    let mut cpu = 0u64;
+    match unsafe { pc_queue.GetClockCalibration(&mut gpu, &mut cpu) } {
+        Ok(()) => crate::queue::scale_gpu_timestamp(gpu, gpu_frequency),
+        Err(e) => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                crate::warn(format_args!("queue {queue:#x} GPU clock calibration failed: {e}"));
+            }
+            let mut qpc = 0i64;
+            let mut qpc_frequency = 0i64;
+            unsafe {
+                windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut qpc);
+                windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut qpc_frequency);
+            }
+            if qpc_frequency > 0 && gpu_frequency != 0 {
+                crate::queue::scale_gpu_timestamp((qpc.max(0) as u128 * gpu_frequency as u128 / qpc_frequency as u128) as u64, gpu_frequency)
+            } else {
+                qpc as u64
             }
         }
     }
@@ -172,11 +335,14 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
     let fence: ID3D12Fence = unsafe { pc.CreateFence(0, windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE) }.expect("a PC fence");
     let (to_completer, completer_rx) = mpsc::channel::<(u64, Done)>();
     let cf = fence.clone();
+    let cq = queue.clone();
     let queue_id = queue.as_raw() as usize;
-    std::thread::Builder::new().name("blackbebe queue completer".into()).spawn(move || complete_in_order(queue_id, cf, completer_rx)).expect("a completer thread");
+    std::thread::Builder::new().name("blackbebe queue completer".into()).spawn(move || complete_in_order(queue_id, cq, cf, completer_rx)).expect("a completer thread");
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     let mut submitted = 0u64;
     let mut pending: Vec<Option<ID3D12CommandList>> = Vec::new();
+    let mut timestamp_ring = None;
+    let mut timestamp_ring_failed = false;
     let flush = |pending: &mut Vec<Option<ID3D12CommandList>>| {
         if !pending.is_empty() {
             unsafe { queue.ExecuteCommandLists(pending) };
@@ -222,17 +388,56 @@ fn run(queue: ID3D12CommandQueue, receiver: mpsc::Receiver<Work>) {
                             let at = mark(&mut submitted);
                             let _ = to_completer.send((at, Done::ReadBack { from, bytes, dst }));
                         }
-                        Op::Write { address, value, bytes } => {
+                        Op::Write { address, value, bytes, flags, confirm } => {
                             flush(&mut pending);
+                            queue_trace(format_args!("queue {queue_id:#x} memory write: {address:#x} = {value:?}, {bytes} bytes, flags {flags:#x}, confirm {confirm}"));
+                            let (value, release) = match value {
+                                Value::Plain(v) => (DoneValue::Plain(v), None),
+                                Value::SystemTimestamp => (DoneValue::SystemTimestamp, None),
+                                Value::GpuTimestamp => {
+                                    if timestamp_ring.is_none() && !timestamp_ring_failed {
+                                        match TimestampRing::new(&queue) {
+                                            Ok(ring) => {
+                                                queue_trace(format_args!("queue {queue_id:#x} created a {TIMESTAMP_SLOTS}-slot GPU timestamp ring"));
+                                                timestamp_ring = Some(ring);
+                                            }
+                                            Err(e) => {
+                                                timestamp_ring_failed = true;
+                                                crate::warn(format_args!("queue {queue_id:#x} GPU timestamp query ring unavailable: {e}"));
+                                            }
+                                        }
+                                    }
+                                    if let Some(ring) = timestamp_ring.as_mut().filter(|_| !timestamp_ring_failed) {
+                                        match ring.record(&queue) {
+                                            Ok((offset, buffer, release)) => (DoneValue::GpuTimestamp { buffer, offset }, Some(release)),
+                                            Err(e) => {
+                                                timestamp_ring_failed = true;
+                                                crate::warn(format_args!("queue {queue_id:#x} GPU timestamp query failed: {e}"));
+                                                (DoneValue::GpuTimestampFallback, None)
+                                            }
+                                        }
+                                    } else {
+                                        (DoneValue::GpuTimestampFallback, None)
+                                    }
+                                }
+                            };
                             let at = mark(&mut submitted);
-                            queue_trace(format_args!("queue {queue_id:#x} memory write at fence {at:#x}: {address:#x} = {value:?}, {bytes} bytes"));
-                            let _ = to_completer.send((at, Done::Write { address, value, bytes }));
+                            let _ = to_completer.send((at, Done::Write { address, value, bytes, release }));
+                            if confirm {
+                                let (s, r) = mpsc::channel();
+                                let _ = to_completer.send((at, Done::Mark(s)));
+                                let _ = r.recv();
+                                queue_trace(format_args!("queue {queue_id:#x} write confirmation completed at fence {at:#x}: {address:#x}"));
+                            }
                         }
-                        Op::Wait { address, func, reference, mask, bytes } => {
+                        Op::Wait { address, func, reference, mask, bytes, flags } => {
                             flush(&mut pending);
                             let at = mark(&mut submitted);
+                            let (s, r) = mpsc::channel();
+                            let _ = to_completer.send((at, Done::Mark(s)));
+                            let _ = r.recv();
                             let target = crate::gpupages::translate(address).map(|p| format!("{p:#x}")).unwrap_or_else(|| "unmapped".into());
-                            queue_trace(format_args!("queue {queue_id:#x} memory wait after fence {at:#x}: {address:#x} (CPU {target}), func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes"));
+                            queue_trace(format_args!("queue {queue_id:#x} memory wait after completed fence {at:#x}: {address:#x} (CPU {target}), func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes, flags {flags:#x}"));
                             let started = std::time::Instant::now();
                             let mut reported = false;
                             loop {
@@ -302,10 +507,10 @@ mod tests {
             let range = crate::gpupages::Range { kind: 0, start: 1, count: 1 };
             assert_eq!(crate::gpupages::copy_page_mappings_x(queue, address, 1, &range, pool, 2, 0), crate::S_OK);
             worker.send(Work::Ops(vec![
-                Op::Write { address: address + 64, value: Value::Plain(reference), bytes: 8 },
-                Op::Write { address: address + 80, value: Value::Plain(0x7654_3210), bytes: 4 },
-                Op::Wait { address: address + 256, func: 3, reference, mask: u64::MAX, bytes: 8 },
-                Op::Wait { address: address + 272, func: 3, reference: 0xBA98, mask: 0xFFFF, bytes: 4 },
+                Op::Write { address: address + 64, value: Value::Plain(reference), bytes: 8, flags: 0, confirm: false },
+                Op::Write { address: address + 80, value: Value::Plain(0x7654_3210), bytes: 4, flags: 0, confirm: false },
+                Op::Wait { address: address + 256, func: 3, reference, mask: u64::MAX, bytes: 8, flags: 0 },
+                Op::Wait { address: address + 272, func: 3, reference: 0xBA98, mask: 0xFFFF, bytes: 4, flags: 0 },
             ]));
             let (send, receive) = mpsc::channel();
             worker.send(Work::Then(Box::new(move || { send.send(()).unwrap(); })));

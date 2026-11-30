@@ -1,11 +1,12 @@
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, RtlLookupFunctionEntry, RtlVirtualUnwind};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW};
 
 static IMAGES: Mutex<Vec<(String, usize, usize)>> = Mutex::new(Vec::new());
 static REPORTED: AtomicU32 = AtomicU32::new(0);
+static XERROR_REPORT: AtomicUsize = AtomicUsize::new(0);
 
 const CONTINUE_SEARCH: i32 = 0;
 
@@ -154,6 +155,44 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 
 pub fn install() {
     unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+}
+
+pub fn hook_x_error_report(real: usize) -> usize {
+    XERROR_REPORT.store(real, Relaxed);
+    x_error_report as *const () as usize
+}
+
+unsafe extern "system" fn x_error_report(hr: i32, message: *const u8) {
+    let mut buffer = [0u8; 512];
+    let mut read = 0usize;
+    let ok = if message.is_null() {
+        0
+    } else {
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                message.cast(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut read,
+            )
+        }
+    };
+    let text = if message.is_null() {
+        "<null>".to_owned()
+    } else if ok == 0 || read == 0 {
+        format!("<unreadable {message:p}>")
+    } else {
+        let len = buffer[..read].iter().position(|b| *b == 0).unwrap_or(read);
+        let suffix = if len == read { "..." } else { "" };
+        format!("{}{}", String::from_utf8_lossy(&buffer[..len]), suffix)
+    };
+    eprintln!("Blackbebe: XErrorReport({hr:#010x}, {text:?})");
+    let real = XERROR_REPORT.load(Relaxed);
+    if real != 0 {
+        let f: unsafe extern "system" fn(i32, *const u8) = unsafe { std::mem::transmute(real) };
+        unsafe { f(hr, message) };
+    }
 }
 
 pub fn watchdog(seconds: u64) {

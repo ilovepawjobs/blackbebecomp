@@ -173,6 +173,7 @@ pub unsafe extern "system" fn get_proc_address(handle: *mut c_void, name: *const
         let runtime = with(|r| r.images[i].name.eq_ignore_ascii_case("xgameruntime.dll"));
         match (&import, exported) {
             (ImportName::Name { name, .. }, Some(real)) if runtime && name == "QueryApiImpl" => Some(crate::xuser::hook(real)),
+            (ImportName::Name { name, .. }, Some(real)) if runtime && name == "XErrorReport" => Some(crate::crash::hook_x_error_report(real)),
             _ => exported,
         }
     } else if let Some(dll) = console_name(h) {
@@ -186,6 +187,7 @@ pub unsafe extern "system" fn get_proc_address(handle: *mut c_void, name: *const
         let runtime = pc_module_file(handle).is_some_and(|p| p.to_ascii_lowercase().ends_with("xgameruntime.dll"));
         match (&import, pc) {
             (ImportName::Name { name, .. }, Some(real)) if runtime && name == "QueryApiImpl" => Some(crate::xuser::hook(real)),
+            (ImportName::Name { name, .. }, Some(real)) if runtime && name == "XErrorReport" => Some(crate::crash::hook_x_error_report(real)),
             _ => pc,
         }
     };

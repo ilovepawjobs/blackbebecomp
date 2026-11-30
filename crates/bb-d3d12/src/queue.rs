@@ -63,18 +63,38 @@ unsafe extern "system" fn get_desc(this: *mut Header, out: *mut QueueDesc) {
     unsafe { out.write(state(this).desc) };
 }
 
-unsafe extern "system" fn get_timestamp_frequency(this: *mut Header, out: *mut u64) -> HRESULT {
-    match unsafe { state(this).pc.GetTimestampFrequency() } {
-        Ok(f) => {
-            unsafe { out.write(f) };
+pub const XBOX_GPU_TIMESTAMP_FREQUENCY: u64 = 99_750_000;
+
+pub fn scale_gpu_timestamp(value: u64, host_frequency: u64) -> u64 {
+    if host_frequency == 0 {
+        return value;
+    }
+    (value as u128 * XBOX_GPU_TIMESTAMP_FREQUENCY as u128 / host_frequency as u128).min(u64::MAX as u128) as u64
+}
+
+unsafe extern "system" fn get_timestamp_frequency(_this: *mut Header, out: *mut u64) -> HRESULT {
+    unsafe { out.write(XBOX_GPU_TIMESTAMP_FREQUENCY) };
+    S_OK
+}
+
+unsafe extern "system" fn get_clock_calibration(this: *mut Header, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
+    let queue = unsafe { &state(this).pc };
+    let frequency = match unsafe { queue.GetTimestampFrequency() } {
+        Ok(f) => f,
+        Err(e) => return e.code().0,
+    };
+    let mut host_gpu = 0u64;
+    let mut host_cpu = 0u64;
+    match unsafe { queue.GetClockCalibration(&mut host_gpu, &mut host_cpu) } {
+        Ok(()) => {
+            unsafe {
+                gpu.write(scale_gpu_timestamp(host_gpu, frequency));
+                cpu.write(host_cpu);
+            }
             S_OK
         }
         Err(e) => e.code().0,
     }
-}
-
-unsafe extern "system" fn get_clock_calibration(this: *mut Header, gpu: *mut u64, cpu: *mut u64) -> HRESULT {
-    unsafe { state(this).pc.GetClockCalibration(gpu, cpu) }.map(|_| S_OK).unwrap_or_else(|e| e.code().0)
 }
 
 fn table() -> *const usize {
@@ -129,6 +149,13 @@ mod tests {
     fn dma_queues_are_copy_queues_on_the_pc() {
         assert_eq!(super::pc_type(16), windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COPY);
         assert_eq!(super::pc_type(2), windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    }
+
+    #[test]
+    fn host_gpu_timestamps_are_scaled_to_the_xbox_frequency() {
+        assert_eq!(super::scale_gpu_timestamp(1_000_000_000, 1_000_000_000), 99_750_000);
+        assert_eq!(super::scale_gpu_timestamp(500_000_000, 1_000_000_000), 49_875_000);
+        assert_eq!(super::scale_gpu_timestamp(123, 0), 123);
     }
 }
 

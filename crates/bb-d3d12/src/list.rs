@@ -239,46 +239,93 @@ pub fn push(this: *mut Header, op: Op) {
     r.current = new_piece(s.desc.list_type, &a);
 }
 
-fn value_of(value: u64, flags: u32) -> Value {
-    if flags & 0x3 != 0 { Value::Timestamp } else { Value::Plain(value) }
+fn value_of_bop(value: u64, bytes: u8, flags: u32) -> Value {
+    if bytes != 8 {
+        return Value::Plain(value);
+    }
+    match flags & 0x3 {
+        0x1 => Value::GpuTimestamp,
+        0x2 => Value::SystemTimestamp,
+        _ => Value::Plain(value),
+    }
 }
 
-unsafe extern "system" fn write32_bop(this: *mut Header, address: u64, value: u32, _flush: u32, flags: u32) {
-    push(this, Op::Write { address, value: value_of(value as u64, flags), bytes: 4 });
+fn value_of_top(value: u64, bytes: u8, flags: u32) -> Value {
+    if bytes != 8 {
+        return Value::Plain(value);
+    }
+    match flags & 0xc {
+        0x4 => Value::GpuTimestamp,
+        0x8 => Value::SystemTimestamp,
+        _ => Value::Plain(value),
+    }
 }
 
-unsafe extern "system" fn write64_bop(this: *mut Header, address: u64, value: u64, _flush: u32, flags: u32) {
-    push(this, Op::Write { address, value: value_of(value, flags), bytes: 8 });
+#[cfg(test)]
+mod timestamp_value_tests {
+    use super::{value_of_bop, value_of_top, Value};
+
+    #[test]
+    fn bottom_of_pipe_flags_select_their_clock_domain() {
+        assert!(matches!(value_of_bop(7, 8, 0), Value::Plain(7)));
+        assert!(matches!(value_of_bop(7, 8, 1), Value::GpuTimestamp));
+        assert!(matches!(value_of_bop(7, 8, 2), Value::SystemTimestamp));
+        assert!(matches!(value_of_bop(7, 4, 1), Value::Plain(7)));
+    }
+
+    #[test]
+    fn top_of_pipe_flags_select_their_clock_domain() {
+        assert!(matches!(value_of_top(7, 8, 0), Value::Plain(7)));
+        assert!(matches!(value_of_top(7, 8, 4), Value::GpuTimestamp));
+        assert!(matches!(value_of_top(7, 8, 8), Value::SystemTimestamp));
+        assert!(matches!(value_of_top(7, 8, 3), Value::Plain(7)));
+        assert!(matches!(value_of_top(7, 4, 4), Value::Plain(7)));
+    }
 }
 
-unsafe extern "system" fn write32_bop2(this: *mut Header, address: u64, value: u32, _sync: u32, _control: u32, flags: u32) {
-    push(this, Op::Write { address, value: value_of(value as u64, flags), bytes: 4 });
+unsafe extern "system" fn write32_bop(this: *mut Header, address: u64, value: u32, flush: u32, flags: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write32: {address:#x} = {value:#x}, flush {flush:#x}, flags {flags:#x}"));
+    push(this, Op::Write { address, value: value_of_bop(value as u64, 4, flags), bytes: 4, flags, confirm: false });
 }
 
-unsafe extern "system" fn write64_bop2(this: *mut Header, address: u64, value: u64, _sync: u32, _control: u32, flags: u32) {
-    push(this, Op::Write { address, value: value_of(value, flags), bytes: 8 });
+unsafe extern "system" fn write64_bop(this: *mut Header, address: u64, value: u64, flush: u32, flags: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write64: {address:#x} = {value:#x}, flush {flush:#x}, flags {flags:#x}"));
+    push(this, Op::Write { address, value: value_of_bop(value, 8, flags), bytes: 8, flags, confirm: false });
+}
+
+unsafe extern "system" fn write32_bop2(this: *mut Header, address: u64, value: u32, sync: u32, control: u32, flags: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write32x2: {address:#x} = {value:#x}, sync {sync:#x}, control {control:#x}, flags {flags:#x}"));
+    push(this, Op::Write { address, value: value_of_bop(value as u64, 4, flags), bytes: 4, flags, confirm: false });
+}
+
+unsafe extern "system" fn write64_bop2(this: *mut Header, address: u64, value: u64, sync: u32, control: u32, flags: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} bottom-of-pipe write64x2: {address:#x} = {value:#x}, sync {sync:#x}, control {control:#x}, flags {flags:#x}"));
+    push(this, Op::Write { address, value: value_of_bop(value, 8, flags), bytes: 8, flags, confirm: false });
 }
 
 unsafe extern "system" fn write32_top(this: *mut Header, address: u64, value: u32, flags: u32) {
     crate::sched::queue_trace(format_args!("list {this:p} top-of-pipe write32: {address:#x} = {value:#x}, flags {flags:#x}"));
-    push(this, Op::Write { address, value: value_of(value as u64, flags >> 2), bytes: 4 });
+    push(this, Op::Write { address, value: value_of_top(value as u64, 4, flags), bytes: 4, flags, confirm: flags & 1 != 0 });
 }
 
 unsafe extern "system" fn write64_top(this: *mut Header, address: u64, value: u64, flags: u32) {
     crate::sched::queue_trace(format_args!("list {this:p} top-of-pipe write64: {address:#x} = {value:#x}, flags {flags:#x}"));
-    push(this, Op::Write { address, value: value_of(value, flags >> 2), bytes: 8 });
+    push(this, Op::Write { address, value: value_of_top(value, 8, flags), bytes: 8, flags, confirm: flags & 1 != 0 });
 }
 
-unsafe extern "system" fn write32_bos(this: *mut Header, address: u64, value: u32, _stage: u32) {
-    push(this, Op::Write { address, value: Value::Plain(value as u64), bytes: 4 });
+unsafe extern "system" fn write32_bos(this: *mut Header, address: u64, value: u32, stage: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} bottom-of-shader write32: {address:#x} = {value:#x}, stage {stage}"));
+    push(this, Op::Write { address, value: Value::Plain(value as u64), bytes: 4, flags: 0, confirm: false });
 }
 
-unsafe extern "system" fn wait32(this: *mut Header, address: u64, func: u32, reference: u32, mask: u32, _flags: u32) {
-    push(this, Op::Wait { address, func, reference: reference as u64, mask: mask as u64, bytes: 4 });
+unsafe extern "system" fn wait32(this: *mut Header, address: u64, func: u32, reference: u32, mask: u32, flags: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} wait32: {address:#x}, func {func}, reference {reference:#x}, mask {mask:#x}, flags {flags:#x}"));
+    push(this, Op::Wait { address, func, reference: reference as u64, mask: mask as u64, bytes: 4, flags });
 }
 
-unsafe extern "system" fn wait64(this: *mut Header, address: u64, func: u32, reference: u64, _flags: u32) {
-    push(this, Op::Wait { address, func, reference, mask: u64::MAX, bytes: 8 });
+unsafe extern "system" fn wait64(this: *mut Header, address: u64, func: u32, reference: u64, flags: u32) {
+    crate::sched::queue_trace(format_args!("list {this:p} wait64: {address:#x}, func {func}, reference {reference:#x}, flags {flags:#x}"));
+    push(this, Op::Wait { address, func, reference, mask: u64::MAX, bytes: 8, flags });
 }
 
 unsafe extern "system" fn clear_render_target_view(this: *mut Header, rtv: u64, color: *const [f32; 4], rect_count: u32, rects: *const windows::Win32::Foundation::RECT) {
@@ -675,20 +722,29 @@ mod barrier_tests {
                 let (actual, bytes) = writes[n];
                 n += 1;
                 assert_eq!(bytes, if half == 0 { 8 } else { 4 });
-                match actual {
-                    Value::Plain(v) => {
+                match (half, actual) {
+                    (0, Value::Plain(v)) => {
                         assert_eq!(flags & 12, 0, "timestamp flags {flags:#x} wrote a literal");
-                        assert_eq!(v, if half == 0 { value } else { value as u32 as u64 });
+                        assert_eq!(v, value);
                     }
-                    Value::Timestamp => assert_ne!(flags & 12, 0, "literal flags {flags:#x} wrote a timestamp"),
+                    (0, Value::GpuTimestamp) => assert_eq!(flags & 12, 4, "flags {flags:#x} selected a GPU timestamp"),
+                    (0, Value::SystemTimestamp) => assert_eq!(flags & 12, 8, "flags {flags:#x} selected a system timestamp"),
+                    (1, Value::Plain(v)) => {
+                        assert_eq!(flags & 12, 0, "32-bit timestamp flags {flags:#x} wrote a literal");
+                        assert_eq!(v, value as u32 as u64);
+                    }
+                    (1, _) => panic!("32-bit top write flags {flags:#x} selected a timestamp"),
+                    (other, _) => panic!("unexpected top write width {other}"),
                 }
             }
         }
         for flags in 0..3 {
             for half in 0..2 {
-                match writes[16 + flags * 2 + half].0 {
-                    Value::Plain(v) => { assert_eq!(flags, 0); assert_eq!(v, value); }
-                    Value::Timestamp => assert_ne!(flags, 0),
+                match (flags, writes[16 + flags * 2 + half].0) {
+                    (0, Value::Plain(v)) => assert_eq!(v, value),
+                    (1, Value::GpuTimestamp) => {}
+                    (2, Value::SystemTimestamp) => {}
+                    _ => panic!("BOP flags {flags:#x} selected the wrong timestamp kind"),
                 }
             }
         }

@@ -583,6 +583,44 @@ fn branch_target(index: &At, i: &Instr) -> Option<usize> {
     index.get(&(at as usize)).copied()
 }
 
+fn branch_latches(code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Vec<Option<usize>>, Error> {
+    if lo >= hi {
+        return Ok(Vec::new());
+    }
+    if hi > code.len() {
+        return err(format!("branch latch range {lo}..{hi} exceeds {} instructions", code.len()));
+    }
+    let mut latches = vec![None; hi - lo];
+    for b in lo..hi {
+        if is_branch(code[b].name) {
+            if let Some(target) = branch_target(index, &code[b]).filter(|&target| (lo..hi).contains(&target)) {
+                latches[target - lo] = Some(b);
+            }
+        }
+    }
+    Ok(latches)
+}
+
+#[cfg(test)]
+mod branch_latch_tests {
+    use super::{branch_latches, At};
+
+    #[test]
+    fn empty_and_inverted_ranges_have_no_latches() {
+        let code = [];
+        let index = At::new();
+        assert!(branch_latches(&code, &index, 0, 0).unwrap().is_empty());
+        assert!(branch_latches(&code, &index, 1, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn nonempty_ranges_must_fit_the_instruction_stream() {
+        let code = [];
+        let index = At::new();
+        assert!(branch_latches(&code, &index, 0, 1).is_err());
+    }
+}
+
 fn err<T>(m: String) -> Result<T, Error> {
     Err(Error(m))
 }
@@ -3415,13 +3453,14 @@ impl Tx {
     }
 
     fn block(&mut self, code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Flow, Error> {
+        let latches = branch_latches(code, index, lo, hi)?;
         let mut k = lo;
         while k < hi {
             self.close_skip(k)?;
             if self.stage == Stage::Mesh {
                 self.mesh_point();
             }
-            if let Some(latch) = (k..hi).rev().find(|&b| is_branch(code[b].name) && branch_target(index, &code[b]) == Some(k)) {
+            if let Some(latch) = latches[k - lo] {
                 self.h25_loop(code, index, k, latch);
                 match self.h19_waterfall(code, k, latch) {
                     Ok(Some(next)) => k = next,
