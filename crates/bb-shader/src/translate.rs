@@ -1331,8 +1331,8 @@ impl Tx {
                 let x = self.fmod(i, 0, a)?;
                 let u = self.u(a)?;
                 let e = match i.name {
-                    "V_CVT_I32_F32" => format!("uint(int(clamp(trunc({x}), -2147483648.0f, 2147483647.0f)))"),
-                    "V_CVT_U32_F32" => format!("uint(clamp(trunc({x}), 0.0f, 4294967295.0f))"),
+                    "V_CVT_I32_F32" => format!("(isnan({x}) ? 0u : ({x} >= 2147483648.0f ? 0x7FFFFFFFu : ({x} <= -2147483648.0f ? 0x80000000u : uint(int(trunc({x}))))))"),
+                    "V_CVT_U32_F32" => format!("(isnan({x}) || {x} <= 0.0f ? 0u : ({x} >= 4294967296.0f ? 0xFFFFFFFFu : uint(trunc({x}))))"),
                     "V_CVT_FLR_I32_F32" => format!("uint(int(floor({x})))"),
                     "V_CVT_RPI_I32_F32" => format!("uint(int(floor({x} + 0.5f)))"),
                     "V_CVT_F32_I32" => self.fout(i, format!("float(int({u}))")),

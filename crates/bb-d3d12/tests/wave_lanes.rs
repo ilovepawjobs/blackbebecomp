@@ -537,3 +537,58 @@ fn translated_exec_reads_overwritten_mask_halves() {
         }
     }
 }
+
+#[test]
+fn translated_float_to_integer_conversions_saturate() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    let cases = [
+        (0x0000_0000u32, 0u32, 0u32),
+        (0x8000_0000, 0, 0),
+        (0x3FE0_0000, 1, 1),
+        (0xBFE0_0000, u32::MAX, 0),
+        (0x3F00_0000, 0, 0),
+        (0xBF00_0000, 0, 0),
+        (0x4EFF_FFFF, 0x7FFF_FF80, 0x7FFF_FF80),
+        (0x4F00_0000, 0x7FFF_FFFF, 0x8000_0000),
+        (0x4F00_0001, 0x7FFF_FFFF, 0x8000_0100),
+        (0xCEFF_FFFF, 0x8000_0080, 0),
+        (0xCF00_0000, 0x8000_0000, 0),
+        (0xCF00_0001, 0x8000_0000, 0),
+        (0x4F7F_FFFF, 0x7FFF_FFFF, 0xFFFF_FF00),
+        (0x4F80_0000, 0x7FFF_FFFF, u32::MAX),
+        (0x4F80_0001, 0x7FFF_FFFF, u32::MAX),
+        (0x7F7F_FFFF, 0x7FFF_FFFF, u32::MAX),
+        (0xFF7F_FFFF, 0x8000_0000, 0),
+        (0x7F80_0000, 0x7FFF_FFFF, u32::MAX),
+        (0xFF80_0000, 0x8000_0000, 0),
+        (0x7FC0_0000, 0, 0),
+        (0xFFC0_0000, 0, 0),
+        (0x7F80_0001, 0, 0),
+        (0xFFFF_FFFF, 0, 0),
+        (0x0000_0001, 0, 0),
+        (0x8000_0001, 0, 0),
+    ];
+    for wave32 in [true, false] {
+        for (input, signed, unsigned) in cases {
+            for varying in [false, true] {
+                let words = [0x7E04_02FF, input, 0x7E06_1102, 0x7E08_0F02, 0xBF81_0000];
+                let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                let mut h = t.hlsl(0);
+                if varying {
+                    let assign = format!("v2 = {input}u;");
+                    assert!(h.contains(&assign));
+                    h = h.replace(&assign, &format!("v2 = (bb_gidx & 1u) == 0u ? {input}u : 0u;"));
+                }
+                let end = h.rfind('}').unwrap();
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(v3, v4, 0u, 0u));\n}}\n", &h[..end]);
+                let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated shader executes");
+                for (lane, value) in output.iter().enumerate() {
+                    let expected = if varying && lane & 1 != 0 { [0; 4] } else { [signed, unsigned, 0, 0] };
+                    assert_eq!(*value, expected, "wave32 {wave32}, varying {varying}, input {input:#010x}, lane {lane}");
+                }
+            }
+        }
+    }
+}
