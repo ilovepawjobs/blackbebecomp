@@ -5143,6 +5143,7 @@ impl Tx {
             Some(r) => (true, r),
             None => (false, i.name.strip_prefix("IMAGE_SAMPLE").unwrap_or("?")),
         };
+        let (suffix, g16) = suffix.strip_suffix("_G16").map(|s| (s, true)).unwrap_or((suffix, false));
         if !matches!((gather, suffix), (false, "" | "_LZ" | "_L" | "_B" | "_C" | "_C_LZ" | "_D" | "_D_CL") | (true, "_LZ" | "_LZ_O")) {
             return err(format!("{} is not written yet", i.name));
         }
@@ -5175,7 +5176,7 @@ impl Tx {
         if dim == 3 && (grad || gather) {
             return err(format!("{} of dimension {dim} is not written yet", i.name));
         }
-        let gdims = if matches!(dim, 4 | 5) { body - 1 } else { body };
+        let gdims: u32 = if matches!(dim, 4 | 5) { body - 1 } else { body };
         if gather && !matches!(dim, 1 | 5) {
             return err(format!("{} of dimension {dim} is not written yet", i.name));
         }
@@ -5183,7 +5184,8 @@ impl Tx {
         let bias_n = off_n + if suffix == "_B" { 1 } else { 0 };
         let cmp_at = bias_n;
         let grad_at = bias_n + cmp as u32;
-        let before = grad_at + if grad { 2 * gdims } else { 0 };
+        let grad_words = if g16 { 2 * gdims.div_ceil(2) } else { 2 * gdims };
+        let before = grad_at + if grad { grad_words } else { 0 };
         let before = if a16 && suffix == "_B" { 2 } else { before };
         let comp = |t: &mut Tx, k: u32| -> String {
             if a16 {
@@ -5215,8 +5217,17 @@ impl Tx {
                 format!("(r{t}.{f}(r{sm}, {c}, {z})).xxxx")
             }
             (false, "_D" | "_D_CL") => {
-                let dx: Vec<String> = (grad_at..grad_at + gdims).map(|k| comp(self, k)).collect();
-                let dy: Vec<String> = (grad_at + gdims..grad_at + 2 * gdims).map(|k| comp(self, k)).collect();
+                let derivative = |t: &mut Tx, direction: u32, k: u32| {
+                    let slot = grad_at + if g16 { direction * gdims.div_ceil(2) + k / 2 } else { direction * gdims + k };
+                    let v = t.vgpr(addr_reg(i, vaddr, slot));
+                    if g16 {
+                        if k % 2 == 0 { format!("f16tof32({v} & 0xFFFFu)") } else { format!("f16tof32({v} >> 16)") }
+                    } else {
+                        format!("asfloat({v})")
+                    }
+                };
+                let dx: Vec<String> = (0..gdims).map(|k| derivative(self, 0, k)).collect();
+                let dy: Vec<String> = (0..gdims).map(|k| derivative(self, 1, k)).collect();
                 let clamp = if suffix == "_D_CL" {
                     let lod = comp(self, before + body);
                     let offset = ["0", "int2(0, 0)", "int3(0, 0, 0)"][gdims as usize - 1];

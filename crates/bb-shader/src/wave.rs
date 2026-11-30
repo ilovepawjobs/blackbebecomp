@@ -1000,8 +1000,8 @@ fn mimg_addr_count(i: &Instr) -> u32 {
         }
     }
     if has("D") || has("CD") {
-        let gradients = if matches!(i.bits(5, 3), 4 | 5) { coords - 1 } else { coords.min(3) };
-        c += 2 * gradients;
+        let gradients: u32 = if matches!(i.bits(5, 3), 4 | 5) { coords - 1 } else { coords.min(3) };
+        c += 2 * if has("G16") { gradients.div_ceil(2) } else { gradients };
     }
     if n.contains("_MIP") {
         c += 1;
@@ -1059,12 +1059,14 @@ mod tests {
     #[test]
     fn image_array_gradients_exclude_the_slice() {
         for (dim, coords, gradients) in [(0, 1, 1), (1, 2, 2), (2, 3, 3), (4, 2, 1), (5, 3, 2)] {
-            for (op, clamp) in [(0xF0880F00, 0), (0xF08C0F00, 1)] {
+            for (op, clamp) in [(0xF0880F00, 0), (0xF08C0F00, 1), (0xF0880F01, 0), (0xF08C0F01, 1)] {
                 let words: [u32; 3] = [op | dim << 3, 0x00820414, 0xBF810000];
                 let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
                 let ins = crate::decode::decode(&bytes).unwrap();
                 let (reads, _) = super::vgpr_fields(&ins[0]);
-                assert_eq!(reads, vec![(20, coords + 2 * gradients + clamp)]);
+                let gradients: u32 = gradients;
+                let words = if op & 1 == 1 { gradients.div_ceil(2) } else { gradients };
+                assert_eq!(reads, vec![(20, coords + 2 * words + clamp)]);
             }
         }
     }

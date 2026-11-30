@@ -9,6 +9,7 @@ pub(super) fn d16_sample_default() -> bool {
 impl Tx {
     pub(super) fn h13_step(&mut self, i: &Instr) -> Option<Result<(), Error>> {
         match i.name {
+            "V_ADD_NC_U16" if i.format == Format::Vop3a => Some(self.add_u16(i)),
             "V_RSQ_F16" | "V_SQRT_F16" if i.format == Format::Vop1 => Some(self.root16(i)),
             "V_CVT_PK_U16_U32" | "V_CVT_PK_I16_I32" if i.format == Format::Vop3a => Some(self.cvt_pk16(i)),
             "V_FMA_F16" if i.format == Format::Vop3a && i.bits(14, 11) != 0 && i.bits(60, 59) == 0 => Some(self.fma16_sel(i)),
@@ -16,6 +17,34 @@ impl Tx {
             "V_PK_FMA_F16" if [i.src(40, 32), i.src(49, 41), i.src(58, 50)].iter().any(|o| pk_const(*o)) => Some(self.pk_fma16_const(i)),
             _ => None,
         }
+    }
+
+    fn add_u16(&mut self, i: &Instr) -> Result<(), Error> {
+        if i.bits(10, 8) != 0 || i.bits(13, 13) != 0 || i.bits(63, 59) != 0 {
+            return err("V_ADD_NC_U16 with input or output modifiers is not written yet".into());
+        }
+        let (a, b, _, d) = self.vop_srcs(i);
+        let mut operands = Vec::new();
+        for (k, operand) in [a, b].into_iter().enumerate() {
+            if matches!(operand, Operand::Float(_)) {
+                return err("V_ADD_NC_U16 with a floating inline constant is not written yet".into());
+            }
+            let shift = 16 * i.bits(11 + k as u32, 11 + k as u32);
+            if shift != 0 && matches!(operand, Operand::Int(n) if n != 0) {
+                return err("V_ADD_NC_U16 with a high-half inline integer is not written yet".into());
+            }
+            let x = self.u(operand)?;
+            operands.push(format!("(({x} >> {shift}) & 0xFFFFu)"));
+        }
+        let sum = format!("({} + {})", operands[0], operands[1]);
+        let value = if i.bits(15, 15) == 1 { format!("min({sum}, 0xFFFFu)") } else { format!("({sum} & 0xFFFFu)") };
+        let v = self.vgpr(d);
+        if i.bits(14, 14) == 1 {
+            self.line(format!("{v} = ({v} & 0x0000FFFFu) | ({value} << 16);"));
+        } else {
+            self.line(format!("{v} = {value};"));
+        }
+        Ok(())
     }
 
     fn root16(&mut self, i: &Instr) -> Result<(), Error> {
@@ -247,13 +276,58 @@ mod tests {
     }
 
     #[test]
+    fn unsigned_short_add_handles_literals_and_rejects_modifiers() {
+        let h = cs(&[0x7E0002FF, 0xDEADBEEF, 0xD7030000, 0x000100FF, 0x3000, 0xBF810000]);
+        assert!(!h.contains("v0 & 0xFFFF0000u") && h.contains("((12288u >> 0) & 0xFFFFu)"), "{h}");
+        dxc(&h, "cs_6_6", "u16_add_literal");
+        for (first, second) in [(0xD7030100, 0x02020702), (0xD7030000, 0x22020702), (0xD7030000, 0x020206F2)] {
+            let ins = crate::decode::decode(&words(&[first, second, 0xBF810000])).unwrap();
+            let e = translate_compute(&ins, RSRC2, [64, 1, 1]).err().expect("unsupported unsigned short modifier").0;
+            assert!(e.contains("V_ADD_NC_U16 with"), "{e}");
+        }
+        for constant in [129, 192, 193, 208] {
+            for (first, second) in [(0xD7030800, 0x00020000 | constant), (0xD7031000, 0x00000100 | constant << 9)] {
+                let ins = crate::decode::decode(&words(&[first, second, 0xBF810000])).unwrap();
+                let e = translate_compute(&ins, RSRC2, [64, 1, 1]).err().expect("unsupported inline integer half").0;
+                assert!(e.contains("high-half inline integer"), "{e}");
+            }
+        }
+    }
+
+    #[test]
+    fn sample_half_gradients_keep_vector_padding() {
+        for (dim, coords, gradients) in [(0, 1, 1u32), (1, 2, 2), (2, 3, 3), (4, 2, 1), (5, 3, 2)] {
+            for clamp in [false, true] {
+                let code = words(&[
+                    0xBE850380,
+                    0xF40C0202, 0xFA000000,
+                    0xF4080402, 0xFA000020,
+                    (if clamp { 0xF08C0F01 } else { 0xF0880F01 }) | dim << 3, 0x00820414,
+                    0xBF810000,
+                ]);
+                let ins = crate::decode::decode(&code).unwrap();
+                assert_eq!(ins[3].name, if clamp { "IMAGE_SAMPLE_D_CL_G16" } else { "IMAGE_SAMPLE_D_G16" });
+                let registers = 2 * gradients.div_ceil(2);
+                assert_eq!(crate::translate::h30::uses(&ins[3]).reads, (20..20 + registers + coords + clamp as u32).collect::<Vec<_>>());
+                let h = translate_compute(&ins, RSRC2, [64, 1, 1]).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
+                assert!(h.contains("f16tof32(v20 & 0xFFFFu)") && h.contains(&format!("f16tof32(v{} & 0xFFFFu)", 20 + gradients.div_ceil(2))), "{h}");
+                if gradients == 3 {
+                    assert!(h.contains("f16tof32(v21 & 0xFFFFu)") && !h.contains("f16tof32(v21 >> 16)"), "{h}");
+                }
+                dxc(&h, "cs_6_6", &format!("half_grad_{dim}_{clamp}"));
+            }
+        }
+    }
+
+    #[test]
     fn sample_grad_clamp_rejects_unimplemented_modifiers() {
         for (sample, operands, expected) in [
             (0xF08C0F08, vec![0x40820414], "with A16"),
+            (0xF08C0F09, vec![0x40820414], "with A16"),
             (0xF08D0F08, vec![0x00820414], "with D16, TFE or LWE"),
             (0xF08E0F08, vec![0x00820414], "with D16, TFE or LWE"),
             (0xF08C0F18, vec![0x00820414], "of dimension 3"),
-            (0xF08C0F0B, vec![0x00820403, 0x01020004], "IMAGE_SAMPLE_D_CL_G16 is not written yet"),
+            (0xF0AC0F0B, vec![0x00820403, 0x01020004], "IMAGE_SAMPLE_C_D_CL_G16 is not written yet"),
         ] {
             let mut w = vec![0xBE850380, 0xF40C0202, 0xFA000000, 0xF4080402, 0xFA000020, sample];
             w.extend(operands);

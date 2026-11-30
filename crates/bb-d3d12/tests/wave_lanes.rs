@@ -659,3 +659,37 @@ fn translated_native_mesh_outputs_match_source() {
         }
     }
 }
+
+#[test]
+fn translated_u16_add_selects_halves() {
+    let Some((dev, queue)) = (unsafe { device() }) else { panic!("u16 addition test needs a device") };
+    for selectors in 0..8u32 {
+        for clamp in [false, true] {
+            let flags = (selectors & 3) << 11 | (selectors >> 2) << 14 | (clamp as u32) << 15;
+            let words = [
+                0x7E0402FF, 0x1234FFFF,
+                0x7E0602FF, 0xFFFF0001,
+                0xD7030002 | flags, 0x02020702,
+                0xBF810000,
+            ];
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let code = bb_shader::decode::decode(&bytes).unwrap();
+            assert_eq!(code[2].name, "V_ADD_NC_U16");
+            let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], true, false).unwrap();
+            let mut h = t.hlsl(0);
+            h = h.replace("v2 = 305463295u;", "v2 = (bb_gidx & 1u) == 0u ? 0x1234FFFFu : 0xFEDC0000u;");
+            h = h.replace("v3 = 4294901761u;", "v3 = (bb_gidx & 2u) == 0u ? 0xFFFF0001u : 0x00008000u;");
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}", &h[..end]);
+            let values = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated u16 addition executes");
+            for (lane, value) in values.iter().enumerate() {
+                let a = if lane & 1 == 0 { 0x1234FFFFu32 } else { 0xFEDC0000 };
+                let b = if lane & 2 == 0 { 0xFFFF0001u32 } else { 0x00008000 };
+                let sum = ((a >> (16 * (selectors & 1))) & 0xFFFF) + ((b >> (16 * ((selectors >> 1) & 1))) & 0xFFFF);
+                let result = if clamp { sum.min(0xFFFF) } else { sum & 0xFFFF };
+                let expected = if selectors & 4 == 0 { result } else { (a & 0xFFFF) | (result << 16) };
+                assert_eq!(value[0], expected, "selectors {selectors} clamp {clamp} lane {lane}");
+            }
+        }
+    }
+}

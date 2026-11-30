@@ -50,8 +50,8 @@ fn mimg_addr(i: &Instr) -> u32 {
         }
     }
     if has("D") || has("CD") {
-        let gradients = if matches!(i.bits(5, 3), 4 | 5) { coords - 1 } else { coords.min(3) };
-        c += 2 * gradients;
+        let gradients: u32 = if matches!(i.bits(5, 3), 4 | 5) { coords - 1 } else { coords.min(3) };
+        c += 2 * if has("G16") { gradients.div_ceil(2) } else { gradients };
     }
     if n.contains("_MIP") {
         c += 1;
