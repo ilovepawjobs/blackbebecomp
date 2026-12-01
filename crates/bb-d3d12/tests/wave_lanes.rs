@@ -93,6 +93,71 @@ unsafe fn device() -> Option<(ID3D12Device, ID3D12CommandQueue)> {
 
 const MAIN: &str = "void main(uint3 bb_gid : SV_GroupID, uint3 bb_tid : SV_GroupThreadID, uint bb_gidx : SV_GroupIndex)";
 
+#[test]
+fn translated_lds_counters_reserve_once_per_source_wave() {
+    let (dev, queue) = (unsafe { device() }).expect("LDS counter readback needs a device");
+    for (wave32, threads, mask) in [
+        (true, 32, 0u64),
+        (true, 32, 0x80000002),
+        (true, 64, 0x80000002),
+        (true, 64, 0xffffffff),
+        (false, 64, 0),
+        (false, 64, 0x80000002),
+        (false, 64, 0x8000000200000000),
+        (false, 64, 0x8000000280000002),
+        (false, 128, 0x8000000280000002),
+        (false, 128, u64::MAX),
+    ] {
+        for consume in [false, true] {
+            for initial in [100u32, if consume { 1 } else { u32::MAX - 1 }] {
+                let mut words = vec![0x7e0402ff, 0xdeadbeef, 0xbefc03ff, 0xabcd1234, 0xbe8403ff, mask as u32];
+                if wave32 {
+                    words.push(0xbefe0304);
+                } else {
+                    words.extend([0xbe8503ff, (mask >> 32) as u32, 0xbefe0404]);
+                }
+                words.extend([if consume { 0xd8f40008 } else { 0xd8f80008 }, 0x02000000, if wave32 { 0xbefe03c1 } else { 0xbefe04c1 }, 0xbf810000]);
+                let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                let code = bb_shader::decode::decode(&bytes).unwrap();
+                let t = bb_shader::translate::translate_compute_wave(&code, 0x8080, [threads, 1, 1], wave32, false).unwrap_or_else(|e| panic!("wave32={wave32}, threads={threads}, mask={mask:#x}: {}", e.0));
+                let mut h = t.hlsl(0);
+                let start = h.find("    v2 = 3735928559u;").expect("sentinel initialization");
+                h.insert_str(start, &format!("    if (bb_gidx == 0u) {{ bb_lds[0] = 0x12345678u; bb_lds[2] = {initial}u; bb_lds[3] = 0xabcdef01u; }}\n    GroupMemoryBarrierWithGroupSync();\n"));
+                h.insert_str(h.rfind('}').unwrap(), &format!("    GroupMemoryBarrierWithGroupSync();\n    o.Store4((bb_gid.x * {threads}u + bb_gidx) * 16u, uint4(v2, bb_lds[2], bb_lds[0], bb_lds[3]));\n"));
+                let h = format!("RWByteAddressBuffer o : register(u0);\n{h}");
+                let output = unsafe { run(&dev, &queue, &h, threads, 3) }.expect("translated LDS counter executes");
+                let width = if wave32 { 32 } else { 64 };
+                let waves = threads / width;
+                let count = mask.count_ones();
+                let delta = if consume { 0u32.wrapping_sub(count) } else { count };
+                let final_counter = initial.wrapping_add(delta.wrapping_mul(waves));
+                for (group, result) in output.chunks_exact(threads as usize).enumerate() {
+                    let mut reservations = Vec::new();
+                    for wave in result.chunks_exact(width as usize) {
+                        let mut base = None;
+                        for (lane, &value) in wave.iter().enumerate() {
+                            assert_eq!(&value[1..], &[final_counter, 0x12345678, 0xabcdef01], "group={group}, lane={lane}, wave32={wave32}, consume={consume}, mask={mask:#x}");
+                            if mask >> lane & 1 == 0 {
+                                assert_eq!(value[0], 0xdeadbeef, "inactive destination, lane={lane}");
+                            } else {
+                                assert_eq!(*base.get_or_insert(value[0]), value[0], "one common reservation base per source wave");
+                            }
+                        }
+                        if let Some(base) = base {
+                            reservations.push(base);
+                        }
+                    }
+                    let mut expected = if count == 0 { Vec::new() } else { (0..waves).map(|w| initial.wrapping_add(delta.wrapping_mul(w))).collect::<Vec<_>>() };
+                    reservations.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(reservations, expected, "indivisible reservations, group={group}, wave32={wave32}, consume={consume}, mask={mask:#x}");
+                }
+                println!("LDS counter wave32={wave32}, threads={threads}, mask={mask:#018x}, consume={consume}, initial={initial:#x}: {} lane results passed", output.len());
+            }
+        }
+    }
+}
+
 fn value(g: u32, j: u32) -> u32 {
     (g << 16) | (j << 4) | 5
 }
@@ -1081,6 +1146,35 @@ fn translated_return_shader_matches_source() {
                 };
                 assert_eq!(values[lane as usize], first, "first store, limit {limit}, control {control}, lane {lane}");
                 assert_eq!(values[lane as usize + 64], second, "second store, limit {limit}, control {control}, lane {lane}");
+            }
+        }
+    }
+}
+
+#[test]
+fn translated_scalar_condition_masks_select_only_source_lane_zero() {
+    let (dev, queue) = (unsafe { device() }).expect("SCC mask readback needs a device");
+    for wave32 in [false, true] {
+        let words = [
+            0xBF00_8004u32,
+            if wave32 { 0x8716_FD7E } else { 0x8796_FD7E },
+            0xD501_0002, (22 << 18) | (129 << 9) | 128,
+            0xBF81_0000,
+        ];
+        let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let code = bb_shader::decode::decode(&bytes).unwrap();
+        let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1, [64, 1, 1], wave32, false).unwrap();
+        let user = "uint bb_user(uint k) { return bb_user_data[k >> 2][k & 3]; }";
+        for value in [0u32, 1] {
+            let h = t.hlsl(0);
+            assert!(h.contains(user));
+            let h = h.replace(user, &format!("uint bb_user(uint k) {{ return {value}u; }}"));
+            let end = h.rfind('}').unwrap();
+            let h = format!("RWByteAddressBuffer o : register(u0);\n{}o.Store4(bb_gidx * 16u, uint4(v2, 0u, 0u, 0u));\n}}", &h[..end]);
+            let values = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated SCC mask executes");
+            let width = if wave32 { 32 } else { 64 };
+            for (lane, result) in values.iter().enumerate() {
+                assert_eq!(result[0], u32::from(value == 0 && lane % width == 0), "wave32={wave32}, source={value}, lane={lane}");
             }
         }
     }

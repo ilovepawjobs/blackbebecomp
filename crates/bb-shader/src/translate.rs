@@ -14,6 +14,9 @@ pub use ngg::{MeshInfo, translate_mesh};
 mod wave;
 pub use wave::{lane_bad, lane_decls, lane_prologue, packet_ps_wave32};
 
+#[path = "lds_counter.rs"]
+mod lds_counter;
+
 #[path = "h4.rs"]
 mod h4;
 pub use h4::with_code;
@@ -2226,6 +2229,7 @@ impl Tx {
             Operand::Int(-1) => Ok(("true".into(), true)),
             Operand::Int(c) if matches!(self.stage, Stage::Compute | Stage::Mesh) => Ok((self.const_lanes(c as i64 as u64), false)),
             Operand::Literal(c) if matches!(self.stage, Stage::Compute | Stage::Mesh) => Ok((self.const_lanes(c as u64), false)),
+            Operand::Scc if matches!(self.stage, Stage::Compute | Stage::Mesh) && !self.scc_bad => Ok((format!("(scc != 0u && {})", self.const_lanes(1)), false)),
             Operand::VccLo | Operand::Sgpr(_) if self.mask_in(&self.s, if let Operand::Sgpr(n) = o { n as usize } else { 106 }).is_some() => {
                 let (e, u, _) = self.mask_in(&self.s, if let Operand::Sgpr(n) = o { n as usize } else { 106 }).unwrap();
                 Ok((e, u))
@@ -2375,6 +2379,7 @@ impl Tx {
             Format::Mubuf | Format::Mtbuf if i.name.contains("LOAD") => (0..count(i.name)).map(|k| i.bits(47, 40) + k).collect(),
             Format::Mimg if i.name.starts_with("IMAGE_GATHER4") => (0..4).map(|k| i.bits(47, 40) + k).collect(),
             Format::Mimg if i.name != "IMAGE_STORE" => (0..if i.bits(63, 63) == 1 { i.bits(11, 8).count_ones().div_ceil(2) } else { i.bits(11, 8).count_ones() }).map(|k| i.bits(47, 40) + k).collect(),
+            Format::Ds if matches!(i.name, "DS_APPEND" | "DS_CONSUME") => vec![i.bits(63, 56)],
             Format::Ds if i.name.contains("READ") => (0..count(i.name)).map(|k| i.bits(63, 56) + k).collect(),
             _ => Vec::new(),
         }
@@ -6863,7 +6868,10 @@ impl Tx {
             }
             return Ok(());
         }
-        if matches!(i.name, "DS_APPEND" | "DS_CONSUME" | "DS_ORDERED_COUNT") || i.name.starts_with("DS_GWS_") {
+        if matches!(i.name, "DS_APPEND" | "DS_CONSUME") {
+            return self.lds_counter(i);
+        }
+        if i.name == "DS_ORDERED_COUNT" || i.name.starts_with("DS_GWS_") {
             return err(format!("{} (a cross-lane or wave counter operation) is not written yet", i.name));
         }
         if self.stage != Stage::Compute {
@@ -8070,6 +8078,27 @@ impl Translation {
 impl Translation {
     pub fn numthreads(&self) -> [u32; 3] {
         self.numthreads
+    }
+
+    pub fn format_bindings(&self) -> Vec<usize> {
+        self.resources.iter().enumerate().filter_map(|(k, r)| {
+            (!r.is_dynamic() && matches!(r, Resource::TableTyped { .. } | Resource::TableRwTyped { .. })).then_some(k)
+        }).collect()
+    }
+
+    pub fn specialize_formats(&self, formats: &[(usize, u32)]) -> Result<String, Error> {
+        if self.stage != Stage::Compute || formats.iter().map(|(k, _)| *k).collect::<Vec<_>>() != self.format_bindings() {
+            return err("compute format constants do not match the shader's static typed bindings".into());
+        }
+        let mut h = self.hlsl(0);
+        for &(k, f) in formats {
+            let null_read = f == 0 && matches!(self.resources[k], Resource::TableTyped { .. });
+            if (!null_read && !typed_format_ok(f)) || matches!(self.resources[k], Resource::TableRwTyped { stores, .. } if !typed_store_ok(f, stores)) {
+                return err(format!("compute format {f} is not supported by resource {k}"));
+            }
+            h = h.replace(&format!("bb_stride({k}) >> 16"), &format!("{f}u"));
+        }
+        Ok(h)
     }
 
     pub fn table_rows(&self) -> (u32, u32) {
@@ -9499,6 +9528,40 @@ mod mask_subset_tests {
         tx.mfacts[0].within = vec![1];
         tx.mfacts[1].within = vec![0];
         assert!(!tx.mask_within(0, 2));
+    }
+}
+
+#[cfg(test)]
+mod scalar_condition_mask_tests {
+    use super::{new_tx, Operand, S, Stage};
+
+    #[test]
+    fn scalar_condition_masks_use_only_the_low_numeric_bit() {
+        for stage in [Stage::Compute, Stage::Mesh] {
+            for wave32 in [false, true] {
+                let mut tx = new_tx(stage, vec![S::Unknown; 128], vec![true; 256], 4);
+                tx.wave32 = wave32;
+                let (expression, uniform) = tx.mask_expr_raw(Operand::Scc).unwrap();
+                assert_eq!(expression, format!("(scc != 0u && {})", tx.const_lanes(1)));
+                assert!(!uniform);
+                tx.scc_bad = true;
+                assert!(tx.mask_expr_raw(Operand::Scc).is_err());
+            }
+        }
+        let tx = new_tx(Stage::Pixel, vec![S::Unknown; 128], vec![true; 256], 4);
+        assert!(tx.mask_expr_raw(Operand::Scc).is_err());
+    }
+
+    #[test]
+    fn scalar_condition_masks_translate_the_original_operand_encoding() {
+        for wave32 in [false, true] {
+            let words = [0xBF00_8080u32, if wave32 { 0x8716_FD7E } else { 0x8796_FD7E }, 0xBF81_0000];
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let code = crate::decode::decode(&bytes).unwrap();
+            assert_eq!(code[1].src(15, 8), Operand::Scc);
+            let t = super::translate_compute_wave(&code, 0, [64, 1, 1], wave32, true).unwrap();
+            assert!(t.hlsl(0).contains("scc != 0u &&"));
+        }
     }
 }
 

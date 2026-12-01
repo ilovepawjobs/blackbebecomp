@@ -22,6 +22,92 @@ pub fn part<'a>(container: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcoCompute<'a> {
+    pub packet: &'a [u8],
+    pub pso_metadata: Option<&'a [u8]>,
+    pub isa: &'a [u8],
+    pub shader_metadata: Option<&'a [u8]>,
+}
+
+fn aco_dxbc_part(container: &[u8]) -> Result<&[u8], &'static str> {
+    let count = u32_at(container, 28).ok_or("short ACCC DXBC header")? as usize;
+    if count > 64 || u32_at(container, 24).map(|total| total as usize) != Some(container.len()) {
+        return Err("invalid ACCC DXBC size or part count");
+    }
+    let table_end = 32 + 4 * count;
+    if table_end > container.len() {
+        return Err("short ACCC DXBC part table");
+    }
+    let mut accc = None;
+    let mut bounds = [(0usize, 0usize); 64];
+    for n in 0..count {
+        let start = u32_at(container, 32 + 4 * n).unwrap() as usize;
+        let head = start.checked_add(8).filter(|end| *end <= container.len()).ok_or("ACCC DXBC part header past the container")?;
+        if start < table_end || start % 4 != 0 {
+            return Err("misplaced ACCC DXBC part");
+        }
+        let size = u32_at(container, start + 4).unwrap() as usize;
+        let end = head.checked_add(size).filter(|end| *end <= container.len()).ok_or("ACCC DXBC part past the container")?;
+        if bounds[..n].iter().any(|&(a, b)| start < b && a < end) {
+            return Err("overlapping ACCC DXBC parts");
+        }
+        bounds[n] = (start, end);
+        if &container[start..start + 4] == b"ACCC" && accc.replace(&container[head..end]).is_some() {
+            return Err("duplicate ACCC DXBC part");
+        }
+    }
+    accc.ok_or("no ACCC DXBC part")
+}
+
+pub fn aco_compute(blob: &[u8]) -> Result<AcoCompute<'_>, &'static str> {
+    let p = if blob.starts_with(b"DXBC") { aco_dxbc_part(blob)? } else { blob };
+    if !p.starts_with(b"FSPX") || u32_at(p, 4) != Some(1) {
+        return Err("not a supported ACO compute cook payload");
+    }
+    let count = u32_at(p, 8).ok_or("short ACO cook header")? as usize;
+    if count > 64 || u32_at(p, 12).map(|total| total as usize) != Some(p.len()) {
+        return Err("invalid ACO cook size or entry count");
+    }
+    let table_end = 16 + 16 * count;
+    if table_end > p.len() {
+        return Err("short ACO cook entry table");
+    }
+    let mut slots = [None; 4];
+    let mut bounds = [(0usize, 0usize); 64];
+    for n in 0..count {
+        let e = 16 + 16 * n;
+        let kind = u32_at(p, e).unwrap();
+        let start = u32_at(p, e + 4).unwrap() as usize;
+        let size = u32_at(p, e + 8).unwrap() as usize;
+        if u32_at(p, e + 12) != Some(0) || start < table_end {
+            return Err("misplaced or unsupported ACO cook entry");
+        }
+        let end = start.checked_add(size).filter(|end| *end <= p.len()).ok_or("ACO cook entry past the payload")?;
+        if size != 0 && bounds[..n].iter().any(|&(a, b)| a < b && start < b && a < end) {
+            return Err("overlapping ACO cook entries");
+        }
+        bounds[n] = (start, end);
+        let slot = match kind {
+            0 => 0,
+            1 => 1,
+            6 => 2,
+            7 => 3,
+            _ => continue,
+        };
+        if slots[slot].replace(&p[start..end]).is_some() {
+            return Err("duplicate ACO cook entry");
+        }
+    }
+    let [Some(packet), pso_metadata, Some(isa), shader_metadata] = slots else {
+        return Err("ACO cook payload is missing the packet or compute ISA");
+    };
+    if packet.is_empty() || isa.is_empty() || packet.len() % 4 != 0 || isa.len() % 4 != 0 {
+        return Err("invalid ACO cook packet or compute ISA size");
+    }
+    Ok(AcoCompute { packet, pso_metadata, isa, shader_metadata })
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SigElement {
     pub name: String,
@@ -136,6 +222,82 @@ fn fssm(container: &[u8]) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    fn put(dst: &mut [u8], at: usize, word: u32) {
+        dst[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+
+    fn aco_payload() -> Vec<u8> {
+        let mut p = vec![0; 320];
+        p[..4].copy_from_slice(b"FSPX");
+        put(&mut p, 4, 1);
+        put(&mut p, 8, 4);
+        put(&mut p, 12, 320);
+        for (i, (kind, start, size)) in [(0, 80, 28), (1, 112, 20), (6, 256, 4), (7, 260, 60)].into_iter().enumerate() {
+            put(&mut p, 16 + 16 * i, kind);
+            put(&mut p, 20 + 16 * i, start);
+            put(&mut p, 24 + 16 * i, size);
+        }
+        put(&mut p, 256, 0xbf81_0000);
+        p
+    }
+
+    fn aco_container(payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0; 44];
+        p[..4].copy_from_slice(b"DXBC");
+        put(&mut p, 24, 44 + payload.len() as u32);
+        put(&mut p, 28, 1);
+        put(&mut p, 32, 36);
+        p[36..40].copy_from_slice(b"ACCC");
+        put(&mut p, 40, payload.len() as u32);
+        p.extend_from_slice(payload);
+        p
+    }
+
+    #[test]
+    fn aco_compute_reads_the_same_spans_from_cooked_and_wrapped_payloads() {
+        let payload = aco_payload();
+        let container = aco_container(&payload);
+        let direct = super::aco_compute(&payload).unwrap();
+        let wrapped = super::aco_compute(&container).unwrap();
+        assert_eq!(direct, wrapped);
+        assert_eq!(direct.packet, &payload[80..108]);
+        assert_eq!(direct.pso_metadata, Some(&payload[112..132]));
+        assert_eq!(direct.isa, &payload[256..260]);
+        assert_eq!(direct.shader_metadata, Some(&payload[260..320]));
+        let decoded = crate::decode::decode(direct.isa).unwrap();
+        assert_eq!(decoded[0].name, "S_ENDPGM");
+    }
+
+    #[test]
+    fn aco_compute_refuses_overlaps_duplicates_offsets_and_partial_words() {
+        for (at, word) in [(4, 2), (8, 65), (12, 321), (20, 76), (36, 104), (48, 0), (52, u32::MAX), (56, 3), (60, 1)] {
+            let mut payload = aco_payload();
+            put(&mut payload, at, word);
+            assert!(super::aco_compute(&payload).is_err(), "{at:#x}: {word:#x}");
+        }
+        for (at, word) in [(24, 363), (28, 65), (32, u32::MAX), (40, u32::MAX)] {
+            let mut container = aco_container(&aco_payload());
+            put(&mut container, at, word);
+            assert!(super::aco_compute(&container).is_err(), "{at:#x}: {word:#x}");
+        }
+        let mut container = aco_container(&aco_payload());
+        container[36..40].copy_from_slice(b"DXIL");
+        assert_eq!(super::aco_compute(&container), Err("no ACCC DXBC part"));
+    }
+
+    #[test]
+    fn aco_compute_rejects_all_truncations_and_accepts_absent_metadata() {
+        let mut payload = aco_payload();
+        for n in 0..payload.len() {
+            assert!(super::aco_compute(&payload[..n]).is_err(), "{n}");
+        }
+        put(&mut payload, 32, 99);
+        put(&mut payload, 64, 100);
+        let x = super::aco_compute(&payload).unwrap();
+        assert_eq!(x.pso_metadata, None);
+        assert_eq!(x.shader_metadata, None);
+    }
+
     #[test]
     fn fetch_shader_vertex_shader_translates() {
         use crate::translate::{VertexInput, translate_with_inputs};

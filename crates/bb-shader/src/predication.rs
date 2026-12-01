@@ -25,7 +25,7 @@ fn arithmetic(line: &str) -> bool {
                 | "asfloat" | "asuint" | "asint" | "float" | "int" | "uint"
                 | "min" | "max" | "mad" | "saturate" | "round" | "trunc" | "isnan"
                 | "abs" | "log2" | "exp2" | "floor" | "ceil" | "frac" | "sqrt" | "rsqrt"
-                | "rcp" | "sign" | "f16tof32" | "f32tof16")
+                | "rcp" | "sign" | "f16tof32" | "f32tof16" | "bb_fma16" | "bb_f16_rne")
     })
 }
 
@@ -79,6 +79,16 @@ mod tests {
         let output = coalesce(&input);
         assert_eq!(output, format!("    if (bb_ex) {{\n        v0 = v0 + 1u;\n        v1 = v0 == 0u ? v2 : v1;\n    }}\n{mask}{third}"));
         assert_eq!(coalesce(&output), output);
+    }
+
+    #[test]
+    fn dependent_half_operations_share_the_same_execution_guard() {
+        let first = "v0 = bb_f16_rne(bb_fma16(f16tof32(v1 & 0xFFFFu), f16tof32(v2 & 0xFFFFu), f16tof32(v0 & 0xFFFFu)));";
+        let second = "v3 = (v3 & 0xFFFF0000u) | bb_f16_rne(bb_fma16(f16tof32(v0), f16tof32(v2), f16tof32(v3 & 0xFFFFu)));";
+        let mask = "    bb_ex = lm2;\n";
+        let input = format!("{}{}{mask}{}", guard(first), guard(second), guard(first));
+        let output = coalesce(&input);
+        assert_eq!(output, format!("    if (bb_ex) {{\n        {first}\n        {second}\n    }}\n{mask}{}", guard(first)));
     }
 
     #[test]

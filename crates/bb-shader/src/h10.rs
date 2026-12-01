@@ -2,7 +2,7 @@
 use super::{err, Error, Tx, S};
 use crate::decode::{Format, Instr, Operand};
 
-pub(super) const FMA16_HLSL: &str = "float bb_fma16(float a, float b, float c) { precise float p = a * b; precise float s = p + c; precise float bv = s - p; precise float av = s - bv; precise float eb = c - bv; precise float ea = p - av; precise float e = ea + eb; uint u = asuint(s); if (e != 0.0f && (u & 0x7F800000u) != 0x7F800000u) { if ((e < 0.0f) != (s < 0.0f)) { u -= 1u; } u |= 1u; } return asfloat(u); }";
+pub(super) const FMA16_HLSL: &str = "float bb_fma16(float a, float b, float c) { precise float p = a * b; precise float s = p + c; precise float bv = s - p; precise float av = s - bv; precise float eb = c - bv; precise float ea = p - av; precise float e = ea + eb; uint u = asuint(s); uint mask = 0u - (uint(e != 0.0f) & uint((u & 0x7F800000u) != 0x7F800000u)); uint rounded = (u - uint((e < 0.0f) != (s < 0.0f))) | 1u; return asfloat((u & ~mask) | (rounded & mask)); }";
 
 impl Tx {
     pub(super) fn h10_step(&mut self, i: &Instr) -> Result<bool, Error> {

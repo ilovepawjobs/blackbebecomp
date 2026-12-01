@@ -1544,7 +1544,7 @@ mod tests {
             }).unwrap();
             for op in ops {
                 match op {
-                    crate::sched::Op::Pc(list) => crate::indirect::submit(&queue, &list).unwrap(),
+                    crate::sched::Op::Pc(piece) => crate::indirect::submit(&queue, &piece.list).unwrap(),
                     crate::sched::Op::Refresh(items) => crate::draw::refresh(&items),
                     _ => panic!("unexpected mirror operation"),
                 }

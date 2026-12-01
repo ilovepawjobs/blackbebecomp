@@ -20,9 +20,43 @@ pub enum Value {
     SystemTimestamp,
 }
 
+pub struct PcPiece {
+    pub list: ID3D12GraphicsCommandList,
+    pub _allocator: ID3D12CommandAllocator,
+    pub pipelines: Vec<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState>,
+    pub bindings: Vec<Arc<crate::draw::ComputeBindings>>,
+}
+
+#[derive(Default)]
+pub struct DeferredPiece {
+    state: Mutex<Option<Result<Arc<PcPiece>, String>>>,
+    ready: std::sync::Condvar,
+}
+
+impl DeferredPiece {
+    pub(crate) fn publish(&self, result: Result<Arc<PcPiece>, String>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.is_some() {
+            return false;
+        }
+        *state = Some(result);
+        self.ready.notify_all();
+        true
+    }
+
+    fn wait(&self) -> Result<Arc<PcPiece>, String> {
+        let mut state = self.state.lock().unwrap();
+        while state.is_none() {
+            state = self.ready.wait(state).unwrap();
+        }
+        state.as_ref().unwrap().clone()
+    }
+}
+
 #[derive(Clone)]
 pub enum Op {
-    Pc(ID3D12GraphicsCommandList),
+    Pc(Arc<PcPiece>),
+    Deferred(Arc<DeferredPiece>),
     SelectorProbe(Arc<crate::draw::selector_probe::Probe>),
     GuestReadback(Arc<crate::query::GuestReadback>),
     Synchronize,
@@ -423,6 +457,8 @@ unsafe impl Sync for Watch {}
 enum WorkerNow {
     Idle,
     Busy,
+    Preparing { piece: usize, since: std::time::Instant },
+    Failed,
     Waiting { address: u64, func: u32, reference: u64, bytes: u8, since: std::time::Instant },
 }
 
@@ -431,6 +467,7 @@ enum Pending {
     Write { address: u64, value: Value },
     Signal { pc_fence: usize, value: u64 },
     ReadBack,
+    Pieces,
     Mark,
 }
 
@@ -441,6 +478,7 @@ impl std::fmt::Display for Pending {
             Pending::Write { address, value: Value::GpuTimestamp | Value::SystemTimestamp } => write!(f, "a timestamp write to {address:#x}"),
             Pending::Signal { pc_fence, value } => write!(f, "a fence signal (PC fence {pc_fence:#x}) to {value:#x}"),
             Pending::ReadBack => write!(f, "a read-back into title memory"),
+            Pending::Pieces => write!(f, "command list storage release"),
             Pending::Mark => write!(f, "a drain"),
         }
     }
@@ -522,6 +560,8 @@ pub fn stall_report(address: u64) -> Vec<String> {
         let worker = match current {
             WorkerNow::Idle => "worker idle".to_string(),
             WorkerNow::Busy => "worker submitting".to_string(),
+            WorkerNow::Preparing { piece, since } => format!("worker awaiting native piece {piece:#x} for {:.1} s", now.duration_since(since).as_secs_f64()),
+            WorkerNow::Failed => "worker stopped after a native piece failed".to_string(),
             WorkerNow::Waiting { address, func, reference, bytes, since } => {
                 let v = sample_counter(address, bytes, crate::gpupages::translate, read_memory);
                 format!("worker in a memory wait at {address:#x} (func {func}, reference {reference:#x}; value now {v}) for {:.1} s", now.duration_since(since).as_secs_f64())
@@ -594,6 +634,7 @@ impl Completer {
             Done::Signal(f, v) => Pending::Signal { pc_fence: crate::fence::pc_of(*f as *const crate::object::Header).map_or(0, |p| windows::core::Interface::as_raw(p) as usize), value: *v },
             Done::ReadBack { .. } | Done::GuestReadback(_) => Pending::ReadBack,
             Done::Mark(_) => Pending::Mark,
+            Done::Pieces(_) => Pending::Pieces,
             Done::Retain(_) => Pending::Mark,
             Done::SelectorProbe(_) => Pending::Mark,
         };
@@ -607,6 +648,7 @@ enum Done {
     Signal(usize, u64),
     ReadBack { from: windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64, dst: u64 },
     Mark(mpsc::Sender<()>),
+    Pieces(Vec<Arc<PcPiece>>),
     Retain(Vec<ID3D12Resource>),
     SelectorProbe(Arc<crate::draw::selector_probe::Probe>),
     GuestReadback(crate::query::SubmittedGuestReadback),
@@ -902,6 +944,7 @@ fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fe
                 if unsafe { fence.GetCompletedValue() } != u64::MAX { work.complete(); }
             }
             Done::Retain(resources) => drop(resources),
+            Done::Pieces(pieces) => drop(pieces),
             Done::SelectorProbe(probe) => {
                 if unsafe { fence.GetCompletedValue() } != u64::MAX { probe.complete_async(queue, at); }
             }
@@ -994,6 +1037,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
     let mut submitted = 0u64;
     let mut pending: Vec<Option<ID3D12CommandList>> = Vec::new();
     let captures = std::cell::RefCell::new(Vec::new());
+    let pieces = std::cell::RefCell::new(Vec::new());
     let mut timestamp_ring = None;
     let mut timestamp_ring_failed = false;
     let flush = |pending: &mut Vec<Option<ID3D12CommandList>>, submitted: &mut u64| {
@@ -1013,6 +1057,10 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
             }
             pending.clear();
             drop(q);
+            let retained = std::mem::take(&mut *pieces.borrow_mut());
+            if !retained.is_empty() {
+                let _ = to_completer.send((*submitted, Done::Pieces(retained)));
+            }
             for capture in captures.borrow_mut().drain(..) {
                 let _ = to_completer.send((*submitted, Done::SelectorProbe(capture)));
             }
@@ -1040,7 +1088,27 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
             Work::Ops(ops) => {
                 for op in ops {
                     match op {
-                        Op::Pc(l) => pending.push(Some(windows::core::Interface::cast(&l).expect("a PC command list"))),
+                        Op::Pc(piece) => {
+                            pending.push(Some(piece.list.cast().expect("a PC command list")));
+                            pieces.borrow_mut().push(piece);
+                        }
+                        Op::Deferred(work) => {
+                            flush(&mut pending, &mut submitted);
+                            let id = Arc::as_ptr(&work) as usize;
+                            *watch.worker.lock().unwrap() = WorkerNow::Preparing { piece: id, since: std::time::Instant::now() };
+                            match work.wait() {
+                                Ok(piece) => {
+                                    pending.push(Some(piece.list.cast().expect("a deferred PC command list")));
+                                    pieces.borrow_mut().push(piece);
+                                }
+                                Err(why) => {
+                                    *watch.worker.lock().unwrap() = WorkerNow::Failed;
+                                    crate::warn(format_args!("queue {} stopped before native piece {id:#x}: {why}", watch.name));
+                                    return;
+                                }
+                            }
+                            *watch.worker.lock().unwrap() = WorkerNow::Busy;
+                        }
                         Op::SelectorProbe(capture) => {
                             if let Some(list) = capture.claim() {
                                 pending.push(Some(list));
@@ -1271,6 +1339,49 @@ mod tests {
             assert_eq!(VirtualFree(address as *mut _, 0, MEM_RELEASE), 1);
             crate::object::unkeep(queue);
         }
+    }
+
+    #[test]
+    #[ignore]
+    fn blocked_work_preserves_queue_order_without_blocking_other_queue() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, ID3D12Device};
+        let wait = std::time::Duration::from_secs(8);
+        let mut device: Option<ID3D12Device> = None;
+        unsafe {
+            windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(None::<&windows::core::IUnknown>, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+        }
+        let device = device.unwrap();
+        let make = |name| {
+            let native: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+            start_on(name, native, &device)
+        };
+        let queue = make("pending test");
+        let other = make("independent test");
+        let (send, receive) = mpsc::channel();
+        let checkpoint = |worker: &Worker, mark: &'static str| {
+            let send = send.clone();
+            worker.send(Work::Then(Box::new(move || { let _ = send.send(mark); })));
+        };
+        checkpoint(&queue, "before");
+        let (release, gate) = mpsc::channel();
+        let gated = send.clone();
+        queue.send(Work::Then(Box::new(move || {
+            let _ = gated.send("waiting");
+            match gate.recv_timeout(wait) {
+                Ok(()) => { let _ = gated.send("released"); }
+                Err(_) => { let _ = gated.send("timed out"); }
+            }
+        })));
+        assert_eq!(receive.recv_timeout(wait).unwrap(), "before");
+        assert_eq!(receive.recv_timeout(wait).unwrap(), "waiting");
+        checkpoint(&queue, "after");
+        checkpoint(&other, "other");
+        assert_eq!(receive.recv_timeout(wait).unwrap(), "other");
+        assert!(receive.try_recv().is_err());
+        release.send(()).unwrap();
+        assert_eq!(receive.recv_timeout(wait).unwrap(), "released");
+        assert_eq!(receive.recv_timeout(wait).unwrap(), "after");
     }
 
     #[test]

@@ -1007,6 +1007,10 @@ fn vgpr_fields(i: &Instr) -> (Vec<(u32, u32)>, Vec<(u32, u32)>) {
                     }
                     return (r, w);
                 }
+                Format::Ds if matches!(i.name, "DS_APPEND" | "DS_CONSUME") => {
+                    w.push((i.bits(63, 56), 1));
+                    return (r, w);
+                }
                 Format::Ds => {
                     all.push((i.bits(39, 32), 1));
                     all.push((i.bits(47, 40), 4));

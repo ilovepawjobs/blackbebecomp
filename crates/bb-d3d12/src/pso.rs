@@ -170,6 +170,7 @@ fn make(s: State, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     let hr = unsafe { crate::common::hand_out(object, riid, out) };
     if hr == crate::S_OK && !out.is_null() {
+        crate::draw::prepare_compute(object, false);
         crate::draw::prewarm_mesh(object);
     }
     hr
@@ -348,6 +349,7 @@ unsafe fn deserialize(compute: bool, desc: *const DeserializeDesc, riid: *const 
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(state))) };
     let hr = unsafe { crate::common::hand_out(object, riid, out) };
     if hr == crate::S_OK && !out.is_null() {
+        crate::draw::prepare_compute(object, false);
         crate::draw::prewarm_mesh(object);
     }
     hr
@@ -377,6 +379,7 @@ pub unsafe extern "system" fn create_derived_graphics_pipeline_state_x(_device: 
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     let hr = unsafe { crate::common::hand_out(object, riid, out) };
     if hr == crate::S_OK && !out.is_null() {
+        crate::draw::prepare_compute(object, false);
         crate::draw::prewarm_mesh(object);
     }
     hr

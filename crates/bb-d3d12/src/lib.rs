@@ -5,6 +5,7 @@ pub mod allocator;
 mod barriers;
 pub mod census;
 pub mod common;
+mod compute_warm;
 pub mod descriptors;
 pub mod device;
 pub mod diagnose;

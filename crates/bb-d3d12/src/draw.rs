@@ -17,6 +17,9 @@ mod mirror;
 mod pipeline_trace;
 use pipeline_trace::PipelineTrace;
 
+mod compute_bindings;
+pub use compute_bindings::ComputeBindings;
+
 #[derive(Debug, Clone, Default)]
 pub enum RootArg {
     #[default]
@@ -583,6 +586,13 @@ fn texture_upload_plane(dev: &ID3D12Device, len: u64) -> Option<(ID3D12Resource,
 }
 
 impl Pc {
+    fn constants(&self, words: &[u32]) -> u64 {
+        let bytes = (words.len() * 4) as u64;
+        let at = self.alloc(bytes.next_multiple_of(256), 256);
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr() as *const u8, (self.ring_cpu as u64 + at) as *mut u8, bytes as usize) };
+        self.ring_va + at
+    }
+
     fn view(&self) -> (u32, D3D12_CPU_DESCRIPTOR_HANDLE) {
         let i = 16 + self.next_view.fetch_add(1, Relaxed) % (views() - 16);
         let start = unsafe { self.views.GetCPUDescriptorHandleForHeapStart() };
@@ -844,6 +854,7 @@ impl Pc {
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
                 };
                 crate::device::state(device).pc.CreateUnorderedAccessView(None, None, Some(&desc), h);
+                compute_bindings::uav(i, None, desc);
             } else {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
@@ -852,6 +863,7 @@ impl Pc {
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
                 };
                 crate::device::state(device).pc.CreateShaderResourceView(None, Some(&desc), h);
+                compute_bindings::srv(i, None, desc);
             }
         }
         Ok(i)
@@ -906,6 +918,7 @@ impl Pc {
                     Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Buffer: D3D12_BUFFER_UAV { FirstElement: lo / 4, NumElements: n, StructureByteStride: 0, CounterOffsetInBytes: 0, Flags: D3D12_BUFFER_UAV_FLAG_RAW } },
                 };
                 crate::device::state(device).pc.CreateUnorderedAccessView(res, None, Some(&desc), h);
+                compute_bindings::uav(i, Some(res), desc);
             } else {
                 let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                     Format: DXGI_FORMAT_R32_TYPELESS,
@@ -914,6 +927,7 @@ impl Pc {
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: D3D12_BUFFER_SRV { FirstElement: lo / 4, NumElements: n, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW } },
                 };
                 crate::device::state(device).pc.CreateShaderResourceView(res, Some(&desc), h);
+                compute_bindings::srv(i, Some(res), desc);
             }
         }
         Ok((i, rem))
@@ -936,11 +950,16 @@ impl Pc {
             let mut done = 0;
             while done < width {
                 let n = (width - done).min(RING / 8);
-                let at = self.upload(va + done, n).ok_or("a GPU-written buffer too big for the ring")?;
+                let (upload, at) = if let Some((upload, _)) = compute_bindings::upload(va + done, n) {
+                    list.rec.lock().unwrap().barriers.retain(&upload);
+                    (upload, 0)
+                } else {
+                    (self.ring.clone(), self.upload(va + done, n).ok_or("a GPU-written buffer too big for the ring")?)
+                };
                 crate::list::with_current(list, |l| {
                     unsafe {
                         l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                        l.CopyBufferRegion(&pc_res, done, &self.ring, at, n);
+                        l.CopyBufferRegion(&pc_res, done, &upload, at, n);
                         crate::sched::piece_other_at(windows::core::Interface::as_raw(l) as usize, "first-GPU-write copy of title memory into a PC buffer (bytes)", n, va + done);
                         l.ResourceBarrier(&[crate::present::barrier(&pc_res, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
                     }
@@ -958,6 +977,13 @@ impl Pc {
                 let pc_res = unsafe { crate::resource::pc_resource(r) }.ok_or("a GPU-written buffer with no PC resource")?;
                 return self.raw_view_of(&pc_res, va - start, bytes.min(start + width - va), false);
             }
+        }
+        if let Some((upload, cpu)) = compute_bindings::upload(va, bytes) {
+            let mut recording = list.rec.lock().unwrap();
+            recording.barriers.retain(&upload);
+            recording.refresh.push((va, bytes, cpu));
+            drop(recording);
+            return self.raw_view_of(&upload, 0, bytes, false);
         }
         if bytes >= RESIDENT_MIN {
             match self.resident_view(va, bytes) {
@@ -1303,6 +1329,7 @@ impl PsoProgress {
 
 static PSO_PROGRESS: PsoProgress = PsoProgress::new();
 const PSO_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+const PSO_WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 const PSO_WAIT_TIMEOUT: &str = "pipeline creation did not complete within 300 seconds";
 
 fn pso_demand(pso: usize) {
@@ -1311,8 +1338,8 @@ fn pso_demand(pso: usize) {
     }
 }
 
-fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
-    let jobs = PSO_JOBS.get_or_init(|| {
+fn pso_jobs() -> Option<&'static Arc<PsoJobs>> {
+    PSO_JOBS.get_or_init(|| {
         let max = std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(12);
         let jobs = Arc::new((Mutex::new(PsoQueue::<PsoJob>::default()), std::sync::Condvar::new(), std::sync::Condvar::new()));
         let mut workers = 0;
@@ -1322,7 +1349,7 @@ fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
                 break;
             }
             let jobs = jobs.clone();
-            match std::thread::Builder::new().name(if native { "blackbebe native pipeline" } else { "blackbebe pipeline" }.into()).spawn(move || {
+            match std::thread::Builder::new().name(if native { "blackbebe native pipeline" } else { "blackbebe pipeline" }.into()).stack_size(PSO_WORKER_STACK_BYTES).spawn(move || {
                 crate::dxc::WAIT_FULLY.with(|w| w.set(true));
                 loop {
                     let make = {
@@ -1345,8 +1372,11 @@ fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
             }
         }
         (workers != 0).then_some(jobs)
-    });
-    if let Some(jobs) = jobs {
+    }).as_ref()
+}
+
+fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
+    if let Some(jobs) = pso_jobs() {
         let (lock, wake, native_wake) = &**jobs;
         let native = matches!(&work, PsoWork::MakeNative);
         lock.lock().unwrap().push(work, Box::new(make));
@@ -1455,7 +1485,36 @@ impl Drop for BuildSpent {
 }
 
 static PIPELINES: Mutex<Option<HashMap<usize, Result<Arc<Pipeline>, String>>>> = Mutex::new(None);
-static COMPUTE_PIPELINES: Mutex<Option<HashMap<usize, Result<Arc<ComputePipeline>, String>>>> = Mutex::new(None);
+enum ComputeTranslation<T> {
+    Building,
+    Finished(Result<T, String>),
+}
+
+enum ComputeRequest<T> {
+    Ready(Result<T, String>),
+    Pending,
+    Start,
+}
+
+fn claim_compute_translation<T: Clone>(map: &mut HashMap<usize, ComputeTranslation<T>>, pso: usize, retry: impl FnOnce(&Result<T, String>) -> bool) -> ComputeRequest<T> {
+    match map.get(&pso) {
+        Some(ComputeTranslation::Building) => ComputeRequest::Pending,
+        Some(ComputeTranslation::Finished(result)) if !retry(result) => ComputeRequest::Ready(result.clone()),
+        _ => {
+            map.insert(pso, ComputeTranslation::Building);
+            ComputeRequest::Start
+        }
+    }
+}
+
+static COMPUTE_PIPELINES: Mutex<Option<HashMap<usize, ComputeTranslation<Arc<ComputePipeline>>>>> = Mutex::new(None);
+
+fn compute_translation_result(pso: usize) -> Option<Result<Arc<ComputePipeline>, String>> {
+    match COMPUTE_PIPELINES.lock().unwrap().as_ref()?.get(&pso)? {
+        ComputeTranslation::Finished(result) => Some(result.clone()),
+        ComputeTranslation::Building => None,
+    }
+}
 
 pub(crate) fn release_pipeline(pso: usize) {
     let graphics = PIPELINES.lock().unwrap().as_mut().and_then(|m| m.remove(&pso));
@@ -2247,7 +2306,7 @@ impl Pipeline {
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 pub static NOT_DRAWN: AtomicU64 = AtomicU64::new(0);
 
-fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, base_instance: u32, list: &crate::list::State) -> Option<u64> {
+fn constant_words(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, base_instance: u32, list: &crate::list::State) -> Option<Vec<u32>> {
     let (rr, ur) = t.table_rows();
     let (res_n, user_n) = (rr as usize * 4, ur as usize * 4);
     let total = 2 * res_n + user_n + 4 + if t.dynamic() { 8 } else { 0 };
@@ -2304,11 +2363,12 @@ fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex:
             }
         }
     }
-    let bytes = (c.len() * 4) as u64;
-    let len = bytes.next_multiple_of(256);
-    let at = pc.alloc(len, 256);
-    unsafe { std::ptr::copy_nonoverlapping(c.as_ptr() as *const u8, (pc.ring_cpu as u64 + at) as *mut u8, bytes as usize) };
-    Some(pc.ring_va + at)
+    Some(c)
+}
+
+fn constants(pc: &Pc, t: &Translation, d: &DrawState, user: &[u32], base_vertex: u32, base_instance: u32, list: &crate::list::State) -> Option<u64> {
+    let c = constant_words(pc, t, d, user, base_vertex, base_instance, list)?;
+    Some(pc.constants(&c))
 }
 
 pub(crate) fn crash_dir() -> std::path::PathBuf {
@@ -4129,20 +4189,112 @@ pub fn refresh(items: &[(u64, u64, usize)]) {
     }
 }
 
-struct ComputePipeline {
-    t: Translation,
-    dxil: Vec<u8>,
-    pso: Mutex<Option<ID3D12PipelineState>>,
-    making: std::sync::atomic::AtomicU8,
+enum ComputeNative<T> {
+    Idle,
+    Building,
+    Finished(Result<T, String>),
 }
 
-impl ComputePipeline {
+impl<T: Clone> ComputeNative<T> {
+    fn claim(&mut self) -> bool {
+        if matches!(self, Self::Idle) {
+            *self = Self::Building;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn result(&self) -> Option<Result<T, String>> {
+        match self {
+            Self::Finished(result) => Some(result.clone()),
+            Self::Idle | Self::Building => None,
+        }
+    }
+}
+
+struct ComputePipeline {
+    t: Translation,
+    generic: Option<Arc<ComputeProgram>>,
+    variants: Mutex<ComputeVariants>,
+}
+
+type ComputeFormats = Vec<(usize, u32)>;
+
+#[derive(Default)]
+struct ComputeVariants {
+    resident: HashMap<ComputeFormats, Arc<ComputeProgram>>,
+    transient: HashMap<ComputeFormats, std::sync::Weak<ComputeProgram>>,
+}
+
+impl ComputeVariants {
+    fn get(&mut self, formats: ComputeFormats, make: impl FnOnce() -> ComputeProgram) -> Arc<ComputeProgram> {
+        self.transient.retain(|_, program| program.strong_count() != 0);
+        if let Some(program) = self.resident.get(&formats).cloned().or_else(|| self.transient.get(&formats).and_then(std::sync::Weak::upgrade)) {
+            return program;
+        }
+        let program = Arc::new(make());
+        if self.resident.len() < 8 {
+            self.resident.insert(formats, program.clone());
+        } else {
+            self.transient.insert(formats, Arc::downgrade(&program));
+        }
+        program
+    }
+}
+
+struct ComputeProgram {
+    dxil: Vec<u8>,
+    source: Option<String>,
+    phase: &'static str,
+    native: Mutex<ComputeNative<ID3D12PipelineState>>,
+    continuations: Mutex<Vec<ComputeContinuation>>,
+}
+
+type ComputeContinuation = Box<dyn FnOnce(Result<ID3D12PipelineState, String>) + Send>;
+
+impl ComputeProgram {
+    fn publish(&self, made: Result<ID3D12PipelineState, String>) {
+        let continuations = {
+            let mut native = self.native.lock().unwrap();
+            *native = ComputeNative::Finished(made.clone());
+            std::mem::take(&mut *self.continuations.lock().unwrap())
+        };
+        for continuation in continuations {
+            continuation(made.clone());
+        }
+    }
+
+    fn record(pso: usize, p: &Arc<ComputeProgram>, continuation: ComputeContinuation) {
+        let current = {
+            let native = p.native.lock().unwrap();
+            if let Some(result) = native.result() {
+                Some((continuation, result))
+            } else {
+                p.continuations.lock().unwrap().push(continuation);
+                None
+            }
+        };
+        if let Some((continuation, result)) = current {
+            continuation(result);
+        } else {
+            let _ = Self::request(pso, p, None);
+        }
+    }
+
     fn create(&self) -> Result<ID3D12PipelineState, String> {
+        let compiled;
+        let dxil = if let Some(source) = &self.source {
+            compiled = crate::dxc::compile(source, "cs_6_6")?;
+            &compiled
+        } else {
+            &self.dxil
+        };
         let device = crate::device::device().ok_or("no device")?;
         let root = compute_root().ok_or("no compute root signature")?;
         let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
-            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.dxil.as_ptr() as *const _, BytecodeLength: self.dxil.len() },
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as *const _, BytecodeLength: dxil.len() },
             ..Default::default()
         };
         let r: windows::core::Result<ID3D12PipelineState> = {
@@ -4153,47 +4305,47 @@ impl ComputePipeline {
         r.map_err(|e| format!("the PC refused the compute pipeline: {e}"))
     }
 
-    fn ready(pso: usize, p: &Arc<ComputePipeline>) -> Result<ID3D12PipelineState, String> {
-        use std::sync::atomic::Ordering::SeqCst;
-        if let Some(pso) = p.pso.lock().unwrap().as_ref() {
-            return Ok(pso.clone());
-        }
-        if !async_pso() {
-            let pso = p.create()?;
-            *p.pso.lock().unwrap() = Some(pso.clone());
-            return Ok(pso);
-        }
-        match p.making.compare_exchange(0, 1, SeqCst, SeqCst) {
-            Ok(_) => {
-                let p = p.clone();
-                let trace = PipelineTrace::start(pso, "compute", "native", "queue");
-                on_pso_thread(PsoWork::MakeNative, move || {
-                    let trace = trace.begin();
-                    let made = p.create();
-                    trace.end(&made);
-                    match made {
-                        Ok(pso) => {
-                            *p.pso.lock().unwrap() = Some(pso);
-                            PC_MADE_ASYNC.fetch_add(1, Relaxed);
-                            p.making.store(0, SeqCst);
-                        }
-                        Err(e) => {
-                            crate::warn(format_args!("a compute pipeline is not run: {e}"));
-                            p.making.store(2, SeqCst);
-                        }
-                    }
-                });
+    fn request(pso: usize, p: &Arc<ComputeProgram>, warm: Option<crate::compute_warm::Reservation<'static>>) -> Option<Result<ID3D12PipelineState, String>> {
+        let start = {
+            let mut native = p.native.lock().unwrap();
+            if let Some(result) = native.result() {
+                return Some(result);
             }
-            Err(2) => return Err("the PC refused the compute pipeline".into()),
-            Err(_) => {}
-        }
-        let trace = PipelineTrace::start(pso, "compute", "native", "wait");
-        let result = PSO_PROGRESS.wait(PSO_WAIT, || {
-            if let Some(pso) = p.pso.lock().unwrap().as_ref() {
-                return Some(Ok(pso.clone()));
+            native.claim()
+        };
+        if start {
+            if !async_pso() {
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.create()))
+                    .unwrap_or_else(|_| Err("native compute creation panicked".into()));
+                p.publish(made.clone());
+                PSO_PROGRESS.completed();
+                return Some(made);
             }
-            (p.making.load(SeqCst) == 2).then(|| Err("the PC refused the compute pipeline".into()))
-        }).unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
+            let p = p.clone();
+            let trace = PipelineTrace::start(pso, "compute", p.phase, "queue");
+            on_pso_thread(PsoWork::MakeNative, move || {
+                let _warm = warm;
+                let trace = trace.begin();
+                let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.create()))
+                    .unwrap_or_else(|_| Err("native compute creation panicked".into()));
+                trace.end(&made);
+                match &made {
+                    Ok(_) => { PC_MADE_ASYNC.fetch_add(1, Relaxed); }
+                    Err(e) => crate::warn(format_args!("a compute pipeline is not run: {e}")),
+                }
+                p.publish(made);
+            });
+        }
+        p.native.lock().unwrap().result()
+    }
+
+    fn ready(pso: usize, p: &Arc<ComputeProgram>) -> Result<ID3D12PipelineState, String> {
+        if let Some(result) = Self::request(pso, p, None) {
+            return result;
+        }
+        let trace = PipelineTrace::start(pso, "compute", p.phase, "wait");
+        let result = PSO_PROGRESS.wait(PSO_WAIT, || p.native.lock().unwrap().result())
+            .unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
         trace.end(&result);
         result
     }
@@ -4201,6 +4353,62 @@ impl ComputePipeline {
 
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
+unsafe impl Send for ComputeProgram {}
+unsafe impl Sync for ComputeProgram {}
+
+impl ComputePipeline {
+    fn formats(&self, words: &[u32]) -> Result<ComputeFormats, String> {
+        if self.generic.is_some() {
+            return Ok(Vec::new());
+        }
+        let row = self.t.table_rows().0 as usize * 4;
+        self.t.format_bindings().into_iter().map(|k| {
+            words.get(row + k).map(|w| (k, (w & 0xFFFFFF) >> 16)).ok_or_else(|| format!("compute binding {k} has no format word"))
+        }).collect()
+    }
+
+    fn pending_formats(&self, d: &DrawState) -> Option<ComputeFormats> {
+        if let Some(program) = &self.generic {
+            return program.native.lock().unwrap().result().is_none().then(Vec::new);
+        }
+        let mut formats = Vec::new();
+        for k in self.t.format_bindings() {
+            let (Resource::TableTyped { user, offset, index: None } | Resource::TableRwTyped { user, offset, index: None, .. }) = &self.t.resources[k] else { return None };
+            let slot = table_slot(d, *user, *offset).ok()?;
+            let (kind, number) = unsafe { crate::descriptors::read_record(slot) }?;
+            if matches!(self.t.resources[k], Resource::TableTyped { .. }) {
+                match kind {
+                    crate::descriptors::KIND_SRV if crate::descriptors::buffer_view(number).is_some() => {}
+                    crate::descriptors::KIND_UAV if crate::descriptors::uav_resource(number).is_some() && crate::descriptors::uav_buffer_view(number).is_some() => {}
+                    _ => return None,
+                }
+            }
+            let (format, _) = crate::descriptors::buffer_format(kind, number)?;
+            formats.push((k, format));
+        }
+        let variants = self.variants.lock().unwrap();
+        let program = variants.resident.get(&formats).cloned().or_else(|| variants.transient.get(&formats).and_then(std::sync::Weak::upgrade));
+        if program.is_some_and(|program| program.native.lock().unwrap().result().is_some()) {
+            None
+        } else {
+            Some(formats)
+        }
+    }
+
+    fn program(&self, pso: usize, words: &[u32]) -> Result<Arc<ComputeProgram>, String> {
+        if let Some(program) = &self.generic {
+            return Ok(program.clone());
+        }
+        let formats = self.formats(words)?;
+        let mut variants = self.variants.lock().unwrap();
+        if let Some(program) = variants.resident.get(&formats).cloned().or_else(|| variants.transient.get(&formats).and_then(std::sync::Weak::upgrade)) {
+            return Ok(program);
+        }
+        let source = self.t.specialize_formats(&formats).map_err(|e| e.0)?;
+        crate::warn(format_args!("compute format variant pso={pso:#x} key={:016x} bindings={formats:?} retained={}", code_hash(source.as_bytes()), variants.resident.len() < 8));
+        Ok(variants.get(formats, || ComputeProgram { dxil: Vec::new(), source: Some(source), phase: "formats", native: Mutex::new(ComputeNative::Idle), continuations: Mutex::new(Vec::new()) }))
+    }
+}
 
 fn compute_root() -> Option<&'static ID3D12RootSignature> {
     static ROOT: OnceLock<Option<ID3D12RootSignature>> = OnceLock::new();
@@ -4223,17 +4431,46 @@ fn compute_root() -> Option<&'static ID3D12RootSignature> {
     .as_ref()
 }
 
-fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
-    if let Some(r) = COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).get(&pso) {
-        if !retry_now(r) {
-            return r.clone();
-        }
+pub(crate) fn prepare_compute(pso: *mut Header, demanded: bool) {
+    static BUDGET: crate::compute_warm::Budget = crate::compute_warm::Budget::new(2, 8 * 1024 * 1024);
+    if pso.is_null() || !async_pso() {
+        return;
     }
-    if async_pso() {
-        if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
+    let state = unsafe { crate::pso::state(pso) };
+    if !state.compute || !state.shaders.iter().any(|(stage, code)| *stage == "cs" && !code.is_empty()) {
+        return;
+    }
+    if demanded {
+        if pso_jobs().is_some() {
+            let _ = request_compute_translation(pso as usize, None);
+        }
+        return;
+    }
+    if std::env::var_os("BLACKBEBE_COMPUTE_PREWARM").is_some_and(|v| v == "0") || COMPUTE_PIPELINES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&(pso as usize))) {
+        return;
+    }
+    let Some(bytes) = state.shaders.iter().map(|(_, code)| code.len()).chain(state.meta.iter().map(|(_, data)| data.len())).try_fold(0usize, usize::checked_add) else { return };
+    let Some(warm) = BUDGET.reserve(bytes) else { return };
+    if pso_jobs().is_none() {
+        return;
+    }
+    let _ = request_compute_translation(pso as usize, Some(warm));
+}
+
+fn request_compute_translation(pso: usize, warm: Option<crate::compute_warm::Reservation<'static>>) -> Option<Result<Arc<ComputePipeline>, String>> {
+    let demanded = warm.is_none();
+    let claim = {
+        let mut table = COMPUTE_PIPELINES.lock().unwrap();
+        claim_compute_translation(table.get_or_insert_with(HashMap::new), pso, retry_now)
+    };
+    match claim {
+        ComputeRequest::Ready(result) => return Some(result),
+        ComputeRequest::Pending => {}
+        ComputeRequest::Start => {
             unsafe { crate::object::keep(pso as *mut Header) };
+            let trace = PipelineTrace::start(pso, "compute", "translation", "queue");
             on_pso_thread(PsoWork::Translate(pso), move || {
-                let trace = PipelineTrace::start(pso, "compute", "translation", "work");
+                let trace = trace.begin();
                 let r = {
                     let _t = crate::timing::timed(crate::timing::BUILD);
                     build_compute(pso).map(Arc::new).map_err(pending_mark)
@@ -4244,22 +4481,33 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
                     Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
                 }
                 trace.end(&r);
-                COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
-                if let Some(b) = BUILDING.lock().unwrap().as_mut() {
-                    b.remove(&pso);
+                let native = r.as_ref().ok().cloned();
+                COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, ComputeTranslation::Finished(r));
+                if let Some(program) = native.and_then(|p| p.generic.clone()) {
+                    let _ = ComputeProgram::request(pso, &program, warm);
                 }
                 unsafe { crate::object::unkeep(pso as *mut Header) };
             });
         }
+    }
+    if demanded {
         pso_demand(pso);
+    }
+    None
+}
+
+fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
+    if async_pso() {
+        if let Some(result) = request_compute_translation(pso, None) {
+            return result;
+        }
         let trace = PipelineTrace::start(pso, "compute", "translation", "wait");
-        let result = PSO_PROGRESS.wait(PSO_WAIT, || {
-            if BUILDING.lock().unwrap().as_ref().is_some_and(|s| s.contains(&pso)) {
-                return None;
-            }
-            COMPUTE_PIPELINES.lock().unwrap().as_ref()?.get(&pso).cloned()
-        }).unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
+        let result = PSO_PROGRESS.wait(PSO_WAIT, || compute_translation_result(pso))
+            .unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
         trace.end(&result);
+        return result;
+    }
+    if let Some(result) = compute_translation_result(pso).filter(|r| !retry_now(r)) {
         return result;
     }
     if !build_budget_left() {
@@ -4277,7 +4525,7 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
         Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
         Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
     }
-    COMPUTE_PIPELINES.lock().unwrap().as_mut().unwrap().insert(pso, r.clone());
+    COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, ComputeTranslation::Finished(r.clone()));
     r
 }
 
@@ -4329,14 +4577,21 @@ fn finish_compute(t: Translation, hash: u64, numthreads: [u32; 3]) -> Result<Com
     if wave2d_held(&hlsl, hash, numthreads) {
         return Err("a wave-level compute shader of a 2D group, held back by BLACKBEBE_WAVE2D_ONLY (it wrote nothing on this card before the lane-order change)".into());
     }
-    let dxil = crate::dxc::compile(&hlsl, "cs_6_6")?;
-    Ok(ComputePipeline { t, dxil, pso: Mutex::new(None), making: std::sync::atomic::AtomicU8::new(0) })
+    let formats = async_pso() && !t.format_bindings().is_empty() && !std::env::var_os("BLACKBEBE_COMPUTE_FORMATS").is_some_and(|v| v == "0");
+    let generic = if formats { None } else {
+        let (dxil, source) = if async_pso() { (Vec::new(), Some(hlsl)) } else { (crate::dxc::compile(&hlsl, "cs_6_6")?, None) };
+        Some(Arc::new(ComputeProgram { dxil, source, phase: "native", native: Mutex::new(ComputeNative::Idle), continuations: Mutex::new(Vec::new()) }))
+    };
+    Ok(ComputePipeline { t, generic, variants: Mutex::new(ComputeVariants::default()) })
 }
 
 pub(crate) mod selector_probe;
 
 pub static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 pub static NOT_DISPATCHED: AtomicU64 = AtomicU64::new(0);
+pub static COMPUTE_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+mod compute_deferred;
 
 pub fn dispatch(list: *mut Header, x: u32, y: u32, z: u32) {
     dispatch_as(list, DispatchHow::Direct(x, y, z), false);
@@ -4408,13 +4663,41 @@ fn dispatch_as(list: *mut Header, mut how: DispatchHow, thread_dimensions: bool)
                 crate::warn(format_args!("user data of compute pipeline {pso:#x} ({groups}): {:x?}; root layout (type, dwords, first) {layout:?}; root args {:x?}", user, view.root));
             }
         }
+        let expected = if async_pso() && matches!(how, DispatchHow::Direct(..)) && crate::list::can_defer_compute(s)
+            && !std::env::var_os("BLACKBEBE_DEFER_COMPUTE").is_some_and(|v| v == "0")
+        { p.pending_formats(&view) } else { None };
+        let capture = expected.as_ref().and_then(|_| compute_bindings::Capture::start(s, &p.t));
         UAVS.with(|u| u.borrow_mut().clear());
-        let c = constants(pc, &p.t, &view, &user, 0, 0, s).ok_or("a compute resource could not be resolved")?;
+        let mut words = constant_words(pc, &p.t, &view, &user, 0, 0, s).ok_or("a compute resource could not be resolved")?;
         let mut uavs: Vec<ID3D12Resource> = UAVS.with(|u| std::mem::take(&mut *u.borrow_mut()));
         let mut seen = std::collections::HashSet::new();
         uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));
         let root = compute_root().ok_or("no compute root signature")?;
-        let pc_pso = ComputePipeline::ready(pso, &p)?;
+        let program = p.program(pso, &words)?;
+        if async_pso() && capture.is_none() && program.native.lock().unwrap().result().is_none() {
+            let (guest, queries, split, valid) = {
+                let recording = s.rec.lock().unwrap();
+                (recording.console_allocator != 0, recording.open_queries.len(), recording.barriers.has_open_transition(), recording.barriers.error.is_none())
+            };
+            crate::warn(format_args!("compute pipeline {pso:#x} retains native recording wait: list_type={} guest_allocator={guest} open_queries={queries} split_transition={split} valid_barriers={valid} snapshot_supported={} format_prepass={}", s.desc.list_type, compute_bindings::eligible(&p.t), expected.is_some()));
+        }
+        if let Some(capture) = capture {
+            if expected.as_ref() == Some(&p.formats(&words)?) {
+                if let Ok(recording) = compute_deferred::Recording::new(s.desc.list_type, pso) {
+                    match capture.finish(&mut words) {
+                        Ok(bindings) => {
+                            let DispatchHow::Direct(x, y, z) = how else { unreachable!() };
+                            let notes = take_bind_notes();
+                            capture_note(kind, pso, &d, &format!("deferred native recording; {notes}"));
+                            return recording.enqueue(s, &program, bindings, uavs, [x, y, z], notes);
+                        }
+                        Err(why) => crate::warn(format_args!("compute pipeline {pso:#x} retains its recording wait: {why}")),
+                    }
+                }
+            }
+        }
+        let pc_pso = ComputeProgram::ready(pso, &program)?;
+        let c = pc.constants(&words);
         let plan = match &how {
             DispatchHow::Direct(..) => None,
             DispatchHow::Indirect(call) => {
@@ -4427,7 +4710,7 @@ fn dispatch_as(list: *mut Header, mut how: DispatchHow, thread_dimensions: bool)
                 Some(plan)
             }
         };
-        crate::list::with_current(s, |l| {
+        crate::list::record_pipeline(s, &pc_pso, |l| {
             unsafe {
                 l.SetDescriptorHeaps(&[Some(pc.views.clone()), Some(pc.samplers.clone())]);
                 l.SetComputeRootSignature(root);
@@ -5753,6 +6036,73 @@ fn serialized_graphics_pipeline_translates() {
 
 #[cfg(test)]
 #[test]
+fn compute_translation_claim_cannot_requeue_a_finished_pipeline() {
+    let mut m = HashMap::new();
+    assert!(matches!(claim_compute_translation(&mut m, 1, |_| false), ComputeRequest::<u32>::Start));
+    assert!(matches!(claim_compute_translation(&mut m, 1, |_| false), ComputeRequest::Pending));
+    m.insert(1, ComputeTranslation::Finished(Ok(7)));
+    assert!(matches!(claim_compute_translation(&mut m, 1, |_| false), ComputeRequest::Ready(Ok(7))));
+    m.insert(2, ComputeTranslation::Finished(Err("later".into())));
+    assert!(matches!(claim_compute_translation(&mut m, 2, |_| false), ComputeRequest::Ready(Err(_))));
+    assert!(matches!(claim_compute_translation(&mut m, 2, |r| r.is_err()), ComputeRequest::Start));
+    assert!(matches!(claim_compute_translation(&mut m, 2, |_| true), ComputeRequest::Pending));
+}
+
+#[cfg(test)]
+#[test]
+fn compute_native_result_never_allows_another_claim() {
+    for expected in [Ok(42), Err("driver refused".to_owned())] {
+        let state = Mutex::new(ComputeNative::Idle);
+        let progress = PsoProgress::new();
+        assert!(state.lock().unwrap().claim());
+        assert!(!state.lock().unwrap().claim());
+        std::thread::scope(|scope| {
+            let (entered, waiting) = std::sync::mpsc::sync_channel(0);
+            let state = &state;
+            let progress = &progress;
+            let waiter = scope.spawn(move || {
+                let mut entered = Some(entered);
+                progress.wait(std::time::Duration::from_secs(2), || {
+                    let mut state = state.lock().unwrap();
+                    assert!(!state.claim());
+                    let result = state.result();
+                    if let Some(entered) = entered.take() {
+                        assert!(result.is_none());
+                        entered.send(()).unwrap();
+                    }
+                    result
+                })
+            });
+            waiting.recv().unwrap();
+            *state.lock().unwrap() = ComputeNative::Finished(expected.clone());
+            progress.completed();
+            assert_eq!(waiter.join().unwrap(), Some(expected.clone()));
+        });
+        let mut state = state.lock().unwrap();
+        assert!(!state.claim());
+        assert_eq!(state.result(), Some(expected));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pipeline_workers_reserve_stack_for_native_shader_compilation() {
+    let (send, receive) = std::sync::mpsc::channel();
+    for work in [PsoWork::Translate(1), PsoWork::MakeNative] {
+        let send = send.clone();
+        on_pso_thread(work, move || {
+            let (mut low, mut high) = (0, 0);
+            unsafe { windows::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high); }
+            send.send(high.saturating_sub(low)).unwrap();
+        });
+    }
+    for _ in 0..2 {
+        assert!(receive.recv_timeout(std::time::Duration::from_secs(3)).unwrap() >= PSO_WORKER_STACK_BYTES);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn pipeline_queue_finishes_native_jobs_without_starving_translation() {
     let mut q = PsoQueue::default();
     for job in ['a', 'b', 'c'] {
@@ -6454,8 +6804,48 @@ mod view_range_tests {
 }
 
 #[cfg(test)]
+#[path = "draw/compute_formats_tests.rs"]
+mod compute_formats_tests;
+
+#[cfg(test)]
+#[path = "draw/compute_deferred_tests.rs"]
+mod compute_deferred_tests;
+
+#[cfg(test)]
 mod pipeline_lifetime_tests {
     use super::*;
+
+    #[test]
+    #[ignore]
+    fn compute_creation_prepares_native_state_without_a_dispatch() {
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, crate::S_OK);
+        let code = 0xBF810000u32.to_le_bytes();
+        let packet: Vec<u8> = [0x4005CF00u32, 0x6C090102, 0, 0x10001, 0x100001, 0, 0].into_iter().flat_map(u32::to_le_bytes).collect();
+        let empty = crate::pso::DeserializeShader { instructions: std::ptr::null(), instructions_size: 0, metadata: std::ptr::null(), metadata_size: 0 };
+        let mut desc = crate::pso::DeserializeDesc {
+            root_signature: std::ptr::null_mut(),
+            packet: packet.as_ptr(),
+            packet_size: packet.len(),
+            metadata: std::ptr::null(),
+            metadata_size: 0,
+            shaders: [empty; 7],
+        };
+        desc.shaders[0] = crate::pso::DeserializeShader { instructions: code.as_ptr(), instructions_size: code.len(), ..empty };
+        let mut source = std::ptr::null_mut();
+        let hr = unsafe { crate::pso::deserialize_compute_pipeline_state_x(std::ptr::null_mut(), &desc, &crate::slots::IID_D3D12_PIPELINE_STATE, &mut source) };
+        assert_eq!(hr, crate::S_OK);
+        let source = source as *mut Header;
+        let key = source as usize;
+        let native = PSO_PROGRESS.wait(std::time::Duration::from_secs(30), || {
+            compute_translation_result(key).and_then(|result| match result {
+                Ok(pipeline) => pipeline.generic.as_ref().and_then(|program| program.native.lock().unwrap().result()),
+                Err(error) => Some(Err(error)),
+            })
+        });
+        unsafe { crate::object::unkeep(source) };
+        assert!(native.expect("constructor preparation timed out").is_ok());
+        assert!(!COMPUTE_PIPELINES.lock().unwrap().as_ref().unwrap().contains_key(&key));
+    }
 
     #[test]
     fn pipeline_cache_follows_the_final_source_reference() {
@@ -6475,12 +6865,11 @@ mod pipeline_lifetime_tests {
             let key = source as usize;
             let translated = Arc::new(ComputePipeline {
                 t: translate::translate_compute(&code, 0, [1, 1, 1]).unwrap(),
-                dxil: vec![0; 1024 * 1024],
-                pso: Mutex::new(None),
-                making: std::sync::atomic::AtomicU8::new(0),
+                generic: Some(Arc::new(ComputeProgram { dxil: vec![0; 1024 * 1024], source: None, phase: "native", native: Mutex::new(ComputeNative::Idle), continuations: Mutex::new(Vec::new()) })),
+                variants: Mutex::new(ComputeVariants::default()),
             });
             let weak = Arc::downgrade(&translated);
-            COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Ok(translated));
+            COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, ComputeTranslation::Finished(Ok(translated)));
             PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, Err("refused".into()));
             unsafe { crate::object::keep(source) };
             unsafe { crate::object::unkeep(source) };

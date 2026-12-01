@@ -189,6 +189,10 @@ pub(super) fn vgpr_writes(i: &Instr) -> Wr {
             let d = i.bits(47, 40);
             Wr::Range(d, d + 5)
         }
+        Format::Ds if matches!(i.name, "DS_APPEND" | "DS_CONSUME") => {
+            let d = i.bits(63, 56);
+            Wr::Range(d, d)
+        }
         Format::Ds => {
             let d = i.bits(63, 56);
             Wr::Range(d, d + 4)

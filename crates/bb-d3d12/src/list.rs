@@ -4,7 +4,7 @@ use crate::sched::{Op, Value};
 use crate::{Guid, HRESULT, S_OK, slots};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
-use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, ID3D12CommandAllocator, ID3D12GraphicsCommandList};
+use windows::Win32::Graphics::Direct3D12::{D3D12_BOX, ID3D12CommandAllocator, ID3D12GraphicsCommandList, ID3D12PipelineState};
 
 pub const SIZE: usize = 1392;
 const TYPE_AT: usize = 16;
@@ -24,6 +24,8 @@ pub struct Recording {
     pub console_allocator: usize,
     pub current: Option<ID3D12GraphicsCommandList>,
     pub ops: Vec<Op>,
+    pub pipelines: Vec<ID3D12PipelineState>,
+    pub bindings: Vec<std::sync::Arc<crate::draw::ComputeBindings>>,
     pub pso: usize,
     pub draw: crate::draw::DrawState,
     pub refresh: Vec<(u64, u64, usize)>,
@@ -37,7 +39,7 @@ impl Recording {
             let items = std::mem::take(&mut self.refresh);
             self.ops.push(Op::Refresh(items));
         }
-        self.ops.push(Op::Pc(c));
+        self.ops.push(Op::Pc(std::sync::Arc::new(crate::sched::PcPiece { list: c, _allocator: self.allocator.clone(), pipelines: std::mem::take(&mut self.pipelines), bindings: std::mem::take(&mut self.bindings) })));
     }
 }
 
@@ -173,6 +175,20 @@ pub(crate) fn insert_guest_readback(s: &State, work: std::sync::Arc<crate::query
     insert_between_pieces(s.desc.list_type, &mut r, Op::GuestReadback(work))
 }
 
+pub(crate) fn can_defer_compute(s: &State) -> bool {
+    let r = s.rec.lock().unwrap();
+    r.console_allocator != 0 && r.current.is_some() && matches!(s.desc.list_type, 0 | 2)
+        && r.open_queries.is_empty() && !r.barriers.has_open_transition() && r.barriers.error.is_none()
+}
+
+pub(crate) fn insert_compute(s: &State, work: std::sync::Arc<crate::sched::DeferredPiece>) -> Result<(), String> {
+    let mut r = s.rec.lock().unwrap();
+    if r.console_allocator == 0 || !matches!(s.desc.list_type, 0 | 2) || !r.open_queries.is_empty() || r.barriers.has_open_transition() || r.barriers.error.is_some() {
+        return Err("deferred compute requires a direct or compute list without open queries or split barriers".into());
+    }
+    insert_between_pieces(s.desc.list_type, &mut r, Op::Deferred(work))
+}
+
 fn insert_between_pieces(list_type: u32, r: &mut Recording, op: Op) -> Result<(), String> {
     let prior = r.current.take().ok_or("no native list is recording")?;
     if let Err(e) = close_piece(&prior) {
@@ -194,6 +210,25 @@ fn insert_between_pieces(list_type: u32, r: &mut Recording, op: Op) -> Result<()
 pub fn with_current<T>(s: &State, f: impl FnOnce(&ID3D12GraphicsCommandList) -> T) -> Option<T> {
     let r = s.rec.lock().unwrap();
     r.current.as_ref().map(f)
+}
+
+pub(crate) fn record_pipeline<T>(s: &State, pipeline: &ID3D12PipelineState, record: impl FnOnce(&ID3D12GraphicsCommandList) -> T) -> Option<T> {
+    use windows::core::Interface;
+    let mut r = s.rec.lock().unwrap();
+    if r.current.is_none() {
+        return None;
+    }
+    if !r.pipelines.iter().any(|p| p.as_raw() == pipeline.as_raw()) {
+        r.pipelines.push(pipeline.clone());
+    }
+    r.current.as_ref().map(record)
+}
+
+pub(crate) fn retain_compute(s: &State, bindings: std::sync::Arc<crate::draw::ComputeBindings>) {
+    let mut r = s.rec.lock().unwrap();
+    if !r.bindings.iter().any(|b| std::sync::Arc::ptr_eq(b, &bindings)) {
+        r.bindings.push(bindings);
+    }
 }
 
 unsafe extern "system" fn get_type(this: *mut Header) -> u32 {
@@ -241,6 +276,8 @@ unsafe fn reset_recording(this: *mut Header, allocator: *mut Header, initial: *m
         let _ = close_piece_with(&c, &mut open);
     }
     r.ops.clear();
+    r.pipelines.clear();
+    r.bindings.clear();
     r.refresh.clear();
     r.open_queries.clear();
     r.barriers = Default::default();
@@ -488,6 +525,7 @@ fn dma_slot(name: &str) -> usize {
 
 unsafe extern "system" fn set_pipeline_state(this: *mut Header, pso: *mut Header) {
     unsafe { state(this) }.rec.lock().unwrap().pso = pso as usize;
+    crate::draw::prepare_compute(pso, true);
 }
 
 fn census_draw(this: *mut Header, dispatch: bool) {
@@ -742,7 +780,7 @@ pub unsafe extern "system" fn create_command_list_x(
     }
     let table = if d.list_type == crate::queue::TYPE_DMA { dma_table() } else { graphics_table() };
     let object = object::new_object(table, SIZE);
-    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pso: initial as usize, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
+    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pipelines: Vec::new(), bindings: Vec::new(), pso: initial as usize, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
     unsafe {
         let base = object as *mut u8;
         (base.add(TYPE_AT) as *mut u32).write(d.list_type);
@@ -794,7 +832,7 @@ pub(crate) fn record_indirect(desc: ListDesc, pso: usize, draw: crate::draw::Dra
     let allocator: ID3D12CommandAllocator = unsafe { crate::device::state(device).pc.CreateCommandAllocator(crate::queue::pc_type(desc.list_type)) }.map_err(|e| e.to_string())?;
     let piece = new_piece(desc.list_type, &allocator).ok_or("no indirect recording piece")?;
     let object = object::new_object(graphics_table(), SIZE);
-    let s = State { desc, rec: Mutex::new(Recording { allocator: allocator.clone(), console_allocator: 0, current: Some(piece), ops: Vec::new(), pso, draw, refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
+    let s = State { desc, rec: Mutex::new(Recording { allocator: allocator.clone(), console_allocator: 0, current: Some(piece), ops: Vec::new(), pipelines: Vec::new(), bindings: Vec::new(), pso, draw, refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
     unsafe {
         ((object as *mut u8).add(TYPE_AT) as *mut u32).write(desc.list_type);
         ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s)));
@@ -850,6 +888,71 @@ mod barrier_tests {
         unsafe {
             object::unkeep(list);
             object::unkeep(allocator);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn submitted_piece_survives_guest_list_reset_and_allocator_release() {
+        use super::*;
+        use std::{sync::{Arc, mpsc}, time::Duration};
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_SAMPLE_DESC};
+
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, S_OK);
+        let device = crate::device::device().unwrap();
+        let dev = unsafe { &crate::device::state(device).pc };
+        let queue: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        let worker = crate::sched::start_on("list-storage-test", queue, dev);
+        let alloc = || {
+            let mut out = std::ptr::null_mut();
+            assert_eq!(unsafe { crate::allocator::create_command_allocator(device, 0, &slots::IID_D3D12_COMMAND_ALLOCATOR, &mut out) }, S_OK);
+            out.cast::<Header>()
+        };
+        let (original, replacement) = (alloc(), alloc());
+        let make_buffer = |heap_type, state| {
+            let desc = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe { dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res) }.unwrap();
+            res.unwrap()
+        };
+        let upload = make_buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let readback = make_buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+        let words = [0x1234_5678u32, 0x9abc_def0, 0xcafe_babe];
+        let mut ptr = std::ptr::null_mut();
+        unsafe {
+            upload.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len());
+            upload.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 12 }));
+        }
+        let desc = ListDesc { list_type: 0, flags: 0, node_mask: 0, resource_barrier_batch_size: 0 };
+        let mut out = std::ptr::null_mut();
+        assert_eq!(unsafe { create_command_list_x(device, &desc, original, std::ptr::null_mut(), &slots::IID_D3D12_GRAPHICS_COMMAND_LIST, &mut out) }, S_OK);
+        let list = out.cast::<Header>();
+        with_current(unsafe { state(list) }, |l| unsafe { l.CopyBufferRegion(&readback, 0, &upload, 0, 12) }).unwrap();
+        assert_eq!(unsafe { close(list) }, S_OK);
+        let ops = unsafe { ops_of(1, &list) };
+        let [Op::Pc(piece)] = ops.as_slice() else { panic!("expected exactly one native piece") };
+        assert_eq!(piece._allocator, unsafe { crate::allocator::state(original).pc.clone() });
+        let owner = Arc::downgrade(piece);
+        let (unblock, gate) = mpsc::channel();
+        worker.send(crate::sched::Work::Then(Box::new(move || { let _ = gate.recv_timeout(Duration::from_secs(10)); })));
+        worker.send(crate::sched::Work::Ops(ops));
+        assert_eq!(unsafe { reset(list, replacement, std::ptr::null_mut()) }, S_OK);
+        crate::common::release(original);
+        assert!(owner.upgrade().is_some(), "queued work lost its recorded piece after Reset");
+        assert_eq!(unsafe { close(list) }, S_OK);
+        crate::common::release(list);
+        crate::common::release(replacement);
+        let (done, completion) = mpsc::channel();
+        worker.send(crate::sched::Work::Then(Box::new(move || { done.send(()).unwrap(); })));
+        unblock.send(()).unwrap();
+        completion.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(owner.upgrade().is_none(), "completed work still retains its native piece");
+        let mut ptr = std::ptr::null_mut();
+        unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 12 }), Some(&mut ptr)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(ptr.cast::<u32>(), words.len()), &words);
+            readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }
     }
 

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 const ORIGIN: u32 = 0;
 const DISPLAY_VBLANK: u32 = 1;
 const DISPLAY_FLIP: u32 = 2;
+const DISABLE_SIGNAL: u32 = 1;
 const S_FALSE: HRESULT = 1;
 
 #[derive(Default)]
@@ -98,6 +99,7 @@ struct Pace {
     ticks: u64,
     ancillary: Vec<usize>,
     vblank_ancillary: Vec<usize>,
+    scheduled_events: u8,
     flip: FlipEvent,
     early: EarlyOrigins,
     consumed: u64,
@@ -106,6 +108,40 @@ struct Pace {
     tokens: u64,
     presented: u64,
     history: std::collections::VecDeque<Record>,
+}
+
+impl Pace {
+    fn event_scheduled(&self, event: u32) -> bool {
+        event <= DISPLAY_FLIP && self.scheduled_events & (1 << event) != 0
+    }
+
+    fn set_event_schedule(&mut self, event: u32, offset_us: u32, ancillary: Vec<usize>, enabled: bool) {
+        let bit = 1 << event;
+        if enabled {
+            self.scheduled_events |= bit;
+        } else {
+            self.scheduled_events &= !bit;
+        }
+        match event {
+            ORIGIN => {
+                self.offset_us = offset_us;
+                self.ancillary = ancillary;
+                if self.start.is_none() {
+                    self.start = Some(Instant::now());
+                    self.ticks = 0;
+                    self.consumed = 0;
+                }
+            }
+            DISPLAY_VBLANK => self.vblank_ancillary = ancillary,
+            DISPLAY_FLIP => self.flip.schedule(ancillary, enabled),
+            _ => unreachable!(),
+        }
+    }
+
+    fn tick_ancillary(&self) -> impl Iterator<Item = &usize> {
+        self.ancillary.iter().chain(&self.vblank_ancillary)
+            .chain(self.flip.ancillary.iter().filter(|_| !self.flip.host_owned))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -212,7 +248,7 @@ fn run() {
                 if Instant::now().saturating_duration_since(start) < elapsed { continue; }
             }
             p.ticks += 1;
-            for &e in p.ancillary.iter().chain(&p.vblank_ancillary) {
+            for &e in p.tick_ancillary() {
                 unsafe { windows_sys::Win32::System::Threading::SetEvent(e as *mut core::ffi::c_void) };
             }
             clock().tick.notify_all();
@@ -299,34 +335,20 @@ pub struct ObjectList {
 }
 
 unsafe fn handles(list: *const ObjectList) -> Vec<usize> {
-    unsafe { list.as_ref().map(|l| std::slice::from_raw_parts(l.objects, l.count as usize).to_vec()).unwrap_or_default() }
+    unsafe { list.as_ref().filter(|l| l.count != 0).map(|l| std::slice::from_raw_parts(l.objects, l.count as usize).to_vec()).unwrap_or_default() }
 }
 
 pub unsafe extern "system" fn schedule_frame_event_x(_device: *mut crate::object::Header, event: u32, offset_us: u32, list: *const ObjectList, flags: u32) -> HRESULT {
-    let objects = unsafe { handles(list) };
-    crate::trace(format_args!("ScheduleFrameEventX(type {event}, offset {offset_us} us, {} ancillary, flags {flags:#x})", objects.len()));
+    let enabled = flags & DISABLE_SIGNAL == 0;
     let mut p = clock().pace.lock().unwrap();
-    if p.interval_us == 0 {
+    if p.interval_us == 0 || event > DISPLAY_FLIP || (!enabled && event == ORIGIN)
+        || (event != ORIGIN && !p.event_scheduled(ORIGIN))
+    {
         return crate::E_INVALIDARG;
     }
-    match event {
-        ORIGIN => {
-            p.offset_us = offset_us;
-            p.ancillary = objects;
-            if p.start.is_none() {
-                p.start = Some(Instant::now());
-                p.ticks = 0;
-                p.consumed = 0;
-            }
-        }
-        DISPLAY_VBLANK => p.vblank_ancillary = objects,
-        DISPLAY_FLIP if p.flip.host_owned => p.flip.schedule(objects, flags & 1 == 0),
-        DISPLAY_FLIP => {
-            p.flip.scheduled = true;
-            p.vblank_ancillary = objects;
-        }
-        _ => return crate::E_INVALIDARG,
-    }
+    let objects = if enabled { unsafe { handles(list) } } else { Vec::new() };
+    crate::trace(format_args!("ScheduleFrameEventX(type {event}, offset {offset_us} us, {} ancillary, flags {flags:#x})", objects.len()));
+    p.set_event_schedule(event, offset_us, objects, enabled);
     0
 }
 
@@ -342,7 +364,7 @@ pub unsafe extern "system" fn wait_frame_event_x(_device: *mut crate::object::He
     let deadline = (timeout_ms != 0xFFFF_FFFF).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
     let c = clock();
     let mut p = c.pace.lock().unwrap();
-    if p.start.is_none() || event > DISPLAY_FLIP || (event == DISPLAY_FLIP && p.flip.host_owned && !p.flip.scheduled) {
+    if !p.event_scheduled(event) {
         return crate::E_INVALIDARG;
     }
     let late_rule = std::env::var_os("BLACKBEBE_PACE_LATE").is_none_or(|v| v != "0");
@@ -541,23 +563,56 @@ mod tests {
 
     #[test]
     fn only_observed_display_completion_releases_a_flip_wait() {
-        use super::{DISPLAY_FLIP, ORIGIN, S_FALSE, display_flipped, enable_host_display_flip_events, presented, schedule_frame_event_x, set_frame_interval_x, wait_frame_event_x};
+        use super::{DISABLE_SIGNAL, DISPLAY_FLIP, DISPLAY_VBLANK, ORIGIN, S_FALSE, display_flipped, enable_host_display_flip_events, presented, schedule_frame_event_x, set_frame_interval_x, wait_frame_event_x};
         use std::ptr::{null, null_mut};
         assert!(enable_host_display_flip_events());
         unsafe {
             assert_eq!(set_frame_interval_x(null_mut(), null_mut(), 33_333, 3, 0), S_FALSE);
+            let poll = |event| wait_frame_event_x(null_mut(), event, 0, null(), 0, null_mut());
+            assert_eq!(schedule_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), 0), crate::E_INVALIDARG);
             assert_eq!(schedule_frame_event_x(null_mut(), ORIGIN, 0, null(), 0), 0);
+            assert_eq!(schedule_frame_event_x(null_mut(), ORIGIN, 0, null(), DISABLE_SIGNAL), crate::E_INVALIDARG);
+            assert_eq!(poll(DISPLAY_FLIP), crate::E_INVALIDARG);
+            assert_eq!(poll(DISPLAY_VBLANK), crate::E_INVALIDARG);
+            assert_eq!(schedule_frame_event_x(null_mut(), DISPLAY_VBLANK, 0, null(), 0), 0);
             assert_eq!(schedule_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), 0), 0);
-            let poll = || wait_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), 0, null_mut());
-            assert_eq!(poll(), S_FALSE);
+            assert_eq!(poll(DISPLAY_FLIP), S_FALSE);
             presented(1, 100, 120, true);
-            assert_eq!(poll(), S_FALSE);
+            assert_eq!(poll(DISPLAY_FLIP), S_FALSE);
             display_flipped(1, 0);
-            assert_eq!(poll(), S_FALSE);
+            assert_eq!(poll(DISPLAY_FLIP), S_FALSE);
             display_flipped(1, 130);
-            assert_eq!(poll(), 0);
-            assert_eq!(poll(), S_FALSE);
+            assert_eq!(poll(DISPLAY_FLIP), 0);
+            assert_eq!(poll(DISPLAY_FLIP), S_FALSE);
+            display_flipped(1, 150);
+            assert_eq!(schedule_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), DISABLE_SIGNAL), 0);
+            assert_eq!(poll(DISPLAY_FLIP), crate::E_INVALIDARG);
+            assert_eq!(poll(DISPLAY_VBLANK), S_FALSE);
+            assert_eq!(schedule_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), 0), 0);
+            assert_eq!(poll(DISPLAY_FLIP), S_FALSE);
         }
+    }
+
+    #[test]
+    fn fallback_frame_event_schedules_keep_each_ancillary_list_separate() {
+        use super::{DISPLAY_FLIP, DISPLAY_VBLANK, ORIGIN};
+        let mut pace = Pace::default();
+        assert!(!pace.event_scheduled(DISPLAY_FLIP));
+        assert!(!pace.event_scheduled(DISPLAY_VBLANK));
+        pace.set_event_schedule(ORIGIN, 0, vec![1], true);
+        pace.set_event_schedule(DISPLAY_VBLANK, 0, vec![2], true);
+        pace.set_event_schedule(DISPLAY_FLIP, 0, vec![3], true);
+        assert!(pace.event_scheduled(DISPLAY_FLIP));
+        assert_eq!(pace.tick_ancillary().copied().collect::<Vec<_>>(), [1, 2, 3]);
+        pace.set_event_schedule(DISPLAY_FLIP, 0, vec![], false);
+        assert!(!pace.event_scheduled(DISPLAY_FLIP));
+        assert!(pace.event_scheduled(DISPLAY_VBLANK));
+        assert_eq!(pace.tick_ancillary().copied().collect::<Vec<_>>(), [1, 2]);
+        pace.set_event_schedule(DISPLAY_FLIP, 0, vec![4], true);
+        pace.set_event_schedule(DISPLAY_VBLANK, 0, vec![], false);
+        assert!(!pace.event_scheduled(DISPLAY_VBLANK));
+        assert!(pace.event_scheduled(DISPLAY_FLIP));
+        assert_eq!(pace.tick_ancillary().copied().collect::<Vec<_>>(), [1, 4]);
     }
 
     #[test]

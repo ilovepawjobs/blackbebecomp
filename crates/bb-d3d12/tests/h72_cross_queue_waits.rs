@@ -1,6 +1,7 @@
 
 use bb_d3d12::sched::{Op, Value, Work, piece_last_args, piece_last_groups, piece_last_indirect, piece_new, piece_op, piece_other, piece_progress_of, piece_start, report_after_ms, stall_report, start_on};
 use std::time::{Duration, Instant};
+use std::sync::Arc;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -41,14 +42,13 @@ fn upload_counts(dev: &ID3D12Device, counts: [u32; 3]) -> ID3D12Resource {
     }
 }
 
-fn copy_list(dev: &ID3D12Device, t: D3D12_COMMAND_LIST_TYPE, dst: &ID3D12Resource, src: &ID3D12Resource, bytes: u64) -> ID3D12GraphicsCommandList {
+fn copy_list(dev: &ID3D12Device, t: D3D12_COMMAND_LIST_TYPE, dst: &ID3D12Resource, src: &ID3D12Resource, bytes: u64) -> Arc<bb_d3d12::sched::PcPiece> {
     unsafe {
         let a: ID3D12CommandAllocator = dev.CreateCommandAllocator(t).unwrap();
         let l: ID3D12GraphicsCommandList = dev.CreateCommandList(0, t, &a, None).unwrap();
         l.CopyBufferRegion(dst, 0, src, 0, bytes);
         l.Close().unwrap();
-        std::mem::forget(a);
-        l
+        Arc::new(bb_d3d12::sched::PcPiece { list: l, _allocator: a, pipelines: Vec::new(), bindings: Vec::new() })
     }
 }
 
@@ -113,7 +113,7 @@ fn hung_writer_is_named() {
     let hold: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
     let (x, y) = buffers(&dev, 1 << 20);
     let la = copy_list(&dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &y, &x, 1 << 20);
-    let raw = windows::core::Interface::as_raw(&la) as usize;
+    let raw = windows::core::Interface::as_raw(&la.list) as usize;
     piece_new(raw);
     piece_other(raw, "buffer copy from the ring (bytes)", 4096);
     piece_op(raw, true, 0x1111);
@@ -205,8 +205,7 @@ fn progress_marks_say_where_the_gpu_is() {
         l.CopyBufferRegion(&x, 0, &y, 0, 1 << 20);
         piece_other(raw, "buffer copy from the ring (bytes)", 1 << 20);
         l.Close().unwrap();
-        std::mem::forget(a);
-        (l, raw)
+        (Arc::new(bb_d3d12::sched::PcPiece { list: l, _allocator: a, pipelines: Vec::new(), bindings: Vec::new() }), raw)
     };
     let c = cells(1);
     let cell = &c[0] as *const u64 as u64;

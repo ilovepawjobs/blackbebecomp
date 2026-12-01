@@ -259,7 +259,7 @@ impl Call {
         result?;
         for op in ops {
             match op {
-                Op::Pc(list) => submit(queue, &list)?,
+                Op::Pc(piece) => submit(queue, &piece.list)?,
                 Op::Refresh(items) => crate::draw::refresh(&items),
                 Op::Retain(_) => {},
                 _ => return Err("unexpected operation while expanding indirect commands".into()),
@@ -386,7 +386,7 @@ mod tests {
         }).unwrap();
         for op in ops {
             match op {
-                Op::Pc(list) => submit(&queue, &list).unwrap(),
+                Op::Pc(piece) => submit(&queue, &piece.list).unwrap(),
                 Op::Refresh(items) => crate::draw::refresh(&items),
                 Op::Retain(_) => {},
                 _ => panic!("unexpected indirect alias producer operation"),
@@ -475,7 +475,7 @@ mod tests {
         }).unwrap();
         for op in ops {
             match op {
-                Op::Pc(list) => submit(&queue, &list).unwrap(),
+                Op::Pc(piece) => submit(&queue, &piece.list).unwrap(),
                 Op::Refresh(items) => crate::draw::refresh(&items),
                 Op::Retain(_) => {},
                 _ => panic!("unexpected compute producer operation"),
@@ -486,6 +486,51 @@ mod tests {
         let result = read_gpu(&queue, &resource, 0, 8).unwrap();
         assert_eq!(u32::from_le_bytes(result[..4].try_into().unwrap()), 0x1234_5678);
         assert_eq!(u32::from_le_bytes(result[4..8].try_into().unwrap()), 0x1234_5678);
+
+        let (first_write, first_va) = make_buffer(4);
+        unsafe { (first_va as *mut u8).write_bytes(0xA5, 64) };
+        let props = crate::device::HeapProperties { heap_type: 3, cpu_page_property: 0, memory_pool_preference: 0, creation_node_mask: 1, visible_node_mask: 1 };
+        let buffer_desc = crate::resource::ResourceDesc { dimension: 1, width: 256, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1, layout: 1, ..Default::default() };
+        let mut readback = std::ptr::null_mut::<c_void>();
+        assert_eq!(unsafe { crate::resource::create_committed_resource(device, &props, 0, &buffer_desc, 0x400, std::ptr::null(), &crate::slots::IID_D3D12_RESOURCE, &mut readback) }, crate::S_OK);
+        let readback = readback.cast::<Header>();
+        let cpu = unsafe { crate::resource::state(readback).va } as *mut u8;
+        unsafe { cpu.write_bytes(0xB7, 256) };
+        let draw = DrawState { compute_root_signature: root as usize, compute_root: vec![RootArg::Address(first_va + 4)], ..Default::default() };
+        let (ops, owner) = crate::list::record_indirect(desc, pso as usize, draw, |list| {
+            assert!(!crate::draw::gpu_written(first_write));
+            crate::draw::dispatch(list, 1, 1, 1);
+            assert!(crate::draw::gpu_written(first_write));
+            let slot = crate::slots::D3D12_GRAPHICS_COMMAND_LIST8.iter().position(|s| *s == "CopyBufferRegion").unwrap();
+            let copy: unsafe extern "system" fn(*mut Header, *mut Header, u64, *mut Header, u64, u64) = unsafe { std::mem::transmute(*(*list).table.add(slot)) };
+            unsafe { copy(list, readback, 17, first_write, 0, 12) };
+        }).unwrap();
+        assert!(!ops.iter().any(|op| matches!(op, Op::Copy { .. })));
+        assert_eq!(ops.iter().filter(|op| matches!(op, Op::GuestReadback(_))).count(), 1);
+        let worker = crate::sched::start_on("compute-first-write-copy", queue, dev);
+        let (unblock, gate) = std::sync::mpsc::channel();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        worker.send(crate::sched::Work::Then(Box::new(move || {
+            entered.send(()).unwrap();
+            let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
+        })));
+        waiting.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        worker.send(crate::sched::Work::Ops(ops));
+        drop(owner);
+        let (done, completion) = std::sync::mpsc::channel();
+        worker.send(crate::sched::Work::Then(Box::new(move || done.send(()).unwrap())));
+        assert!(matches!(completion.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        assert_eq!(unsafe { std::slice::from_raw_parts(cpu, 256) }, &[0xB7; 256]);
+        unblock.send(()).unwrap();
+        completion.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        assert_eq!(unsafe { std::slice::from_raw_parts(first_va as *const u8, 64) }, &[0xA5; 64]);
+        let mut expected = [0xB7u8; 256];
+        expected[17..29].fill(0xA5);
+        expected[21..25].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert_eq!(unsafe { std::slice::from_raw_parts(cpu, 256) }, &expected);
+        crate::common::release(readback);
+        crate::common::release(first_write);
+        unsafe { windows_sys::Win32::System::Memory::VirtualFree(first_va as *mut c_void, 0, windows_sys::Win32::System::Memory::MEM_RELEASE); }
     }
 
     #[test]

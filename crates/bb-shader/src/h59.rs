@@ -173,6 +173,12 @@ pub fn reads(i: &Instr, wave32: bool) -> Vec<u32> {
             }
             exec(&mut r);
         }
+        Format::Ds if matches!(n, "DS_APPEND" | "DS_CONSUME") => {
+            if i.bits(17, 16) != 0 {
+                r.push(124);
+            }
+            exec(&mut r);
+        }
         Format::Ds => {
             let w = if n.contains("B128") { 4 } else if n.contains("B96") { 3 } else if n.contains("64") { 2 } else { 1 };
             r.push(V + i.bits(39, 32));
@@ -292,6 +298,8 @@ pub fn writes(i: &Instr) -> Option<Vec<u32>> {
     } else if let (Format::Global, true, Some(c)) = (i.format, n.starts_with("GLOBAL_LOAD_DWORD"), count("GLOBAL_LOAD_DWORD")) {
         let d = i.bits(63, 56);
         r.extend(V + d..V + d + c);
+    } else if i.format == Format::Ds && matches!(n, "DS_APPEND" | "DS_CONSUME") {
+        r.push(V + i.bits(63, 56));
     } else if i.format == Format::Ds && n.starts_with("DS_WRITE") && !n.contains("RTN") {
     } else if i.format == Format::Ds && (n.contains("RTN") || n.starts_with("DS_READ")) && !n.contains("ADDTID") {
         let w = if n.contains("B128") { 4 } else if n.contains("B96") { 3 } else if n.contains("64") { 2 } else { 1 };
