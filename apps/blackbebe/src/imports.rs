@@ -139,7 +139,7 @@ impl Resolver {
             return Some(a);
         }
         if let ImportName::Name { name: n, .. } = name {
-            if let Some(a) = bb_xmem::redirect(n).or_else(|| crate::crash::exits::redirect(n)).or_else(|| crate::modules::redirect(n)).or_else(|| crate::guardheap::redirect(n)).or_else(|| crate::crash::debug_output::redirect(n)).or_else(|| crate::files::redirect(n)).or_else(|| crate::window::redirect(n)) {
+            if let Some(a) = bb_xmem::redirect(n).or_else(|| crate::sync_trace::redirect(n)).or_else(|| crate::crash::exits::redirect(n)).or_else(|| crate::modules::redirect(n)).or_else(|| crate::guardheap::redirect(n)).or_else(|| crate::crash::debug_output::redirect(n)).or_else(|| crate::files::redirect(n)).or_else(|| crate::window::redirect(n)) {
                 return Some(a);
             }
         }

@@ -164,6 +164,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             eprintln!("Blackbebe:   {}", bb_xmem::physical::history_of(record.ExceptionInformation[1]));
         }
         crate::apitrace::dump();
+        crate::sync_trace::dump();
         bb_xmem::physical::report_aliases();
     }
     CONTINUE_SEARCH
@@ -306,6 +307,7 @@ pub fn dump_threads(why: &str) {
         eprintln!("Blackbebe:   thread {}: {}", s.tid, frames.join(" <- "));
     }
     eprintln!("Blackbebe: thread snapshot finished in {} ms", started.elapsed().as_millis());
+    crate::sync_trace::dump();
 }
 
 pub fn here() -> String {

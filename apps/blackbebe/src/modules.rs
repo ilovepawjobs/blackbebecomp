@@ -180,7 +180,7 @@ pub unsafe extern "system" fn get_proc_address(handle: *mut c_void, name: *const
         crate::imports::hle_lookup(&dll, &import)
     } else {
         let redirected = match &import {
-            ImportName::Name { name, .. } => bb_xmem::redirect(name).or_else(|| crate::crash::exits::redirect(name)).or_else(|| redirect(name)).or_else(|| crate::crash::debug_output::redirect(name)).or_else(|| crate::files::redirect(name)).or_else(|| crate::window::redirect(name)),
+            ImportName::Name { name, .. } => bb_xmem::redirect(name).or_else(|| crate::sync_trace::redirect(name)).or_else(|| crate::crash::exits::redirect(name)).or_else(|| redirect(name)).or_else(|| crate::crash::debug_output::redirect(name)).or_else(|| crate::files::redirect(name)).or_else(|| crate::window::redirect(name)),
             _ => None,
         };
         let pc = redirected.or_else(|| unsafe { ll::GetProcAddress(handle, name) }.map(|f| f as usize));

@@ -3,6 +3,9 @@ use crate::decode::{Format, Instr, Operand};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
+#[path = "predication.rs"]
+mod predication;
+
 #[path = "ngg.rs"]
 mod ngg;
 pub use ngg::{MeshInfo, translate_mesh};
@@ -5610,17 +5613,19 @@ impl Tx {
             return None;
         }
         let k = *index.get(&i.at)?;
-        let previous = |end: usize| (0..end).rev().take(8).find(|&n| !matches!(code[n].name, "S_NOP" | "S_WAITCNT"));
-        let hi = previous(k)?;
-        let lo = previous(hi)?;
-        if (lo + 1..=k).any(|n| self.branch_targets.contains(&n)) {
-            return None;
-        }
-        let (low, high) = (&code[lo], &code[hi]);
         let v = i.bits(39, 32);
         if v >= 255 {
             return None;
         }
+        let lo = self.def_of_exact(k, h4::Reg::V(v))?;
+        let hi = self.def_of_exact(k, h4::Reg::V(v + 1))?;
+        if lo >= hi || (lo + 1..=k).any(|n| self.branch_targets.contains(&n)) {
+            return None;
+        }
+        if (lo + 1..k).any(|n| n != hi && !matches!(code[n].format, Format::Sop1 | Format::Sop2 | Format::Sopk | Format::Sopc | Format::Sopp | Format::Smem)) {
+            return None;
+        }
+        let (low, high) = (&code[lo], &code[hi]);
         let (a, off, _, dl) = self.vop_srcs(low);
         let (b, zero, cin, dh) = self.vop_srcs(high);
         if dl != v || dh != v + 1 {
@@ -5633,11 +5638,21 @@ impl Tx {
                     && matches!(off, Operand::Vgpr(_))
                     && matches!(zero, Operand::Int(0))
                     && matches!(cin, Operand::VccLo)
+                    && self.def_of(hi, h4::Reg::S(106)) == Some(lo)
+                    && self.def_of(hi, h4::Reg::S(107)) == Some(lo)
                     && high.bits(15, 15) == 0 => {}
             _ => return None,
         }
         let (Operand::Sgpr(a), Operand::Sgpr(b)) = (a, b) else { return None };
         if a >= 106 || b >= 106 {
+            return None;
+        }
+        let unchanged = |from: usize, reg: u8| code[from + 1..k].iter().all(|i| match h4::sgpr_writes(i) {
+            h4::Wr::None => true,
+            h4::Wr::Range(first, last) => u32::from(reg) < first || u32::from(reg) > last,
+            h4::Wr::All => false,
+        });
+        if !unchanged(lo, a) || !unchanged(hi, b) {
             return None;
         }
         match (&self.s[a as usize], &self.s[b as usize]) {
@@ -7939,7 +7954,7 @@ fn emit(tx: Tx) -> Translation {
         targets: tx.targets.keys().copied().collect(),
         decl,
         regs,
-        body: tx.body,
+        body: predication::coalesce(&tx.body),
         position: tx.position,
         params: tx.params,
         outputs: tx.targets,
@@ -9076,6 +9091,35 @@ mod h1_tests {
         let hlsl = t.hlsl(0);
         assert!(hlsl.contains("uint64_t(v3) << 32") && hlsl.contains("+ uint64_t(16u)"), "{hlsl}");
         assert!(hlsl.contains("g8delta = g8va - g8base") && hlsl.contains("GetDimensions(g8bytes)") && hlsl.contains("uint64_t(g8) + 4u <= uint64_t(g8bytes)"), "{hlsl}");
+    }
+
+    #[test]
+    fn global_vector_root_tracks_scheduled_copies_from_the_root_table() {
+        let words = [
+            0xbe82_0300u32, 0x8703_ff01, 0x0000_00ff,
+            0xf408_0301, 0xfa00_0018, 0xbf8c_c07f,
+            0x7e00_020c, 0x7e02_020d, 0xbe88_0304, 0xbf07_810e,
+            0xdc30_8004, 0x007d_0000, 0xbf81_0000,
+        ];
+        let code = code(&words);
+        let t = super::translate_compute_wave(&code, 6 << 1, [1, 1, 1], true, true).unwrap();
+        assert_eq!(t.resources, [super::Resource::RootBuffer { user: 6 }]);
+        let hlsl = t.hlsl(0);
+        assert!(hlsl.contains("uint64_t(v1) << 32") && hlsl.contains("+ uint64_t(4u)"), "{hlsl}");
+        assert!(hlsl.contains("bb_user(7) & 65535u") && hlsl.contains("GetDimensions("), "{hlsl}");
+    }
+
+    #[test]
+    fn global_vector_root_refuses_overwritten_sources_and_carry() {
+        for words in [
+            vec![0x7e04_0204u32, 0x7e06_0205, 0xbe84_0306, 0xbe85_0307, 0xdc30_8010, 0x047d_0002, 0xbf81_0000],
+            vec![0x7e04_0204, 0x7e06_0205, 0x7e04_0206, 0xdc30_8010, 0x047d_0002, 0xbf81_0000],
+            vec![0x7e10_0204, 0x7e12_0205, 0xdc30_8000, 0x087d_0008, 0xdc30_8000, 0x0a7d_0008, 0xbf81_0000],
+            vec![0x7e08_0291, 0xd70f_6a02, 0x0202_0004, 0xbeea_0480, 0xd528_6a03, 0x01a9_0005, 0xdc30_8000, 0x047d_0002, 0xbf81_0000],
+        ] {
+            let err = super::translate_compute_wave(&code(&words), 8 << 1, [32, 1, 1], true, false).err().unwrap().0;
+            assert!(err.contains("SADDR 125 (no proven buffer address)"), "{err}");
+        }
     }
 
     #[test]

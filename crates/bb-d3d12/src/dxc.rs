@@ -67,6 +67,7 @@ fn hash(seed: u64, parts: &[&[u8]]) -> u64 {
 const MAGIC: &[u8; 8] = b"BBDXIL1\0";
 
 mod cache;
+mod capture;
 
 pub static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub static MISSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -148,8 +149,17 @@ fn run_job(job: Job) {
     let t = std::time::Instant::now();
     let cached = job.file.as_deref().and_then(|path| cache::read(path, &job.source));
     let reused = cached.is_some();
+    let capture = if reused { None } else { capture::CompileCapture::start(job.key, &job.profile, &job.source) };
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    crate::warn(format_args!("dxc work start key={:016x} thread={thread} profile={} time_us={time} source_bytes={} cache_hit={reused} input={}", job.key, job.profile, job.source.len(), capture.as_ref().map(|c| c.path().display().to_string()).unwrap_or_else(|| "unavailable".into())));
     let r = cached.map_or_else(|| compile_now(&job.source, &job.profile), Ok);
     let took = t.elapsed();
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    crate::warn(format_args!("dxc work end key={:016x} thread={thread} profile={} time_us={time} elapsed_ms={:.3} status={}", job.key, job.profile, took.as_secs_f64() * 1000.0, match &r { Ok(_) => "ready".into(), Err(e) => format!("error:{e}") }));
+    if let Some(capture) = capture {
+        capture.finish(r.is_ok());
+    }
     if took.as_secs_f64() > 1.0 {
         crate::warn(format_args!(
             "dxc took {:.1} s for a {} shader of {} lines ({} bytes){}",
@@ -193,6 +203,9 @@ fn enqueue(job: Job) -> Result<(), String> {
         }
     }
     drop(spawned);
+    let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    crate::warn(format_args!("dxc queued key={:016x} thread={thread} profile={} time_us={time} source_bytes={}", job.key, job.profile, job.source.len()));
     p.queue.lock().unwrap().push_back(job);
     p.wake.notify_one();
     Ok(())

@@ -14,6 +14,9 @@ use windows::core::Interface;
 #[path = "mirror.rs"]
 mod mirror;
 
+mod pipeline_trace;
+use pipeline_trace::PipelineTrace;
+
 #[derive(Debug, Clone, Default)]
 pub enum RootArg {
     #[default]
@@ -1267,7 +1270,7 @@ impl<T> PsoQueue<T> {
 }
 
 type PsoJob = Box<dyn FnOnce() + Send>;
-type PsoJobs = (Mutex<PsoQueue<PsoJob>>, std::sync::Condvar);
+type PsoJobs = (Mutex<PsoQueue<PsoJob>>, std::sync::Condvar, std::sync::Condvar);
 static PSO_JOBS: OnceLock<Option<Arc<PsoJobs>>> = OnceLock::new();
 
 struct PsoProgress {
@@ -1310,19 +1313,24 @@ fn pso_demand(pso: usize) {
 
 fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
     let jobs = PSO_JOBS.get_or_init(|| {
-        let max = std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(12);
-        let jobs = Arc::new((Mutex::new(PsoQueue::<PsoJob>::default()), std::sync::Condvar::new()));
+        let max = std::env::var("BLACKBEBE_PSO_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n > 0).unwrap_or(12);
+        let jobs = Arc::new((Mutex::new(PsoQueue::<PsoJob>::default()), std::sync::Condvar::new(), std::sync::Condvar::new()));
         let mut workers = 0;
-        for _ in 0..max {
+        let general = (max - 1).max(1);
+        for native in (0..general).map(|_| false).chain((max > 1).then_some(true)) {
+            if native && workers == 0 {
+                break;
+            }
             let jobs = jobs.clone();
-            match std::thread::Builder::new().name("blackbebe pipeline".into()).spawn(move || {
+            match std::thread::Builder::new().name(if native { "blackbebe native pipeline" } else { "blackbebe pipeline" }.into()).spawn(move || {
                 crate::dxc::WAIT_FULLY.with(|w| w.set(true));
                 loop {
                     let make = {
-                        let (lock, wake) = &*jobs;
+                        let (lock, general_wake, native_wake) = &*jobs;
+                        let wake = if native { native_wake } else { general_wake };
                         let mut queue = lock.lock().unwrap();
                         loop {
-                            if let Some(job) = queue.pop() {
+                            if let Some(job) = if native { queue.native.pop_front() } else { queue.pop() } {
                                 break job;
                             }
                             queue = wake.wait(queue).unwrap();
@@ -1339,9 +1347,13 @@ fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
         (workers != 0).then_some(jobs)
     });
     if let Some(jobs) = jobs {
-        let (lock, wake) = &**jobs;
+        let (lock, wake, native_wake) = &**jobs;
+        let native = matches!(&work, PsoWork::MakeNative);
         lock.lock().unwrap().push(work, Box::new(make));
         wake.notify_one();
+        if native {
+            native_wake.notify_one();
+        }
         return;
     }
     crate::dxc::WAIT_FULLY.with(|wait| {
@@ -1352,9 +1364,16 @@ fn on_pso_thread(work: PsoWork, make: impl FnOnce() + Send + 'static) {
     PSO_PROGRESS.completed();
 }
 
+#[derive(Clone, Copy)]
 enum NativePsoError {
     Pending,
     Refused,
+}
+
+impl std::fmt::Display for NativePsoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str((*self).message())
+    }
 }
 
 impl NativePsoError {
@@ -1370,7 +1389,7 @@ fn native_target_key(targets: &[u32], topology: u32, dsv_format: u32, depth_boun
     (targets.to_vec(), (if topology == RECT_LIST { 1000 } else { topology_type(topology).0 as u32 }) | dsv_format << 16, depth_bounds)
 }
 
-fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, depth_bounds: bool) -> Result<ID3D12PipelineState, &'static str> {
+fn pc_ready(pso: usize, p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, depth_bounds: bool) -> Result<ID3D12PipelineState, &'static str> {
     let key = native_target_key(targets, topology, dsv_format, depth_bounds);
     if let Some(pso) = p.by_targets.lock().unwrap().get(&key) {
         return Ok(pso.clone());
@@ -1385,11 +1404,14 @@ fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, 
     if PC_MAKING.lock().unwrap().get_or_insert_with(Default::default).insert(full.clone()) {
         let (p, targets) = (p.clone(), targets.to_vec());
         let full = full.clone();
+        let trace = PipelineTrace::start(pso, "graphics", "native", "queue");
         on_pso_thread(PsoWork::MakeNative, move || {
+            let trace = trace.begin();
             let made = {
                 let _t = crate::timing::timed(crate::timing::DRIVER);
                 p.pc(&targets, topology, dsv_format, depth_bounds)
             };
+            trace.end(&made);
             match made {
                 Ok(_) => {
                     PC_MADE_ASYNC.fetch_add(1, Relaxed);
@@ -1407,7 +1429,8 @@ fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, 
     if crate::dxc::WAIT_FULLY.with(|wait| wait.get()) {
         return Err("its PC pipeline is being made on a helper thread (drawn from the frame it is there)");
     }
-    PSO_PROGRESS.wait(PSO_WAIT, || {
+    let trace = PipelineTrace::start(pso, "graphics", "native", "wait");
+    let result = PSO_PROGRESS.wait(PSO_WAIT, || {
         if let Some(pso) = p.by_targets.lock().unwrap().get(&key) {
             return Some(Ok(pso.clone()));
         }
@@ -1418,7 +1441,9 @@ fn pc_ready(p: &Arc<Pipeline>, targets: &[u32], topology: u32, dsv_format: u32, 
             return Some(p.by_targets.lock().unwrap().get(&key).cloned().ok_or("its rect geometry shader is still compiling"));
         }
         None
-    }).unwrap_or(Err(PSO_WAIT_TIMEOUT))
+    }).unwrap_or(Err(PSO_WAIT_TIMEOUT));
+    trace.end(&result);
+    result
 }
 
 struct BuildSpent(std::time::Instant, u64);
@@ -1488,6 +1513,7 @@ fn queue_graphics_pipeline(pso: usize, variants: Vec<Variant>) {
     if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
         unsafe { crate::object::keep(pso as *mut Header) };
         on_pso_thread(PsoWork::Translate(pso), move || {
+            let trace = PipelineTrace::start(pso, "graphics", "translation", "work");
             let r = {
                 let _t = crate::timing::timed(crate::timing::BUILD);
                 build(pso).map(Arc::new).map_err(pending_mark)
@@ -1500,10 +1526,11 @@ fn queue_graphics_pipeline(pso: usize, variants: Vec<Variant>) {
                 }
             }
             let warmed = if variants.is_empty() { None } else { r.as_ref().ok().cloned() };
+            trace.end(&r);
             PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
             if let Some(p) = warmed.filter(|p| p.mesh) {
                 for v in variants {
-                    let _ = pc_ready(&p, &v.rtvs, v.topology, v.dsv, false);
+                    let _ = pc_ready(pso, &p, &v.rtvs, v.topology, v.dsv, false);
                 }
             }
             if let Some(b) = BUILDING.lock().unwrap().as_mut() {
@@ -1525,12 +1552,15 @@ fn pipeline(pso: usize) -> Result<Arc<Pipeline>, String> {
     if async_pso() {
         queue_graphics_pipeline(pso, Vec::new());
         pso_demand(pso);
-        return PSO_PROGRESS.wait(PSO_WAIT, || {
+        let trace = PipelineTrace::start(pso, "graphics", "translation", "wait");
+        let result = PSO_PROGRESS.wait(PSO_WAIT, || {
             if BUILDING.lock().unwrap().as_ref().is_some_and(|s| s.contains(&pso)) {
                 return None;
             }
             PIPELINES.lock().unwrap().as_ref()?.get(&pso).cloned()
         }).unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
+        trace.end(&result);
+        return result;
     }
     if !build_budget_left() {
         BUILDS_DEFERRED.fetch_add(1, Relaxed);
@@ -3357,7 +3387,7 @@ fn launch(list: *mut Header, launch: Launch) {
         if depth_bounds && !host_depth_bounds() {
             return Err("the PC cannot test the requested depth bounds");
         }
-        let pc_pso = pc_ready(&p, &targets, d.topology, dsv_format, depth_bounds)?;
+        let pc_pso = pc_ready(pso, &p, &targets, d.topology, dsv_format, depth_bounds)?;
         let user = user_data(&d);
         let bv = if indexed { base_vertex as u32 } else { start };
         let vs_c = constants(pc, &p.vs, &d, &user, bv, start_instance, s).ok_or("a vertex shader resource could not be resolved")?;
@@ -4123,7 +4153,7 @@ impl ComputePipeline {
         r.map_err(|e| format!("the PC refused the compute pipeline: {e}"))
     }
 
-    fn ready(p: &Arc<ComputePipeline>) -> Result<ID3D12PipelineState, String> {
+    fn ready(pso: usize, p: &Arc<ComputePipeline>) -> Result<ID3D12PipelineState, String> {
         use std::sync::atomic::Ordering::SeqCst;
         if let Some(pso) = p.pso.lock().unwrap().as_ref() {
             return Ok(pso.clone());
@@ -4136,27 +4166,36 @@ impl ComputePipeline {
         match p.making.compare_exchange(0, 1, SeqCst, SeqCst) {
             Ok(_) => {
                 let p = p.clone();
-                on_pso_thread(PsoWork::MakeNative, move || match p.create() {
-                    Ok(pso) => {
-                        *p.pso.lock().unwrap() = Some(pso);
-                        PC_MADE_ASYNC.fetch_add(1, Relaxed);
-                        p.making.store(0, SeqCst);
-                    }
-                    Err(e) => {
-                        crate::warn(format_args!("a compute pipeline is not run: {e}"));
-                        p.making.store(2, SeqCst);
+                let trace = PipelineTrace::start(pso, "compute", "native", "queue");
+                on_pso_thread(PsoWork::MakeNative, move || {
+                    let trace = trace.begin();
+                    let made = p.create();
+                    trace.end(&made);
+                    match made {
+                        Ok(pso) => {
+                            *p.pso.lock().unwrap() = Some(pso);
+                            PC_MADE_ASYNC.fetch_add(1, Relaxed);
+                            p.making.store(0, SeqCst);
+                        }
+                        Err(e) => {
+                            crate::warn(format_args!("a compute pipeline is not run: {e}"));
+                            p.making.store(2, SeqCst);
+                        }
                     }
                 });
             }
             Err(2) => return Err("the PC refused the compute pipeline".into()),
             Err(_) => {}
         }
-        PSO_PROGRESS.wait(PSO_WAIT, || {
+        let trace = PipelineTrace::start(pso, "compute", "native", "wait");
+        let result = PSO_PROGRESS.wait(PSO_WAIT, || {
             if let Some(pso) = p.pso.lock().unwrap().as_ref() {
                 return Some(Ok(pso.clone()));
             }
             (p.making.load(SeqCst) == 2).then(|| Err("the PC refused the compute pipeline".into()))
-        }).unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()))
+        }).unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
+        trace.end(&result);
+        result
     }
 }
 
@@ -4194,6 +4233,7 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
         if BUILDING.lock().unwrap().get_or_insert_with(Default::default).insert(pso) {
             unsafe { crate::object::keep(pso as *mut Header) };
             on_pso_thread(PsoWork::Translate(pso), move || {
+                let trace = PipelineTrace::start(pso, "compute", "translation", "work");
                 let r = {
                     let _t = crate::timing::timed(crate::timing::BUILD);
                     build_compute(pso).map(Arc::new).map_err(pending_mark)
@@ -4203,6 +4243,7 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
                     Ok(_) => crate::warn(format_args!("translated a compute pipeline {pso:#x} (code {h:016x})")),
                     Err(e) => crate::warn(format_args!("a compute pipeline {pso:#x} (code {h:016x}) is not run: {e}")),
                 }
+                trace.end(&r);
                 COMPUTE_PIPELINES.lock().unwrap().get_or_insert_with(HashMap::new).insert(pso, r);
                 if let Some(b) = BUILDING.lock().unwrap().as_mut() {
                     b.remove(&pso);
@@ -4211,12 +4252,15 @@ fn compute_pipeline(pso: usize) -> Result<Arc<ComputePipeline>, String> {
             });
         }
         pso_demand(pso);
-        return PSO_PROGRESS.wait(PSO_WAIT, || {
+        let trace = PipelineTrace::start(pso, "compute", "translation", "wait");
+        let result = PSO_PROGRESS.wait(PSO_WAIT, || {
             if BUILDING.lock().unwrap().as_ref().is_some_and(|s| s.contains(&pso)) {
                 return None;
             }
             COMPUTE_PIPELINES.lock().unwrap().as_ref()?.get(&pso).cloned()
         }).unwrap_or_else(|| Err(PSO_WAIT_TIMEOUT.into()));
+        trace.end(&result);
+        return result;
     }
     if !build_budget_left() {
         BUILDS_DEFERRED.fetch_add(1, Relaxed);
@@ -4370,7 +4414,7 @@ fn dispatch_as(list: *mut Header, mut how: DispatchHow, thread_dimensions: bool)
         let mut seen = std::collections::HashSet::new();
         uavs.retain(|r| seen.insert(windows::core::Interface::as_raw(r) as usize));
         let root = compute_root().ok_or("no compute root signature")?;
-        let pc_pso = ComputePipeline::ready(&p)?;
+        let pc_pso = ComputePipeline::ready(pso, &p)?;
         let plan = match &how {
             DispatchHow::Direct(..) => None,
             DispatchHow::Indirect(call) => {

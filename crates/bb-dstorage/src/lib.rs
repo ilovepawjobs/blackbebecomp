@@ -2,10 +2,12 @@
 #![allow(non_snake_case)]
 
 mod bcpack;
+mod inflate;
+mod admission;
 
 use std::ffi::c_void;
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::io::IntoRawHandle;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -17,6 +19,10 @@ pub const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001_u32 as i32;
 pub const E_PENDING: HRESULT = 0x8000_000A_u32 as i32;
 pub const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as i32;
+pub const E_DSTORAGE_INVALID_QUEUE_CAPACITY: HRESULT = 0x8924_0003_u32 as i32;
+
+const MIN_QUEUE_CAPACITY: u16 = 0x80;
+const MAX_QUEUE_CAPACITY: u16 = 0x2000;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -237,7 +243,7 @@ unsafe fn w_str(p: *const u16) -> String {
 unsafe extern "system" fn factory_open_file(_: *mut Object<()>, path: *const u16, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     let name = unsafe { w_str(path) };
     let pc = PATH_MAP.lock().unwrap().map(|m| m(&name)).flatten().unwrap_or_else(|| name.clone());
-    let opened = std::fs::File::open(&pc);
+    let opened = std::fs::OpenOptions::new().read(true).share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ).open(&pc);
     trace(format_args!("OpenFile({name}) -> {}", if opened.is_ok() { "ok" } else { "failed" }));
     match opened {
         Ok(f) => {
@@ -311,7 +317,7 @@ unsafe extern "system" fn file_close(this: *mut Object<FileData>) {
 }
 
 unsafe extern "system" fn file_get_handle(this: *mut Object<FileData>) -> *mut c_void {
-    unsafe { (*this).data.file.lock().unwrap().as_ref().map(|f| f.as_raw_handle()).unwrap_or(std::ptr::null_mut()) }
+    unsafe { (*this).data.file.lock().unwrap().as_ref().and_then(|f| f.try_clone().ok()).map(|f| f.into_raw_handle()).unwrap_or(std::ptr::null_mut()) }
 }
 
 struct StatusData {
@@ -393,6 +399,15 @@ struct QueueData {
     error_event: usize,
     errors: Arc<Mutex<(u32, Vec<u8>)>>,
     name: String,
+    admission: Arc<admission::Admission>,
+}
+
+impl Drop for QueueData {
+    fn drop(&mut self) {
+        if self.error_event != 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.error_event as *mut c_void) };
+        }
+    }
 }
 
 #[repr(C)]
@@ -432,23 +447,44 @@ static QUEUE_VTBL: QueueVtbl = QueueVtbl {
 };
 
 unsafe fn create_queue(desc: QueueDesc, options: u64, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if !ppv.is_null() {
+        unsafe { *ppv = std::ptr::null_mut() };
+    }
+    if !(MIN_QUEUE_CAPACITY..=MAX_QUEUE_CAPACITY).contains(&desc.capacity) {
+        return E_DSTORAGE_INVALID_QUEUE_CAPACITY;
+    }
     let name = unsafe { c_str(desc.name) };
     trace(format_args!("CreateQueue({name}, source {}, capacity {}, priority {}, options {options:#x})", desc.source_type, desc.capacity, desc.priority));
     let error_event = unsafe { windows_sys::Win32::System::Threading::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) } as usize;
+    if error_event == 0 {
+        return hresult_of(&std::io::Error::last_os_error());
+    }
     let errors = Arc::new(Mutex::new((0u32, vec![0u8; 656])));
     let (sender, receiver) = mpsc::channel::<Entry>();
     let worker_errors = errors.clone();
     let worker_name = name.clone();
-    let worker = std::thread::Builder::new()
+    let admission = Arc::new(admission::Admission::new(desc.capacity));
+    let worker_admission = admission.clone();
+    let worker = match std::thread::Builder::new()
         .name(format!("dstorage {name}"))
-        .spawn(move || work(receiver, worker_errors, error_event, worker_name))
-        .expect("a DirectStorage worker thread");
+        .spawn(move || work(receiver, worker_errors, error_event, worker_name, worker_admission))
+    {
+        Ok(worker) => worker,
+        Err(error) => {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(error_event as *mut c_void) };
+            return hresult_of(&error);
+        }
+    };
     let object = new_object(
         (&QUEUE_VTBL as *const QueueVtbl).cast(),
         &QUEUE_IIDS,
-        QueueData { sender: Mutex::new(Some(sender)), pending: Mutex::new(Vec::new()), worker: Mutex::new(Some(worker)), desc, options, error_event, errors, name },
+        QueueData { sender: Mutex::new(Some(sender)), pending: Mutex::new(Vec::new()), worker: Mutex::new(Some(worker)), desc, options, error_event, errors, name, admission },
     );
-    unsafe { hand_out(object, riid, ppv) }
+    unsafe {
+        let hr = query_interface(object, riid, ppv);
+        queue_release(object);
+        hr
+    }
 }
 
 unsafe extern "system" fn queue_release(this: *mut Object<QueueData>) -> u32 {
@@ -464,13 +500,24 @@ unsafe extern "system" fn queue_release(this: *mut Object<QueueData>) -> u32 {
 
 fn send(this: *mut Object<QueueData>, entry: Entry) {
     let q = unsafe { &(*this).data };
-    let sender = q.sender.lock().unwrap();
-    let Some(sender) = sender.as_ref() else {
-        if let Entry::Status(array, _) = entry {
-            unsafe { release(array as *mut Object<StatusData>) };
+    let sender = loop {
+        let sender = q.sender.lock().unwrap();
+        let mut state = q.admission.state.lock().unwrap();
+        if sender.is_none() || state.closed {
+            if let Entry::Status(array, _) = entry {
+                unsafe { release(array as *mut Object<StatusData>) };
+            }
+            return;
         }
-        return;
+        if state.used < q.admission.limit {
+            state.used += 1;
+            break sender;
+        }
+        drop(sender);
+        state = q.admission.available.wait_while(state, |s| !s.closed && s.used >= q.admission.limit).unwrap();
+        drop(state);
     };
+    let sender = sender.as_ref().unwrap();
     let auto = q.options & 1 == 0;
     let threshold = (q.desc.capacity as usize / 2).max(1);
     let full = {
@@ -486,8 +533,11 @@ fn send(this: *mut Object<QueueData>, entry: Entry) {
 fn submit_pending(q: &QueueData, sender: &mpsc::Sender<Entry>) {
     let mut pending = q.pending.lock().unwrap();
     for entry in pending.drain(..) {
-        if let Err(mpsc::SendError(Entry::Status(array, _))) = sender.send(entry) {
-            unsafe { release(array as *mut Object<StatusData>) };
+        if let Err(mpsc::SendError(entry)) = sender.send(entry) {
+            if let Entry::Status(array, _) = entry {
+                unsafe { release(array as *mut Object<StatusData>) };
+            }
+            q.admission.complete();
         }
     }
 }
@@ -545,6 +595,7 @@ unsafe extern "system" fn queue_close(this: *mut Object<QueueData>) {
     {
         let mut sender = q.sender.lock().unwrap();
         if let Some(sender) = sender.take() {
+            q.admission.close();
             submit_pending(q, &sender);
             let _ = sender.send(Entry::Stop);
         }
@@ -555,7 +606,14 @@ unsafe extern "system" fn queue_close(this: *mut Object<QueueData>) {
 }
 
 unsafe extern "system" fn queue_get_error_event(this: *mut Object<QueueData>) -> *mut c_void {
-    unsafe { (*this).data.error_event as *mut c_void }
+    unsafe {
+        let process = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let mut event = std::ptr::null_mut();
+        if windows_sys::Win32::Foundation::DuplicateHandle(process, (*this).data.error_event as *mut c_void, process, &mut event, 0, 0, windows_sys::Win32::Foundation::DUPLICATE_SAME_ACCESS) == 0 {
+            return std::ptr::null_mut();
+        }
+        event
+    }
 }
 
 unsafe extern "system" fn queue_retrieve_error_record(this: *mut Object<QueueData>, record: *mut u8) {
@@ -589,7 +647,7 @@ unsafe fn query_into(this: *mut Object<QueueData>, info: *mut u8, with_options: 
             24
         };
         let pending = (*this).data.pending.lock().unwrap().len() as u16;
-        (info.add(at) as *mut u16).write_unaligned(d.capacity.saturating_sub(1).saturating_sub(pending));
+        (info.add(at) as *mut u16).write_unaligned((*this).data.admission.empty());
         (info.add(at + 2) as *mut u16).write_unaligned((d.capacity / 2).max(1).saturating_sub(pending).max(1));
     }
 }
@@ -611,7 +669,7 @@ unsafe fn pages(array: *const usize, offset: usize, len: usize) -> Vec<usize> {
     unsafe { std::slice::from_raw_parts(array, n) }.to_vec()
 }
 
-fn run(r: &Request, file: Option<&std::fs::File>) -> Result<(u64, u64), HRESULT> {
+fn run(r: &Request, file: Option<&std::fs::File>, inflater: &mut inflate::Inflater) -> Result<(u64, u64), HRESULT> {
     let bcpack = ((r.options & OPT_BCPACK_MASK) >> 1) as usize;
     if r.options & OPT_SWIZZLE_MASK != 0 {
         if UNSUPPORTED.fetch_add(1, Relaxed) == 0 {
@@ -642,16 +700,13 @@ fn run(r: &Request, file: Option<&std::fs::File>) -> Result<(u64, u64), HRESULT>
     } else {
         unsafe { std::slice::from_raw_parts(r.file as *const u8, size) }.to_vec()
     };
-    let mut data = source;
+    let mut data: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Owned(source);
     if r.options & OPT_ZLIB != 0 {
         let expected = if bcpack != 0 { r.intermediate_size } else { r.destination_size } as usize;
-        data = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, expected).map_err(|_| E_FAIL)?;
-        if data.len() != expected {
-            return Err(E_FAIL);
-        }
+        data = std::borrow::Cow::Borrowed(inflater.decompress(&data, expected)?);
     }
     if bcpack != 0 {
-        data = bcpack::decompress(bcpack, &data, r.destination_size as usize)?;
+        data = std::borrow::Cow::Owned(bcpack::decompress(bcpack, &data, r.destination_size as usize)?);
     }
     let len = data.len();
     if len != r.destination_size as usize {
@@ -674,8 +729,10 @@ fn run(r: &Request, file: Option<&std::fs::File>) -> Result<(u64, u64), HRESULT>
     Ok((size as u64, len as u64))
 }
 
-fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, error_event: usize, queue: String) {
+fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, error_event: usize, queue: String, admission: Arc<admission::Admission>) {
+    let _exit = admission::WorkerExit(admission.clone());
     let mut failed: Option<HRESULT> = None;
+    let mut inflater = inflate::Inflater::default();
     while let Ok(entry) = receiver.recv() {
         match entry {
             Entry::Request(r, file, name) => {
@@ -686,7 +743,7 @@ fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, err
                         eprintln!("dstorage: {name}+{:#x} {} -> {} bytes at {:p} (page offset {:#x}), options {:#x}", r.file_offset, r.source_size, r.destination_size, r.destination, r.destination_page_offset, r.options);
                     }
                 }
-                match run(&r, file.as_deref()) {
+                match run(&r, file.as_deref(), &mut inflater) {
                     Ok((s, d)) => {
                         SOURCE_BYTES.fetch_add(s, Relaxed);
                         DESTINATION_BYTES.fetch_add(d, Relaxed);
@@ -698,6 +755,7 @@ fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, err
                         trace(format_args!("{queue}: request {name}+{:#x} ({} -> {} bytes, options {:#x}) failed {hr:#x}", r.file_offset, r.source_size, r.destination_size, r.options));
                     }
                 }
+                inflater.trim();
             }
             Entry::Status(array, index) => {
                 let a = array as *mut Object<StatusData>;
@@ -717,6 +775,7 @@ fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, err
             }
             Entry::Stop => break,
         }
+        admission.complete();
     }
 }
 
@@ -753,7 +812,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn submitted_entries_hold_capacity_until_completion_and_close_wakes_producers() {
+        let timeout = std::time::Duration::from_secs(5);
+        for close_full in [false, true] {
+            let admission = Arc::new(admission::Admission::new(128));
+            let worker_admission = admission.clone();
+            let (sender, receiver) = mpsc::channel();
+            let (observed, receive) = mpsc::channel();
+            let (permit, gate) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let _exit = admission::WorkerExit(worker_admission.clone());
+                while let Ok(entry) = receiver.recv() {
+                    match entry {
+                        Entry::Signal(_, value) => {
+                            observed.send(value).unwrap();
+                            gate.recv_timeout(timeout).unwrap();
+                            worker_admission.complete();
+                        }
+                        Entry::Stop => break,
+                        _ => panic!("unexpected queue entry"),
+                    }
+                }
+            });
+            let q = new_object(
+                (&QUEUE_VTBL as *const QueueVtbl).cast(), &QUEUE_IIDS,
+                QueueData {
+                    sender: Mutex::new(Some(sender)), pending: Mutex::new(Vec::new()), worker: Mutex::new(Some(worker)),
+                    desc: QueueDesc { source_type: 0, capacity: 128, priority: 0, name: std::ptr::null() },
+                    options: 1, error_event: 0, errors: Arc::new(Mutex::new((0, vec![0; 656]))), name: String::new(), admission,
+                },
+            ) as usize;
+            let empty = || unsafe {
+                let mut info = [0u8; 28];
+                queue_query(q as *mut Object<QueueData>, info.as_mut_ptr());
+                u16::from_le_bytes(info[24..26].try_into().unwrap())
+            };
+            assert_eq!(empty(), 127);
+            for value in 0..127 {
+                send(q as *mut Object<QueueData>, Entry::Signal(0, value));
+            }
+            assert_eq!(empty(), 0);
+            submit(q as *mut Object<QueueData>);
+            assert_eq!(receive.recv_timeout(timeout).unwrap(), 0);
+            assert_eq!(empty(), 0);
+            let (started, ready) = mpsc::channel();
+            let (finished, done) = mpsc::channel();
+            let producer = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                send(q as *mut Object<QueueData>, Entry::Signal(0, 127));
+                finished.send(()).unwrap();
+            });
+            ready.recv_timeout(timeout).unwrap();
+            assert!(matches!(done.recv_timeout(std::time::Duration::from_millis(25)), Err(mpsc::RecvTimeoutError::Timeout)));
+            let closer = if close_full {
+                Some(std::thread::spawn(move || unsafe { queue_close(q as *mut Object<QueueData>) }))
+            } else {
+                permit.send(()).unwrap();
+                None
+            };
+            done.recv_timeout(timeout).unwrap();
+            producer.join().unwrap();
+            for _ in 0..127 {
+                permit.send(()).unwrap();
+            }
+            if let Some(closer) = closer {
+                closer.join().unwrap();
+            } else {
+                unsafe { queue_close(q as *mut Object<QueueData>) };
+            }
+            let rest: Vec<_> = receive.into_iter().collect();
+            assert_eq!(rest, (1u64..if close_full { 127 } else { 128 }).collect::<Vec<_>>());
+            assert_eq!(empty(), 127);
+            unsafe { queue_release(q as *mut Object<QueueData>) };
+        }
+    }
+
+    #[test]
+    fn returned_file_and_error_handles_survive_independent_owners() {
+        use std::os::windows::io::FromRawHandle;
+        unsafe {
+            let path = std::env::temp_dir().join(format!("bb-dstorage-handle-{}.bin", std::process::id()));
+            std::fs::write(&path, b"owned file fixture").unwrap();
+            let wide: Vec<_> = path.to_string_lossy().encode_utf16().chain([0]).collect();
+            let mut file = std::ptr::null_mut();
+            assert_eq!(factory_open_file(std::ptr::null_mut(), wide.as_ptr(), &IID_FILE_X, &mut file), S_OK);
+            let file = file as *mut Object<FileData>;
+            let first = file_get_handle(file);
+            let second = file_get_handle(file);
+            assert!(!first.is_null() && !second.is_null() && first != second);
+            assert_ne!(windows_sys::Win32::Foundation::CloseHandle(first), 0);
+            assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
+            file_close(file);
+            release(file);
+            let second = std::fs::File::from_raw_handle(second);
+            let mut bytes = [0u8; 18];
+            assert_eq!(second.seek_read(&mut bytes, 0).unwrap(), bytes.len());
+            assert_eq!(&bytes, b"owned file fixture");
+            drop(second);
+            std::fs::remove_file(path).unwrap();
+
+            let desc = QueueDesc { source_type: 0, capacity: 128, priority: 0, name: std::ptr::null() };
+            let mut q = std::ptr::null_mut();
+            assert_eq!(create_queue(desc, 1, &IID_QUEUE_X, &mut q), S_OK);
+            let q = q as *mut Object<QueueData>;
+            let first = queue_get_error_event(q);
+            let second = queue_get_error_event(q);
+            assert!(!first.is_null() && !second.is_null() && first != second);
+            assert_ne!(windows_sys::Win32::Foundation::CloseHandle(first), 0);
+            assert_ne!(windows_sys::Win32::System::Threading::SetEvent((*q).data.error_event as *mut c_void), 0);
+            queue_release(q);
+            assert_eq!(windows_sys::Win32::System::Threading::WaitForSingleObject(second, 0), 0);
+            assert_ne!(windows_sys::Win32::Foundation::CloseHandle(second), 0);
+        }
+    }
+
+    #[test]
     fn request_output_sizes_are_checked_before_destination_writes() {
+        let mut inflater = inflate::Inflater::default();
         let plain = vec![0x31u8; 257];
         let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
         let mut destination = vec![0xCDu8; plain.len() + 1];
@@ -772,7 +947,7 @@ mod tests {
         };
         for expected in [plain.len() - 1, plain.len() + 1] {
             request.destination_size = expected as u32;
-            assert_eq!(run(&request, None), Err(E_INVALIDARG));
+            assert_eq!(run(&request, None, &mut inflater), Err(E_INVALIDARG));
             assert!(destination.iter().all(|&b| b == 0xCD));
         }
         request.options |= OPT_ZLIB;
@@ -780,17 +955,18 @@ mod tests {
         request.source_size = packed.len() as u32;
         for expected in [plain.len() - 1, plain.len() + 1] {
             request.destination_size = expected as u32;
-            assert_eq!(run(&request, None), Err(E_FAIL));
+            assert_eq!(run(&request, None, &mut inflater), Err(E_FAIL));
             assert!(destination.iter().all(|&b| b == 0xCD));
         }
         request.destination_size = plain.len() as u32;
-        assert_eq!(run(&request, None), Ok((packed.len() as u64, plain.len() as u64)));
+        assert_eq!(run(&request, None, &mut inflater), Ok((packed.len() as u64, plain.len() as u64)));
         assert_eq!(destination[..plain.len()], plain);
         assert_eq!(destination[plain.len()], 0xCD);
     }
 
     #[test]
     fn zlib_bcpack_requests_use_the_intermediate_size() {
+        let mut inflater = inflate::Inflater::default();
         for (bc, block) in [(1usize, 8usize), (5, 16), (7, 16)] {
             let mut plain: Vec<u8> = (0..256 * block).map(|i| ((i * 2654435761usize) >> 13) as u8 & 15).collect();
             if bc == 7 {
@@ -818,12 +994,12 @@ mod tests {
                 cancellation_tag: 0,
                 name: std::ptr::null(),
             };
-            assert_eq!(run(&request, None), Ok((source.len() as u64, plain.len() as u64)), "BC{bc}");
+            assert_eq!(run(&request, None, &mut inflater), Ok((source.len() as u64, plain.len() as u64)), "BC{bc}");
             assert_eq!(destination[..plain.len()], plain, "BC{bc}");
             assert_eq!(destination[plain.len()], 0xCD);
             destination.fill(0xCD);
             request.intermediate_size += 1;
-            assert_eq!(run(&request, None), Err(E_FAIL));
+            assert_eq!(run(&request, None, &mut inflater), Err(E_FAIL));
             assert!(destination.iter().all(|&b| b == 0xCD));
         }
     }
@@ -859,6 +1035,7 @@ mod tests {
                 error_event: 0,
                 errors: Arc::new(Mutex::new((0, vec![0; 656]))),
                 name: String::new(),
+                admission: Arc::new(admission::Admission::new(128)),
             },
         ) as usize;
         let (done, returned) = mpsc::channel();
@@ -888,7 +1065,7 @@ mod tests {
             assert_eq!(create_queue(desc, 1, &IID_QUEUE_X, &mut q), S_OK);
             let q = q as *mut Object<QueueData>;
             let data = &(*q).data;
-            let event = data.error_event as *mut c_void;
+            let event = queue_get_error_event(q);
             let request = Request {
                 options: 0,
                 destination: std::ptr::null_mut(),

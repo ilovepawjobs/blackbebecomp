@@ -178,13 +178,13 @@ pub fn stamps(addr: usize, len: usize, out: &mut Vec<u64>) -> bool {
     let mut guard = t.inner.lock().unwrap();
     let g = &mut *guard;
     let mut ok = true;
-    loop {
-        let mut n = ROOM.min(last - first + 1);
-        let room = n;
+    for start in (first..=last).step_by(ROOM) {
+        let pages = ROOM.min(last - start + 1);
+        let mut n = pages;
         let mut granularity = 0u32;
-        let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, (t.base + first * PAGE) as *const c_void, (last - first + 1) * PAGE, g.room.as_mut_ptr(), &mut n, &mut granularity) };
+        let r = unsafe { GetWriteWatch(WRITE_WATCH_FLAG_RESET, (t.base + start * PAGE) as *const c_void, pages * PAGE, g.room.as_mut_ptr(), &mut n, &mut granularity) };
         STAT[1].fetch_add(1, Relaxed);
-        if r != 0 || (n > 0 && granularity as usize != PAGE) {
+        if r != 0 || n > pages || (n > 0 && granularity as usize != PAGE) {
             ok = false;
             break;
         }
@@ -194,9 +194,6 @@ pub fn stamps(addr: usize, len: usize, out: &mut Vec<u64>) -> bool {
                 g.stamps[(g.room[i] - t.base) / PAGE] = s;
             }
             STAT[2].fetch_add(n as u64, Relaxed);
-        }
-        if n < room {
-            break;
         }
     }
     if ok {
@@ -325,6 +322,36 @@ mod tests {
         }
         more.iter_mut().for_each(Copy::update);
         assert!(more.iter().all(Copy::equals_memory));
+        unsafe { VirtualFreeX(base as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn dense_writes_across_query_boundaries_reach_every_observer() {
+        let pages = 2 * ROOM + 17;
+        let bytes = pages * PAGE;
+        let base = region(bytes);
+        let mut all = Copy::new(base, bytes);
+        let mut crossing = Copy::new(base + (ROOM - 2) * PAGE + 91, 5 * PAGE);
+        all.update();
+        crossing.update();
+        for value in 1..=4u8 {
+            for page in 0..pages {
+                put(base + page * PAGE + 127, value);
+            }
+            if value % 2 == 0 {
+                crossing.update();
+                all.update();
+            } else {
+                all.update();
+                crossing.update();
+            }
+            assert!(all.equals_memory() && crossing.equals_memory());
+            assert_eq!(all.copied_pages, pages * (usize::from(value) + 1));
+            let copied = (all.copied_pages, crossing.copied_pages);
+            crossing.update();
+            all.update();
+            assert_eq!((all.copied_pages, crossing.copied_pages), copied);
+        }
         unsafe { VirtualFreeX(base as *mut c_void, 0, MEM_RELEASE) };
     }
 

@@ -3,6 +3,7 @@ mod amd;
 mod amd_patch;
 mod apitrace;
 mod binktrace;
+mod sync_trace;
 mod clwb;
 mod sampler;
 mod crash;
@@ -102,6 +103,7 @@ fn main() {
     }
     {
         let game = resolver.image(exe);
+        sync_trace::set_game(game.base, game.image.size_of_image as usize);
         unsafe { amd_patch::patch_game(game.base, game.image.size_of_image as usize) };
         if let Some(d) = game.image.directories.get(3) {
             sampler::set_game(game.base, game.image.size_of_image as usize, d.rva, d.size);
