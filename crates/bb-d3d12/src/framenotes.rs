@@ -8,6 +8,18 @@ const FIRST: u64 = 1_200;
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static FRAME: AtomicU64 = AtomicU64::new(0);
 
+static REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+static VIDEO_FRAME: AtomicU64 = AtomicU64::new(0);
+
+pub fn video_frame(frame: u64) -> bool {
+    VIDEO_FRAME.load(Relaxed) == frame
+}
+
+pub fn request_next_frame() {
+    REQUESTED.store(true, Relaxed);
+}
+
 fn every() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("BLACKBEBE_FRAME_NOTES").ok().and_then(|v| v.parse().ok()).unwrap_or(1_800))
@@ -65,7 +77,11 @@ pub fn presented(n: u64, queue: Option<&windows::Win32::Graphics::Direct3D12::ID
         let base = LAST_BUSY_NOTES.load(Relaxed);
         FOLLOW.store(FOLLOWS.iter().map(|f| base + f).find(|f| *f > n + 1).unwrap_or(0), Relaxed);
     }
-    if e != 0 && ((n + 1 >= FIRST && (n + 1) % e == 0) || first_busy || followed) {
+    let video = REQUESTED.swap(false, Relaxed);
+    if video {
+        VIDEO_FRAME.store(n + 1, Relaxed);
+    }
+    if video || (e != 0 && ((n + 1 >= FIRST && (n + 1) % e == 0) || first_busy || followed)) {
         LINES.lock().unwrap().clear();
         crate::probe::clear();
         FRAME.store(n + 1, Relaxed);

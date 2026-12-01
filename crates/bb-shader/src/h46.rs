@@ -196,6 +196,11 @@ impl Tx {
         if !self.h46_stores.iter().any(|s| *s < i.at) && (self.loops.is_empty() || self.h46_stores.is_empty()) {
             return Ok(());
         }
+        if self.wave32 && i.bits(22, 16) == 125 && i.bits(15, 0) == 0 {
+            self.device_store_fence = true;
+            self.line("DeviceMemoryBarrier();".into());
+            return Ok(());
+        }
         if self.depth != 0 || !self.loops.is_empty() || !self.h36_wave_level() {
             return err("S_WAITCNT_VSCNT after a store, inside a branch or loop (the PC's group barrier must be reached by every thread), is not written yet".into());
         }
@@ -411,7 +416,7 @@ mod tests {
     ];
 
     #[test]
-    fn wait_for_stores_is_the_group_barrier() {
+    fn wave32_store_wait_orders_device_memory_without_group_sync() {
         let code = BUILDER_COPY;
         let ins = crate::decode::decode(&words(&code)).unwrap();
         let h = translate_compute_wave(&ins, 0x88, [32, 1, 1], true, true).unwrap_or_else(|e| panic!("{}", e.0)).hlsl(0);
@@ -419,8 +424,9 @@ mod tests {
             println!("{h}");
         }
         let lines: Vec<&str> = h.lines().collect();
-        let at = lines.iter().position(|l| l.trim_start().starts_with("AllMemoryBarrierWithGroupSync();")).unwrap_or_else(|| panic!("{h}"));
-        assert!(lines[at].starts_with("    A"), "{h}");
+        let at = lines.iter().position(|l| l.trim_start() == "DeviceMemoryBarrier();").unwrap_or_else(|| panic!("{h}"));
+        assert!(lines[at].starts_with("    D") && !h.contains("AllMemoryBarrierWithGroupSync();"), "{h}");
+        assert!(h.contains("globallycoherent RWByteAddressBuffer r"), "{h}");
         let store = |l: &&str| l.contains(".Store");
         assert!(lines[..at].iter().any(store) && lines[at..].iter().any(store), "{h}");
         dxc(&h, "wait");
@@ -542,7 +548,52 @@ mod tests {
         assert_eq!((code[39], code[55]), (0xBF800000, 0xBBFD0000));
         code.swap(39, 55);
         let ins = crate::decode::decode(&words(&code)).unwrap();
-        let e = translate_compute_wave(&ins, 0x88, [32, 1, 1], true, true).err().expect("refused").0;
-        assert!(e.contains("S_WAITCNT_VSCNT after a store, inside a branch or loop"), "{e}");
+        let h = translate_compute_wave(&ins, 0x88, [32, 1, 1], true, true).unwrap().hlsl(0);
+        assert!(h.contains("DeviceMemoryBarrier();") && !h.contains("AllMemoryBarrierWithGroupSync();"), "{h}");
+        assert!(h.contains("globallycoherent RWByteAddressBuffer r"), "{h}");
+    }
+
+    #[test]
+    fn store_wait_in_a_branch_keeps_split_wave64_refused() {
+        let code = [
+            0x7e080287,
+            0x7e040204, 0x7e060205,
+            0xdc708000, 0x007d0402,
+            0xbf068006, 0xbf840001,
+            0xbbfd0000,
+            0xbf810000,
+        ];
+        let ins = crate::decode::decode(&words(&code)).unwrap();
+        let h = translate_compute_wave(&ins, 8 << 1, [64, 1, 1], true, false).unwrap().hlsl(0);
+        assert!(h.contains("DeviceMemoryBarrier();") && !h.contains("AllMemoryBarrierWithGroupSync();"), "{h}");
+        let error = translate_compute_wave(&ins, 8 << 1, [64, 1, 1], false, false).err().expect("split wave64 wait refused").0;
+        assert!(error.contains("S_WAITCNT_VSCNT after a store, inside a branch or loop"), "{error}");
+    }
+
+    #[test]
+    fn store_wait_keeps_dynamic_uav_handles_globally_coherent() {
+        use super::Resource;
+        use crate::translate::Src;
+        let code = [
+            0x7e080287,
+            0x7e040204, 0x7e060205,
+            0xdc708000, 0x007d0402,
+            0xbbfd0000, 0xbf810000,
+        ];
+        let ins = crate::decode::decode(&words(&code)).unwrap();
+        let mut translation = translate_compute_wave(&ins, 6 << 1, [64, 1, 1], true, false).unwrap();
+        assert!(translation.resources[0].is_uav());
+        translation.runs = 1;
+        let index = Some((Src::Run(0), 1));
+        for resource in [
+            Resource::TableRwBuffer { user: 0, offset: 0, index },
+            Resource::TableRwTyped { user: 0, offset: 0, index, stores: 128 },
+            Resource::TableImage { user: 0, offset: 0, index, dim: 1, uav: true, d16: false },
+            Resource::TableImageAtomic { user: 0, offset: 0, index, dim: 1, wide: false },
+        ] {
+            translation.resources[0] = resource;
+            let h = translation.dynamic_hlsl();
+            assert!(h.contains("globallycoherent ") && h.contains("resource = ResourceDescriptorHeap[NonUniformResourceIndex(bb_rs0())]; return resource;"), "{h}");
+        }
     }
 }

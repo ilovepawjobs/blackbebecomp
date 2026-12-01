@@ -41,7 +41,11 @@ pub struct Recording {
 }
 
 impl Recording {
-    fn retain(&mut self, resource: &ID3D12Resource) {
+    pub(crate) fn has_open_transition(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub(crate) fn retain(&mut self, resource: &ID3D12Resource) {
         if !self.resources.iter().any(|r| r.as_raw() == resource.as_raw()) {
             self.resources.push(resource.clone());
         }

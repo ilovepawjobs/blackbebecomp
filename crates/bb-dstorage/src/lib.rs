@@ -242,7 +242,7 @@ unsafe extern "system" fn factory_open_file(_: *mut Object<()>, path: *const u16
     match opened {
         Ok(f) => {
             OPEN_FILES.fetch_add(1, Relaxed);
-            let object = new_object((&FILE_VTBL as *const FileVtbl).cast(), &FILE_IIDS, FileData { file: Mutex::new(Some(Arc::new(f))), name });
+            let object = new_object((&FILE_VTBL as *const FileVtbl).cast(), &FILE_IIDS, FileData { file: Mutex::new(Some(Arc::new(f))), name: name.into() });
             unsafe { hand_out(object, riid, ppv) }
         }
         Err(e) => {
@@ -290,7 +290,7 @@ unsafe extern "system" fn factory_get_stats(_: *mut Object<()>, stats: *mut u8) 
 
 struct FileData {
     file: Mutex<Option<Arc<std::fs::File>>>,
-    name: String,
+    name: Arc<str>,
 }
 
 #[repr(C)]
@@ -375,7 +375,7 @@ pub const OPT_SOURCE_MEMORY: u64 = 0x40_0000;
 pub const OPT_SOURCE_PHYSICAL: u64 = 0x80_0000;
 
 enum Entry {
-    Request(Request, Option<Arc<std::fs::File>>, String),
+    Request(Request, Option<Arc<std::fs::File>>, Option<Arc<str>>),
     Status(usize, u32),
     Signal(usize, u64),
     Event(usize),
@@ -387,6 +387,7 @@ unsafe impl Send for Entry {}
 struct QueueData {
     sender: Mutex<Option<mpsc::Sender<Entry>>>,
     pending: Mutex<Vec<Entry>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     desc: QueueDesc,
     options: u64,
     error_event: usize,
@@ -438,29 +439,38 @@ unsafe fn create_queue(desc: QueueDesc, options: u64, riid: *const Guid, ppv: *m
     let (sender, receiver) = mpsc::channel::<Entry>();
     let worker_errors = errors.clone();
     let worker_name = name.clone();
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name(format!("dstorage {name}"))
         .spawn(move || work(receiver, worker_errors, error_event, worker_name))
         .expect("a DirectStorage worker thread");
     let object = new_object(
         (&QUEUE_VTBL as *const QueueVtbl).cast(),
         &QUEUE_IIDS,
-        QueueData { sender: Mutex::new(Some(sender)), pending: Mutex::new(Vec::new()), desc, options, error_event, errors, name },
+        QueueData { sender: Mutex::new(Some(sender)), pending: Mutex::new(Vec::new()), worker: Mutex::new(Some(worker)), desc, options, error_event, errors, name },
     );
     unsafe { hand_out(object, riid, ppv) }
 }
 
 unsafe extern "system" fn queue_release(this: *mut Object<QueueData>) -> u32 {
     unsafe {
-        if (*this).refs.load(SeqCst) == 1 {
+        let left = (*this).refs.fetch_sub(1, SeqCst) - 1;
+        if left == 0 {
             queue_close(this);
+            drop(Box::from_raw(this));
         }
-        release(this)
+        left
     }
 }
 
 fn send(this: *mut Object<QueueData>, entry: Entry) {
     let q = unsafe { &(*this).data };
+    let sender = q.sender.lock().unwrap();
+    let Some(sender) = sender.as_ref() else {
+        if let Entry::Status(array, _) = entry {
+            unsafe { release(array as *mut Object<StatusData>) };
+        }
+        return;
+    };
     let auto = q.options & 1 == 0;
     let threshold = (q.desc.capacity as usize / 2).max(1);
     let full = {
@@ -469,18 +479,24 @@ fn send(this: *mut Object<QueueData>, entry: Entry) {
         auto && p.len() >= threshold
     };
     if full {
-        submit(this);
+        submit_pending(q, sender);
+    }
+}
+
+fn submit_pending(q: &QueueData, sender: &mpsc::Sender<Entry>) {
+    let mut pending = q.pending.lock().unwrap();
+    for entry in pending.drain(..) {
+        if let Err(mpsc::SendError(Entry::Status(array, _))) = sender.send(entry) {
+            unsafe { release(array as *mut Object<StatusData>) };
+        }
     }
 }
 
 fn submit(this: *mut Object<QueueData>) {
     let q = unsafe { &(*this).data };
-    let entries = std::mem::take(&mut *q.pending.lock().unwrap());
-    let sender = q.sender.lock().unwrap().clone();
-    if let Some(s) = sender {
-        for e in entries {
-            let _ = s.send(e);
-        }
+    let sender = q.sender.lock().unwrap();
+    if let Some(sender) = sender.as_ref() {
+        submit_pending(q, sender);
     }
 }
 
@@ -489,9 +505,9 @@ unsafe extern "system" fn queue_enqueue_request(this: *mut Object<QueueData>, re
     let from_file = r.options & OPT_SOURCE_MEMORY == 0;
     let (file, name) = if from_file && !r.file.is_null() {
         let f = r.file as *mut Object<FileData>;
-        unsafe { ((*f).data.file.lock().unwrap().clone(), (*f).data.name.clone()) }
+        unsafe { ((*f).data.file.lock().unwrap().clone(), Some((*f).data.name.clone())) }
     } else {
-        (None, String::new())
+        (None, None)
     };
     send(this, Entry::Request(r, file, name));
 }
@@ -524,10 +540,17 @@ unsafe extern "system" fn queue_cancel(this: *mut Object<QueueData>, mask: u64, 
 }
 
 unsafe extern "system" fn queue_close(this: *mut Object<QueueData>) {
-    submit(this);
-    let sender = unsafe { (*this).data.sender.lock().unwrap().take() };
-    if let Some(s) = sender {
-        let _ = s.send(Entry::Stop);
+    let q = unsafe { &(*this).data };
+    let mut worker = q.worker.lock().unwrap();
+    {
+        let mut sender = q.sender.lock().unwrap();
+        if let Some(sender) = sender.take() {
+            submit_pending(q, &sender);
+            let _ = sender.send(Entry::Stop);
+        }
+    }
+    if let Some(worker) = worker.take() {
+        let _ = worker.join();
     }
 }
 
@@ -540,9 +563,15 @@ unsafe extern "system" fn queue_retrieve_error_record(this: *mut Object<QueueDat
         return;
     }
     unsafe {
-        let e = (*this).data.errors.lock().unwrap();
+        let mut e = (*this).data.errors.lock().unwrap();
         std::ptr::copy_nonoverlapping(e.1.as_ptr(), record, 656);
         (record as *mut u32).write_unaligned(e.0);
+        if e.0 == 0 {
+            (record.add(12) as *mut i32).write_unaligned(-1);
+        }
+        e.0 = 0;
+        e.1.fill(0);
+        windows_sys::Win32::System::Threading::ResetEvent((*this).data.error_event as *mut c_void);
     }
 }
 
@@ -584,11 +613,14 @@ unsafe fn pages(array: *const usize, offset: usize, len: usize) -> Vec<usize> {
 
 fn run(r: &Request, file: Option<&std::fs::File>) -> Result<(u64, u64), HRESULT> {
     let bcpack = ((r.options & OPT_BCPACK_MASK) >> 1) as usize;
-    if r.options & OPT_SWIZZLE_MASK != 0 || (bcpack != 0 && r.options & OPT_ZLIB != 0) {
+    if r.options & OPT_SWIZZLE_MASK != 0 {
         if UNSUPPORTED.fetch_add(1, Relaxed) == 0 {
-            eprintln!("dstorage: a request asks for swizzling, or BCPack with zlib (options {:#x}), not written yet", r.options);
+            eprintln!("dstorage: a request asks for swizzling (options {:#x}), not written yet", r.options);
         }
         return Err(E_NOTIMPL);
+    }
+    if bcpack == 0 && r.options & OPT_ZLIB == 0 && r.source_size != r.destination_size {
+        return Err(E_INVALIDARG);
     }
     let size = r.source_size as usize;
     let source: Vec<u8> = if r.options & OPT_SOURCE_MEMORY == 0 {
@@ -610,14 +642,21 @@ fn run(r: &Request, file: Option<&std::fs::File>) -> Result<(u64, u64), HRESULT>
     } else {
         unsafe { std::slice::from_raw_parts(r.file as *const u8, size) }.to_vec()
     };
-    let data = if r.options & OPT_ZLIB != 0 {
-        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&source, r.destination_size as usize).map_err(|_| E_FAIL)?
-    } else if bcpack != 0 {
-        bcpack::decompress(bcpack, &source, r.destination_size as usize)?
-    } else {
-        source
-    };
-    let len = data.len().min(r.destination_size as usize);
+    let mut data = source;
+    if r.options & OPT_ZLIB != 0 {
+        let expected = if bcpack != 0 { r.intermediate_size } else { r.destination_size } as usize;
+        data = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&data, expected).map_err(|_| E_FAIL)?;
+        if data.len() != expected {
+            return Err(E_FAIL);
+        }
+    }
+    if bcpack != 0 {
+        data = bcpack::decompress(bcpack, &data, r.destination_size as usize)?;
+    }
+    let len = data.len();
+    if len != r.destination_size as usize {
+        return Err(E_FAIL);
+    }
     if r.options & OPT_DESTINATION_PHYSICAL != 0 {
         let offset = r.destination_page_offset as usize;
         let list = unsafe { pages(r.destination as *const usize, offset, len) };
@@ -629,7 +668,7 @@ fn run(r: &Request, file: Option<&std::fs::File>) -> Result<(u64, u64), HRESULT>
             }
             return Err(E_INVALIDARG);
         }
-    } else {
+    } else if len != 0 {
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), r.destination, len) };
     }
     Ok((size as u64, len as u64))
@@ -640,6 +679,7 @@ fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, err
     while let Ok(entry) = receiver.recv() {
         match entry {
             Entry::Request(r, file, name) => {
+                let name = name.as_deref().unwrap_or("");
                 REQUESTS.fetch_add(1, Relaxed);
                 if let Ok(want) = std::env::var("BLACKBEBE_DS_TRACE") {
                     if name.contains(want.as_str()) {
@@ -654,7 +694,7 @@ fn work(receiver: mpsc::Receiver<Entry>, errors: Arc<Mutex<(u32, Vec<u8>)>>, err
                     Err(hr) => {
                         ERRORS.fetch_add(1, Relaxed);
                         failed.get_or_insert(hr);
-                        record_failure(&errors, error_event, hr, &r, &name);
+                        record_failure(&errors, error_event, hr, &r, name);
                         trace(format_args!("{queue}: request {name}+{:#x} ({} -> {} bytes, options {:#x}) failed {hr:#x}", r.file_offset, r.source_size, r.destination_size, r.options));
                     }
                 }
@@ -711,6 +751,179 @@ pub fn export(name: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_output_sizes_are_checked_before_destination_writes() {
+        let plain = vec![0x31u8; 257];
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&plain, 6);
+        let mut destination = vec![0xCDu8; plain.len() + 1];
+        let mut request = Request {
+            options: OPT_SOURCE_MEMORY,
+            destination: destination.as_mut_ptr(),
+            destination_page_offset: 0,
+            _pad: [0; 6],
+            destination_size: plain.len() as u32,
+            file: plain.as_ptr() as *mut c_void,
+            file_offset: 0,
+            source_size: plain.len() as u32,
+            intermediate_size: 0,
+            cancellation_tag: 0,
+            name: std::ptr::null(),
+        };
+        for expected in [plain.len() - 1, plain.len() + 1] {
+            request.destination_size = expected as u32;
+            assert_eq!(run(&request, None), Err(E_INVALIDARG));
+            assert!(destination.iter().all(|&b| b == 0xCD));
+        }
+        request.options |= OPT_ZLIB;
+        request.file = packed.as_ptr() as *mut c_void;
+        request.source_size = packed.len() as u32;
+        for expected in [plain.len() - 1, plain.len() + 1] {
+            request.destination_size = expected as u32;
+            assert_eq!(run(&request, None), Err(E_FAIL));
+            assert!(destination.iter().all(|&b| b == 0xCD));
+        }
+        request.destination_size = plain.len() as u32;
+        assert_eq!(run(&request, None), Ok((packed.len() as u64, plain.len() as u64)));
+        assert_eq!(destination[..plain.len()], plain);
+        assert_eq!(destination[plain.len()], 0xCD);
+    }
+
+    #[test]
+    fn zlib_bcpack_requests_use_the_intermediate_size() {
+        for (bc, block) in [(1usize, 8usize), (5, 16), (7, 16)] {
+            let mut plain: Vec<u8> = (0..256 * block).map(|i| ((i * 2654435761usize) >> 13) as u8 & 15).collect();
+            if bc == 7 {
+                for b in plain.chunks_mut(16) {
+                    b[0] = 0x40;
+                }
+            }
+            let packed = match bcpack::compress(bc, &plain) {
+                Ok(packed) => packed,
+                Err(E_NOTIMPL) => return,
+                Err(hr) => panic!("BC{bc} compress {hr:#x}"),
+            };
+            let source = miniz_oxide::deflate::compress_to_vec_zlib(&packed, 6);
+            let mut destination = vec![0xCDu8; plain.len() + 1];
+            let mut request = Request {
+                options: OPT_SOURCE_MEMORY | OPT_ZLIB | ((bc as u64) << 1),
+                destination: destination.as_mut_ptr(),
+                destination_page_offset: 0,
+                _pad: [0; 6],
+                destination_size: plain.len() as u32,
+                file: source.as_ptr() as *mut c_void,
+                file_offset: 0,
+                source_size: source.len() as u32,
+                intermediate_size: packed.len() as u32,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            };
+            assert_eq!(run(&request, None), Ok((source.len() as u64, plain.len() as u64)), "BC{bc}");
+            assert_eq!(destination[..plain.len()], plain, "BC{bc}");
+            assert_eq!(destination[plain.len()], 0xCD);
+            destination.fill(0xCD);
+            request.intermediate_size += 1;
+            assert_eq!(run(&request, None), Err(E_FAIL));
+            assert!(destination.iter().all(|&b| b == 0xCD));
+        }
+    }
+
+    #[test]
+    fn queue_close_waits_for_worker_exit_and_preserves_pending_order() {
+        let (sender, receiver) = mpsc::channel();
+        let (stopped, observed) = mpsc::channel();
+        let (finish, exit) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut values = Vec::new();
+            while let Ok(entry) = receiver.recv() {
+                match entry {
+                    Entry::Signal(fence, value) => values.push((fence, value)),
+                    Entry::Stop => {
+                        stopped.send(values).unwrap();
+                        exit.recv().unwrap();
+                        break;
+                    }
+                    _ => panic!("unexpected queue entry"),
+                }
+            }
+        });
+        let q = new_object(
+            (&QUEUE_VTBL as *const QueueVtbl).cast(),
+            &QUEUE_IIDS,
+            QueueData {
+                sender: Mutex::new(Some(sender)),
+                pending: Mutex::new(vec![Entry::Signal(1, 2), Entry::Signal(3, 4)]),
+                worker: Mutex::new(Some(worker)),
+                desc: QueueDesc { source_type: 0, capacity: 128, priority: 0, name: std::ptr::null() },
+                options: 1,
+                error_event: 0,
+                errors: Arc::new(Mutex::new((0, vec![0; 656]))),
+                name: String::new(),
+            },
+        ) as usize;
+        let (done, returned) = mpsc::channel();
+        let closer = std::thread::spawn(move || {
+            unsafe { queue_close(q as *mut Object<QueueData>) };
+            done.send(()).unwrap();
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), [(1, 2), (3, 4)]);
+        assert!(matches!(returned.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        send(q as *mut Object<QueueData>, Entry::Signal(5, 6));
+        assert!(unsafe { (*(q as *mut Object<QueueData>)).data.pending.lock().unwrap().is_empty() });
+        finish.send(()).unwrap();
+        returned.recv_timeout(timeout).unwrap();
+        closer.join().unwrap();
+        unsafe {
+            queue_close(q as *mut Object<QueueData>);
+            queue_release(q as *mut Object<QueueData>);
+        }
+    }
+
+    #[test]
+    fn retrieving_errors_starts_a_new_failure_interval() {
+        unsafe {
+            let desc = QueueDesc { source_type: 0, capacity: 128, priority: 2, name: std::ptr::null() };
+            let mut q = std::ptr::null_mut();
+            assert_eq!(create_queue(desc, 1, &IID_QUEUE_X, &mut q), S_OK);
+            let q = q as *mut Object<QueueData>;
+            let data = &(*q).data;
+            let event = data.error_event as *mut c_void;
+            let request = Request {
+                options: 0,
+                destination: std::ptr::null_mut(),
+                destination_page_offset: 0,
+                _pad: [0; 6],
+                destination_size: 0,
+                file: std::ptr::null_mut(),
+                file_offset: 0,
+                source_size: 0,
+                intermediate_size: 0,
+                cancellation_tag: 0,
+                name: std::ptr::null(),
+            };
+            let mut record = [0u8; 656];
+            let word = |record: &[u8], at: usize| i32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+            record_failure(&data.errors, data.error_event, E_FAIL, &request, "first");
+            record_failure(&data.errors, data.error_event, E_INVALIDARG, &request, "second");
+            assert_eq!(windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0), 0);
+            queue_retrieve_error_record(q, record.as_mut_ptr());
+            assert_eq!(word(&record, 0), 2);
+            assert_eq!(word(&record, 8), E_FAIL);
+            assert_eq!(word(&record, 12), 0);
+            assert_eq!(windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0), 258);
+            record_failure(&data.errors, data.error_event, E_INVALIDARG, &request, "third");
+            assert_eq!(windows_sys::Win32::System::Threading::WaitForSingleObject(event, 0), 0);
+            queue_retrieve_error_record(q, record.as_mut_ptr());
+            assert_eq!(word(&record, 0), 1);
+            assert_eq!(word(&record, 8), E_INVALIDARG);
+            queue_retrieve_error_record(q, record.as_mut_ptr());
+            assert_eq!(word(&record, 0), 0);
+            assert_eq!(word(&record, 12), -1);
+            queue_release(q);
+            windows_sys::Win32::Foundation::CloseHandle(event);
+        }
+    }
 
     #[test]
     fn guids_parse_as_the_header_writes_them() {

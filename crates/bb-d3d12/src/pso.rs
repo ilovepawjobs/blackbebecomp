@@ -168,7 +168,11 @@ fn make(s: State, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     }
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
-    unsafe { crate::common::hand_out(object, riid, out) }
+    let hr = unsafe { crate::common::hand_out(object, riid, out) };
+    if hr == crate::S_OK && !out.is_null() {
+        crate::draw::prewarm_mesh(object);
+    }
+    hr
 }
 
 unsafe fn compute(desc: *const ComputeDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
@@ -225,6 +229,8 @@ pub fn made() -> u32 {
     MADE.load(Relaxed)
 }
 
+pub(crate) const STREAM_DEPTH1: u32 = u32::MAX;
+
 const SUBOBJECTS: &[(u32, usize, usize)] = &[
     (0, 8, 16), (1, 8, 24), (2, 8, 24), (3, 8, 24), (4, 8, 24), (5, 8, 24), (6, 8, 24), (7, 8, 40), (8, 4, 336), (9, 4, 8),
     (10, 4, 48), (11, 4, 56), (12, 8, 24), (13, 4, 8), (14, 4, 8), (15, 4, 40), (16, 4, 8), (17, 4, 16), (18, 4, 8),
@@ -274,7 +280,8 @@ pub unsafe extern "system" fn create_pipeline_state(_device: *mut Header, desc: 
                 }
             }
             8 => derived.push(unsafe { state_record(2, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_BLEND_DESC>()) }),
-            11 | 21 => derived.push(unsafe { state_record(0, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC>()) }),
+            11 => derived.push(unsafe { state_record(0, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC>()) }),
+            21 => derived.push(unsafe { state_record(STREAM_DEPTH1, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_DESC1>()) }),
             12 => inputs = unsafe { input_layout(payload) },
             14 => topology_type = unsafe { (payload as *const u32).read_unaligned() },
             10 => derived.push(unsafe { state_record(1, payload, size_of::<windows::Win32::Graphics::Direct3D12::D3D12_RASTERIZER_DESC>()) }),
@@ -339,7 +346,11 @@ unsafe fn deserialize(compute: bool, desc: *const DeserializeDesc, riid: *const 
     }
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(state))) };
-    unsafe { crate::common::hand_out(object, riid, out) }
+    let hr = unsafe { crate::common::hand_out(object, riid, out) };
+    if hr == crate::S_OK && !out.is_null() {
+        crate::draw::prewarm_mesh(object);
+    }
+    hr
 }
 
 pub unsafe extern "system" fn deserialize_compute_pipeline_state_x(_device: *mut Header, desc: *const DeserializeDesc, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
@@ -364,5 +375,9 @@ pub unsafe extern "system" fn create_derived_graphics_pipeline_state_x(_device: 
     let s = State { compute: src.compute, root_signature: src.root_signature, shaders: src.shaders.clone(), derived, meta: src.meta.clone(), inputs: src.inputs.clone(), topology_type: src.topology_type };
     let object = object::new_object(table(), SIZE);
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
-    unsafe { crate::common::hand_out(object, riid, out) }
+    let hr = unsafe { crate::common::hand_out(object, riid, out) };
+    if hr == crate::S_OK && !out.is_null() {
+        crate::draw::prewarm_mesh(object);
+    }
+    hr
 }

@@ -23,6 +23,8 @@ pub enum Value {
 #[derive(Clone)]
 pub enum Op {
     Pc(ID3D12GraphicsCommandList),
+    SelectorProbe(Arc<crate::draw::selector_probe::Probe>),
+    GuestReadback(Arc<crate::query::GuestReadback>),
     Synchronize,
     Retain(Vec<ID3D12Resource>),
     Indirect(std::sync::Arc<crate::indirect::Call>),
@@ -45,12 +47,23 @@ pub enum Work {
 unsafe impl Send for Work {}
 
 pub struct Worker {
+    queue: usize,
     sender: Mutex<mpsc::Sender<Work>>,
 }
 
 impl Worker {
     pub fn send(&self, w: Work) {
-        let _ = self.sender.lock().unwrap().send(w);
+        let sender = self.sender.lock().unwrap();
+        if counter_filter().is_some() && let Work::Ops(ops) = &w {
+            for op in ops {
+                match *op {
+                    Op::Write { address, value: Value::Plain(value), bytes, .. } => counter_trace(self.queue, address, format_args!("enqueued write {value:#x}/{bytes}")),
+                    Op::Wait { address, reference, func, .. } => counter_trace(self.queue, address, format_args!("enqueued wait {reference:#x} func {func}")),
+                    _ => {}
+                }
+            }
+        }
+        let _ = sender.send(w);
     }
 }
 
@@ -84,7 +97,7 @@ pub fn start_on(name: &str, queue: ID3D12CommandQueue, pc: &windows::Win32::Grap
     let (sender, receiver) = mpsc::channel::<Work>();
     let q = queue.clone();
     std::thread::Builder::new().name(format!("blackbebe queue {name}")).spawn(move || run(q, fence, watch, receiver)).expect("a queue worker thread");
-    Arc::new(Worker { sender: Mutex::new(sender) })
+    Arc::new(Worker { queue: queue.as_raw() as usize, sender: Mutex::new(sender) })
 }
 
 enum DoneValue {
@@ -435,7 +448,38 @@ impl std::fmt::Display for Pending {
 
 static WATCHES: Mutex<Vec<Arc<Watch>>> = Mutex::new(Vec::new());
 
-static STORED: Mutex<Option<std::collections::HashMap<u64, (String, u64, std::time::Instant)>>> = Mutex::new(None);
+#[derive(Clone)]
+struct CounterPublication {
+    queue: String,
+    value: u64,
+    host_address: u64,
+    bytes: u8,
+    fence: u64,
+    at: std::time::Instant,
+}
+
+static STORED: Mutex<Option<std::collections::HashMap<u64, CounterPublication>>> = Mutex::new(None);
+
+fn sample_counter(
+    address: u64,
+    bytes: u8,
+    translate: impl FnOnce(u64) -> Option<u64>,
+    read: impl FnOnce(u64, &mut [u8]) -> bool,
+) -> String {
+    let Some(target) = translate(address) else { return "unmapped GPU page".into() };
+    if !matches!(bytes, 4 | 8) { return format!("unsupported width {bytes}") }
+    let mut data = [0u8; 8];
+    if read(target, &mut data[..bytes as usize]) { format!("{:#x} at CPU {target:#x}", u64::from_le_bytes(data)) }
+    else { format!("unreadable at CPU {target:#x}") }
+}
+
+unsafe fn store_counter(target: u64, value: u64, bytes: u8) -> Option<u64> {
+    match bytes {
+        8 => { unsafe { (target as *mut u64).write_volatile(value) }; Some(value) }
+        4 => { unsafe { (target as *mut u32).write_volatile(value as u32) }; Some(value as u32 as u64) }
+        _ => None,
+    }
+}
 
 static REPORT_AFTER_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(5000);
 
@@ -467,19 +511,19 @@ pub fn stall_report(address: u64) -> Vec<String> {
     if writers.is_empty() {
         let stored = STORED.lock().unwrap();
         match stored.as_ref().and_then(|m| m.get(&address)) {
-            Some((q, v, t)) => out.push(format!("no queue write to {address:#x} is pending; the last one stored {v:#x} from queue {q} {:.1} s ago", now.duration_since(*t).as_secs_f64())),
+            Some(p) => out.push(format!("no queue write to {address:#x} is pending; last recorded publication {:#x}/{} bytes from queue {} at fence {:#x} via CPU {:#x}, {:.1} s ago", p.value, p.bytes, p.queue, p.fence, p.host_address, now.saturating_duration_since(p.at).as_secs_f64())),
             None => out.push(format!("no queue write to {address:#x} is pending and none has been stored in this run (the title's processor or a shader writes it, or its write was never submitted)")),
         }
     } else {
         out.extend(writers);
     }
     for w in &watches {
-        let worker = match *w.worker.lock().unwrap() {
+        let current = *w.worker.lock().unwrap();
+        let worker = match current {
             WorkerNow::Idle => "worker idle".to_string(),
             WorkerNow::Busy => "worker submitting".to_string(),
             WorkerNow::Waiting { address, func, reference, bytes, since } => {
-                let mut data = [0u8; 8];
-                let v = if read_memory(crate::gpupages::translate(address).unwrap_or(address), &mut data[..bytes as usize]) { format!("{:#x}", u64::from_le_bytes(data)) } else { "unreadable".into() };
+                let v = sample_counter(address, bytes, crate::gpupages::translate, read_memory);
                 format!("worker in a memory wait at {address:#x} (func {func}, reference {reference:#x}; value now {v}) for {:.1} s", now.duration_since(since).as_secs_f64())
             }
         };
@@ -548,9 +592,10 @@ impl Completer {
         let p = match &item.1 {
             Done::Write { address, value, .. } => Pending::Write { address: *address, value: match value { DoneValue::Plain(v) => Value::Plain(*v), DoneValue::SystemTimestamp => Value::SystemTimestamp, _ => Value::GpuTimestamp } },
             Done::Signal(f, v) => Pending::Signal { pc_fence: crate::fence::pc_of(*f as *const crate::object::Header).map_or(0, |p| windows::core::Interface::as_raw(p) as usize), value: *v },
-            Done::ReadBack { .. } => Pending::ReadBack,
+            Done::ReadBack { .. } | Done::GuestReadback(_) => Pending::ReadBack,
             Done::Mark(_) => Pending::Mark,
             Done::Retain(_) => Pending::Mark,
+            Done::SelectorProbe(_) => Pending::Mark,
         };
         self.watch.pending.lock().unwrap().push_back((item.0, p));
         self.sender.send(item)
@@ -563,6 +608,8 @@ enum Done {
     ReadBack { from: windows::Win32::Graphics::Direct3D12::ID3D12Resource, bytes: u64, dst: u64 },
     Mark(mpsc::Sender<()>),
     Retain(Vec<ID3D12Resource>),
+    SelectorProbe(Arc<crate::draw::selector_probe::Probe>),
+    GuestReadback(crate::query::SubmittedGuestReadback),
 }
 
 unsafe impl Send for Done {}
@@ -704,6 +751,67 @@ pub(crate) fn queue_trace(args: std::fmt::Arguments<'_>) {
     }
 }
 
+struct CounterFilter {
+    start: u64,
+    end: u64,
+    first_frame: u64,
+}
+
+fn counter_filter() -> Option<&'static CounterFilter> {
+    static FILTER: std::sync::OnceLock<Option<CounterFilter>> = std::sync::OnceLock::new();
+    FILTER.get_or_init(|| {
+        let spec = std::env::var("BLACKBEBE_TRACE_QUEUE_COUNTERS").ok()?;
+        let (range, first_frame) = spec.split_once('@')?;
+        let (start, end) = range.split_once('-')?;
+        let address = |s: &str| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+        let (start, end) = (address(start)?, address(end)?);
+        if start >= end {
+            return None;
+        }
+        Some(CounterFilter { start, end, first_frame: first_frame.parse().ok()? })
+    }).as_ref()
+}
+
+fn counter_trace(queue: usize, address: u64, what: std::fmt::Arguments<'_>) {
+    let Some(filter) = counter_filter() else { return };
+    if !(filter.start..filter.end).contains(&address) {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let frame = crate::present::PRESENTS.load(Relaxed);
+    if frame < filter.first_frame {
+        return;
+    }
+    static COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = COUNT.fetch_add(1, Relaxed);
+    if seq < 4096 {
+        static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let micros = SINCE.get_or_init(std::time::Instant::now).elapsed().as_micros();
+        crate::warn(format_args!("counter #{seq} frame {frame} queue {queue:#x} {address:#x}: {what} (trace +{micros} us)"));
+    } else if seq == 4096 {
+        crate::warn(format_args!("queue counter trace limit reached; later matching events are omitted"));
+    }
+}
+
+fn park_counter_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_PARK_COUNTER_WAITS").is_some_and(|v| v == "1"))
+}
+
+fn park_counter(target: Option<u64>, observed: Option<u64>, bytes: u8) {
+    use windows_sys::Win32::System::Threading::{Sleep, WaitOnAddress};
+    match (target, observed, bytes) {
+        (Some(target), Some(value), 8) => unsafe {
+            WaitOnAddress(target as *const _, (&value as *const u64).cast(), 8, 1);
+        },
+        (Some(target), Some(value), 4) => unsafe {
+            let value = value as u32;
+            WaitOnAddress(target as *const _, (&value as *const u32).cast(), 4, 1);
+        },
+        _ => unsafe { Sleep(1) },
+    }
+}
+
 fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receiver: mpsc::Receiver<(u64, Done)>) {
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     let gpu_frequency = unsafe { pc_queue.GetTimestampFrequency() }.unwrap_or(0);
@@ -717,6 +825,7 @@ fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fe
         add(0, t);
         match done {
             Done::Write { address, value, bytes, release } => {
+                let plain = matches!(&value, DoneValue::Plain(_));
                 let v = match value {
                     DoneValue::Plain(v) => v,
                     DoneValue::GpuTimestamp { buffer, offset } => {
@@ -746,27 +855,36 @@ fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fe
                     }
                 };
                 {
-                    let mut stored = STORED.lock().unwrap();
-                    let m = stored.get_or_insert_with(std::collections::HashMap::new);
-                    if m.len() < 4096 || m.contains_key(&address) { m.insert(address, (watch.name.clone(), v, std::time::Instant::now())); }
-                }
-                {
                     let mut w = WRITE_TARGETS.lock().unwrap();
                     if w.len() < 256 && !w.contains(&address) {
                         w.push(address);
                     }
                 }
-                if let Some(target) = crate::gpupages::translate(address) {
-                    unsafe {
-                        if bytes == 8 {
-                            (target as *mut u64).write_volatile(v);
-                        } else {
-                            (target as *mut u32).write_volatile(v as u32);
-                        }
+                if let Some(target) = crate::gpupages::translate(address)
+                    && let Some(v) = unsafe { store_counter(target, v, bytes) }
+                {
+                    let published_at = std::time::Instant::now();
+                    if park_counter_waits() {
+                        unsafe { windows_sys::Win32::System::Threading::WakeByAddressAll(target as *const _) };
+                    }
+                    if plain {
+                        counter_trace(queue, address, format_args!("published {v:#x}/{bytes} at fence {at:#x} via {target:#x}"));
                     }
                     queue_trace(format_args!("queue {queue:#x} completed memory write at fence {at:#x}: {address:#x} (CPU {target:#x}) = {v:#x}, {bytes} bytes"));
+                    let mut stored = STORED.lock().unwrap();
+                    let m = stored.get_or_insert_with(std::collections::HashMap::new);
+                    if let Some(previous) = m.get_mut(&address) {
+                        if previous.at <= published_at {
+                            *previous = CounterPublication { queue: watch.name.clone(), value: v, host_address: target, bytes, fence: at, at: published_at };
+                        }
+                    } else if m.len() < 4096 {
+                        m.insert(address, CounterPublication { queue: watch.name.clone(), value: v, host_address: target, bytes, fence: at, at: published_at });
+                    }
                 } else {
-                    crate::warn(format_args!("queue {queue:#x} memory write at {address:#x} targets a null GPU page"));
+                    if plain {
+                        counter_trace(queue, address, format_args!("not published at fence {at:#x}: null GPU page or invalid width {bytes}"));
+                    }
+                    crate::warn(format_args!("queue {queue:#x} memory write at {address:#x} was not published (null GPU page or invalid width {bytes})"));
                 }
                 if let Some(release) = release {
                     let _ = release.send(());
@@ -780,7 +898,13 @@ fn complete_in_order(queue: usize, pc_queue: ID3D12CommandQueue, fence: ID3D12Fe
                 queue_trace(format_args!("queue {queue:#x} completed guest fence signal {f:#x} = {v:#x}"));
             }
             Done::ReadBack { from, bytes, dst } => crate::query::read_back(from, bytes, dst),
+            Done::GuestReadback(work) => {
+                if unsafe { fence.GetCompletedValue() } != u64::MAX { work.complete(); }
+            }
             Done::Retain(resources) => drop(resources),
+            Done::SelectorProbe(probe) => {
+                if unsafe { fence.GetCompletedValue() } != u64::MAX { probe.complete_async(queue, at); }
+            }
             Done::Mark(s) => {
                 let _ = s.send(());
             }
@@ -869,6 +993,7 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
     let event = unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.unwrap_or_default();
     let mut submitted = 0u64;
     let mut pending: Vec<Option<ID3D12CommandList>> = Vec::new();
+    let captures = std::cell::RefCell::new(Vec::new());
     let mut timestamp_ring = None;
     let mut timestamp_ring_failed = false;
     let flush = |pending: &mut Vec<Option<ID3D12CommandList>>, submitted: &mut u64| {
@@ -887,6 +1012,10 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                 q.push_back((*submitted, windows::core::Interface::as_raw(l) as usize, now));
             }
             pending.clear();
+            drop(q);
+            for capture in captures.borrow_mut().drain(..) {
+                let _ = to_completer.send((*submitted, Done::SelectorProbe(capture)));
+            }
         }
     };
     let mark = |submitted: &mut u64| {
@@ -912,6 +1041,12 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                 for op in ops {
                     match op {
                         Op::Pc(l) => pending.push(Some(windows::core::Interface::cast(&l).expect("a PC command list"))),
+                        Op::SelectorProbe(capture) => {
+                            if let Some(list) = capture.claim() {
+                                pending.push(Some(list));
+                                captures.borrow_mut().push(capture);
+                            }
+                        }
                         Op::Synchronize => {
                             flush(&mut pending, &mut submitted);
                             drain(&mut submitted);
@@ -933,6 +1068,16 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                             flush(&mut pending, &mut submitted);
                             drain(&mut submitted);
                             copy_memory(dst, src, bytes);
+                        }
+                        Op::GuestReadback(work) => {
+                            flush(&mut pending, &mut submitted);
+                            match work.submit(&queue) {
+                                Ok(work) => {
+                                    let at = mark(&mut submitted);
+                                    let _ = to_completer.send((at, Done::GuestReadback(work)));
+                                }
+                                Err(why) => crate::warn(format_args!("guest readback could not be submitted: {why}")),
+                            }
                         }
                         Op::ReadBack { from, bytes, dst } => {
                             flush(&mut pending, &mut submitted);
@@ -989,12 +1134,14 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                             let _ = r.recv();
                             let target = crate::gpupages::translate(address).map(|p| format!("{p:#x}")).unwrap_or_else(|| "unmapped".into());
                             queue_trace(format_args!("queue {queue_id:#x} memory wait after completed fence {at:#x}: {address:#x} (CPU {target}), func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes, flags {flags:#x}"));
+                            counter_trace(queue_id, address, format_args!("started wait {reference:#x} func {func} at fence {at:#x} via {target}"));
                             let started = std::time::Instant::now();
                             let mut reported = false;
                             *watch.worker.lock().unwrap() = WorkerNow::Waiting { address, func, reference, bytes, since: started };
                             let mut last = None;
                             loop {
-                                let v = crate::gpupages::translate(address).map(|target| unsafe { if bytes == 8 { (target as *const u64).read_volatile() } else { (target as *const u32).read_volatile() as u64 } });
+                                let target = crate::gpupages::translate(address);
+                                let v = target.map(|target| unsafe { if bytes == 8 { (target as *const u64).read_volatile() } else { (target as *const u32).read_volatile() as u64 } });
                                 last = v;
                                 if v.is_some_and(|v| compare(func, v & mask, reference)) {
                                     break;
@@ -1003,11 +1150,17 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
                                     reported = true;
                                     let completed = unsafe { fence.GetCompletedValue() };
                                     let value = v.map(|v| format!("{v:#x}")).unwrap_or_else(|| "unmapped".into());
-                                    crate::warn(format_args!("queue {queue_id:#x} wait at {address:#x} (func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes) not satisfied after 5 s: value {value}, host fence {completed:#x}/{submitted:#x}"));
+                                    let seconds = started.elapsed().as_secs_f64();
+                                    crate::warn(format_args!("queue {queue_id:#x} wait at {address:#x} (func {func}, reference {reference:#x}, mask {mask:#x}, {bytes} bytes) not satisfied after {seconds:.1} s: value {value}, host fence {completed:#x}/{submitted:#x}"));
                                     crate::diagnose::removed_after("a memory wait stalled for 5 s");
                                 }
-                                std::thread::yield_now();
+                                if park_counter_waits() && started.elapsed() >= std::time::Duration::from_micros(100) {
+                                    park_counter(target, v, bytes);
+                                } else {
+                                    std::thread::yield_now();
+                                }
                             }
+                            counter_trace(queue_id, address, format_args!("finished wait {reference:#x}, observed {last:#x?}"));
                             if reported {
                                 crate::warn(format_args!("queue {}: memory wait at {address:#x} satisfied after {:.1} s (value {last:?})", watch.name, started.elapsed().as_secs_f64()));
                             }
@@ -1047,6 +1200,30 @@ fn run(queue: ID3D12CommandQueue, fence: ID3D12Fence, watch: Arc<Watch>, receive
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diagnostic_counter_sample_never_reads_an_explicitly_null_page() {
+        let v = super::sample_counter(0x7000, 8, |_| None, |_, _| panic!("unmapped GPU page was read"));
+        assert_eq!(v, "unmapped GPU page");
+        let v = super::sample_counter(0x7000, 4, |_| Some(0xb000), |target, bytes| {
+            assert_eq!(target, 0xb000);
+            bytes.copy_from_slice(&0xaabbccddu32.to_le_bytes());
+            true
+        });
+        assert_eq!(v, "0xaabbccdd at CPU 0xb000");
+    }
+
+    #[test]
+    fn counter_write_reports_only_the_bytes_it_published() {
+        let mut cell = 0x1122334455667788u64;
+        let address = (&mut cell as *mut u64) as u64;
+        assert_eq!(unsafe { super::store_counter(address, 0x79aabbccdd, 4) }, Some(0xaabbccdd));
+        assert_eq!(cell, 0x11223344aabbccdd);
+        assert_eq!(unsafe { super::store_counter(address, 0x9876543210, 8) }, Some(0x9876543210));
+        assert_eq!(cell, 0x9876543210);
+        assert_eq!(unsafe { super::store_counter(address, 0, 2) }, None);
+        assert_eq!(cell, 0x9876543210);
+    }
+
     #[test]
     #[ignore]
     fn memory_commands_follow_gpu_page_mappings() {

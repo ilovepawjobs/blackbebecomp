@@ -689,6 +689,7 @@ impl Translation {
             word_reads: Default::default(),
             runs: 0,
             wave_lanes: false,
+            device_store_fence: false,
         }
     }
 

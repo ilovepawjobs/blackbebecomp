@@ -27,6 +27,64 @@ pub fn translate(va: u64) -> Option<u64> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BackingSpans {
+    Single(u64),
+    Multiple(Vec<(u64, u64)>),
+}
+
+fn spans_with(table: &BTreeMap<u64, Option<u64>>, va: u64, size: u64) -> Option<BackingSpans> {
+    let end = va.checked_add(size)?;
+    if size == 0 {
+        return Some(BackingSpans::Single(va));
+    }
+    let mut at = va;
+    let mut spans = Vec::<(u64, u64)>::new();
+    let mut first = None::<(u64, u64)>;
+    let mut push = |base: u64, len: u64| -> Option<()> {
+        base.checked_add(len)?;
+        if len == 0 {
+            return Some(());
+        }
+        let last = spans.last_mut().or(first.as_mut());
+        match last {
+            Some((start, size)) if start.checked_add(*size) == Some(base) => *size = size.checked_add(len)?,
+            None => first = Some((base, len)),
+            Some(_) => {
+                if spans.is_empty() {
+                    spans.push(first.take()?);
+                }
+                spans.push((base, len));
+            }
+        }
+        Some(())
+    };
+    for (&page, &target) in table.range(va / PAGE..=(end - 1) / PAGE) {
+        let start = page * PAGE;
+        if at < start {
+            push(at, start - at)?;
+            at = start;
+        }
+        let end_page = end.min(start.saturating_add(PAGE));
+        let base = target?.checked_add(at - start)?;
+        push(base, end_page - at)?;
+        at = end_page;
+    }
+    push(at, end - at)?;
+    if spans.is_empty() {
+        Some(BackingSpans::Single(first?.0))
+    } else {
+        Some(BackingSpans::Multiple(spans))
+    }
+}
+
+pub(crate) fn backing_spans(va: u64, size: u64) -> Option<BackingSpans> {
+    if TABLE_LEN.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return va.checked_add(size).map(|_| BackingSpans::Single(va));
+    }
+    spans_with(&TABLE.lock().unwrap(), va, size)
+}
+
 pub fn readable_until(addr: u64, need: u64) -> u64 {
     thread_local! {
         static CACHE: std::cell::RefCell<(u64, Spans)> = std::cell::RefCell::new((u64::MAX, Spans::default()));
@@ -322,6 +380,17 @@ pub unsafe extern "system" fn clear_page_mappings_x(queue: *mut Header, destinat
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_backing_uses_every_mapped_page_and_respects_partial_edges() {
+        use super::{spans_with, BackingSpans, PAGE};
+        let m = [(2, Some(9 * PAGE)), (3, Some(10 * PAGE)), (5, Some(9 * PAGE))].into_iter().collect();
+        assert_eq!(spans_with(&m, 2 * PAGE + 3, 2 * PAGE - 7), Some(BackingSpans::Single(9 * PAGE + 3)));
+        assert_eq!(spans_with(&m, PAGE + 5, 4 * PAGE), Some(BackingSpans::Multiple(vec![(PAGE + 5, PAGE - 5), (9 * PAGE, 2 * PAGE), (4 * PAGE, PAGE), (9 * PAGE, 5)])));
+        let gaps = [(2, None)].into_iter().collect();
+        assert_eq!(spans_with(&gaps, 2 * PAGE - 1, 2), None);
+        assert_eq!(spans_with(&m, u64::MAX - 2, 4), None);
+    }
 
     #[test]
     fn ranges_become_page_table_entries() {

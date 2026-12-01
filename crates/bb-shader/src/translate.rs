@@ -95,6 +95,8 @@ pub mod h64;
 mod h65;
 #[path = "h70.rs"]
 mod h70;
+#[path = "mask_projection.rs"]
+mod mask_projection;
 #[path = "h68.rs"]
 mod h68;
 #[path = "h71.rs"]
@@ -112,6 +114,7 @@ pub enum Stage {
 pub enum Resource {
     TableBuffer { user: u8, offset: u32, index: Index },
     TableTexture { user: u8, offset: u32, index: Index, dim: u32, d16: bool },
+    TableTextureGather { user: u8, offset: u32, index: Index },
     VertexBuffer { slot: u32 },
     StaticSampler([u32; 4]),
     TableImage { user: u8, offset: u32, dim: u32, uav: bool, index: Index, d16: bool },
@@ -134,6 +137,7 @@ impl Resource {
         match self {
             Resource::TableBuffer { index, .. }
             | Resource::TableTexture { index, .. }
+            | Resource::TableTextureGather { index, .. }
             | Resource::TableImage { index, .. }
             | Resource::TableSampler { index, .. }
             | Resource::TableRwBuffer { index, .. }
@@ -153,6 +157,10 @@ impl Resource {
 
     pub fn is_sampler(&self) -> bool {
         matches!(self, Resource::StaticSampler(_) | Resource::TableSampler { .. } | Resource::StaticSamplerCmp(_) | Resource::TableSamplerCmp { .. })
+    }
+
+    fn is_uav(&self) -> bool {
+        matches!(self, Resource::RootRwBuffer { .. } | Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::TableImage { uav: true, .. } | Resource::TableImageAtomic { .. })
     }
 }
 
@@ -300,6 +308,7 @@ pub struct Translation {
     pub word_reads: BTreeMap<usize, WordReads>,
     pub runs: u32,
     wave_lanes: bool,
+    device_store_fence: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +413,7 @@ struct Tx {
     wave_branches: bool,
     h4: h4::H4,
     h46_stores: Vec<usize>,
+    device_store_fence: bool,
     wrap_at: usize,
     h6: bool,
     h9: h9::H9,
@@ -1314,6 +1324,9 @@ impl Tx {
                 self.declare_s(d);
             }
             "S_MOV_B32" => {
+                if self.project_mask_constant(i) {
+                    return Ok(());
+                }
                 let d = i.bits(22, 16);
                 let src = i.src(7, 0);
                 let v = self.sval(src);
@@ -1328,7 +1341,7 @@ impl Tx {
                     (_, _) if self.h18_vcc_copy(d, src) => {}
                     (_, _) if self.h39_vcc_copy(d, src) => {}
                     (_, _) if self.h70_vcc_copy(d, src) => {}
-                    (_, _) if (d < 106 || self.h47_scc_into_vcc(d) || self.h45_vcc(d)) && matches!(src, Operand::Scc) => {
+                    (_, _) if (d < 106 || (matches!(d, 106 | 107) && self.stage == Stage::Compute && !self.wave32) || self.h47_scc_into_vcc(d) || self.h45_vcc(d)) && matches!(src, Operand::Scc) => {
                         self.check_scc()?;
                         self.line(format!("s{d} = scc;"));
                         self.declare_s(d);
@@ -1375,6 +1388,7 @@ impl Tx {
                 self.sset(d, v);
             }
             "S_AND_B32" | "S_OR_B32" | "S_XOR_B32" | "S_ANDN2_B32" | "S_ORN2_B32" | "S_NAND_B32" | "S_NOR_B32" | "S_XNOR_B32" | "S_ADD_U32" | "S_SUB_U32" | "S_ADD_I32" | "S_SUB_I32" | "S_MUL_I32" | "S_LSHL_B32" | "S_LSHR_B32" | "S_ASHR_I32" | "S_MIN_U32" | "S_MAX_U32" | "S_MIN_I32" | "S_MAX_I32" | "S_BFE_U32" | "S_BFE_I32" | "S_CSELECT_B32" | "S_BFM_B32" | "S_MUL_HI_U32" | "S_MUL_HI_I32" | "S_LSHL1_ADD_U32" | "S_LSHL2_ADD_U32" | "S_LSHL3_ADD_U32" | "S_LSHL4_ADD_U32" | "S_PACK_LL_B32_B16" | "S_PACK_LH_B32_B16" | "S_PACK_HH_B32_B16" => self.sop2(i)?,
+            "S_ADDC_U32" | "S_SUBB_U32" => self.scalar_carry(i)?,
             "S_NOT_B32" | "S_BREV_B32" | "S_BCNT1_I32_B32" | "S_FF1_I32_B32" | "S_FLBIT_I32_B32" | "S_SEXT_I32_I8" | "S_SEXT_I32_I16" | "S_ABS_I32" => self.sop1(i)?,
             "S_CMP_EQ_I32" | "S_CMP_LG_I32" | "S_CMP_GT_I32" | "S_CMP_GE_I32" | "S_CMP_LT_I32" | "S_CMP_LE_I32" | "S_CMP_EQ_U32" | "S_CMP_LG_U32" | "S_CMP_GT_U32" | "S_CMP_GE_U32" | "S_CMP_LT_U32" | "S_CMP_LE_U32" => {
                 let (sa, sb) = (self.sval(i.src(7, 0)), self.sval(i.src(15, 8)));
@@ -1855,6 +1869,30 @@ impl Tx {
         Ok(())
     }
 
+    fn scalar_carry(&mut self, i: &Instr) -> Result<(), Error> {
+        let d = i.bits(22, 16);
+        if d >= 106 {
+            return err(format!("{} into special register {d} is not written yet", i.name));
+        }
+        self.check_scc()?;
+        let (x, y) = (self.u(i.src(7, 0))?, self.u(i.src(15, 8))?);
+        let t = format!("sc{}", i.at);
+        self.line(format!("uint {t}a = {x};"));
+        self.line(format!("uint {t}b = {y};"));
+        if i.name == "S_ADDC_U32" {
+            self.line(format!("uint {t}sum = {t}a + {t}b;"));
+            self.line(format!("uint {t} = {t}sum + scc;"));
+            self.line(format!("scc = ({t}sum < {t}a || {t} < {t}sum) ? 1u : 0u;"));
+        } else {
+            self.line(format!("uint {t}diff = {t}a - {t}b;"));
+            self.line(format!("uint {t} = {t}diff - scc;"));
+            self.line(format!("scc = ({t}a < {t}b || {t} > {t}diff) ? 1u : 0u;"));
+        }
+        self.line(format!("s{d} = {t};"));
+        self.declare_s(d);
+        Ok(())
+    }
+
     fn sop2(&mut self, i: &Instr) -> Result<(), Error> {
         let d = i.bits(22, 16);
         let (a, b) = (i.src(7, 0), i.src(15, 8));
@@ -2194,7 +2232,7 @@ impl Tx {
                 S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) => self.mask_expr_raw(Operand::Sgpr(106)),
                 ref other => err(format!("VCC holds {other:?} where a lane mask is read")),
             },
-            Operand::VccHi if self.wave32 && self.stage == Stage::Compute && matches!(self.s[107], S::Const(_)) => self.mask_expr_raw(Operand::Sgpr(107)),
+            Operand::VccHi if self.h47_vcc_hi_bits() || (self.wave32 && self.stage == Stage::Compute && matches!(self.s[107], S::Const(_))) => self.mask_expr_raw(Operand::Sgpr(107)),
             Operand::Sgpr(n) => match self.s[n as usize] {
                 S::Mask(id) if self.wave32 || self.h51_sgpr_whole(n as u32, id) => Ok((format!("lm{id}"), self.masks[id as usize])),
                 S::Value | S::Const(_) if matches!(self.stage, Stage::Compute | Stage::Mesh) => self.mask_value_in(&self.s, n as usize).map(|(e, u, _)| (e, u)).ok_or_else(|| Error(format!("s{n} does not contain a complete lane-mask value"))),
@@ -2609,6 +2647,9 @@ impl Tx {
     }
 
     fn mask_op(&mut self, i: &Instr) -> Result<(), Error> {
+        if self.project_mask_outside_exec(i)? {
+            return Ok(());
+        }
         let h60_mark = self.swrites.len();
         let d = i.bits(22, 16);
         let (a, b) = (i.src(7, 0), i.src(15, 8));
@@ -4160,9 +4201,36 @@ impl Tx {
         self.f16_rtz = p.rtz;
     }
 
+    fn execz_and_join(&self, code: &[Instr], index: &At, k: usize, t: usize, hi: usize) -> Option<u32> {
+        if t <= k + 1 || t >= hi || code[k].name != "S_CBRANCH_EXECZ" || !self.wave_any_here() || self.ex_id.is_none() {
+            return None;
+        }
+        let and = &code[t];
+        let (a, b) = (and.src(7, 0), and.src(15, 8));
+        let d = and.bits(22, 16);
+        let width = if self.wave32 { 1 } else { 2 };
+        if and.name != if self.wave32 { "S_AND_B32" } else { "S_AND_B64" }
+            || d + width > 106 || self.scc_live.contains(&and.at)
+            || !matches!((a, b), (Operand::ExecLo, Operand::Sgpr(0..=104)) | (Operand::Sgpr(0..=104), Operand::ExecLo))
+            || self.h4.program().is_none_or(|(_, _, indirect)| indirect)
+        {
+            return None;
+        }
+        for (src, i) in code.iter().enumerate() {
+            if !is_branch(i.name) { continue; }
+            let target = branch_target(index, i)?;
+            let body = k + 1..t;
+            if (src != k && target == t) || body.contains(&src) != body.contains(&target) {
+                return None;
+            }
+        }
+        Some(d)
+    }
+
     fn if_else(&mut self, code: &[Instr], index: &At, k: usize, t: usize, hi: usize, cond: String, skip: Option<u32>) -> Result<Option<usize>, Error> {
         let mut else_end = (t > k + 1 && code[t - 1].name == "S_BRANCH").then(|| branch_target(index, &code[t - 1])).flatten().map(|j| if j > hi && goes_to(code, index, hi, j) { hi } else { j }).filter(|j| *j >= t && (*j <= hi || self.loops.last().is_some_and(|l| *j <= l.latch)));
-        let then_end = if else_end.is_some() && t <= hi { t - 1 } else { hi.min(t) };
+        let execz_and = if else_end.is_none() && skip.is_none() { self.execz_and_join(code, index, k, t, hi) } else { None };
+        let then_end = if execz_and.is_some() { t + 1 } else if else_end.is_some() && t <= hi { t - 1 } else { hi.min(t) };
         let before = self.path();
         let h33_plain = skip.is_none() && self.loops.is_empty() && !self.h24_first_lane() && !self.wave_branches;
         let fell = if skip.is_none() { self.h57_fall_mask(&code[k]) } else { None };
@@ -4185,7 +4253,23 @@ impl Tx {
                     else_end = Some(hi);
                     true
                 }
-                Flow::Jumps(_) => return err(format!("+{:#x} a jump out of more than one loop is not written yet", code[k].at)),
+                Flow::Jumps(j) if else_end.is_some_and(|end| {
+                    j > end && j <= hi && code.iter().enumerate().all(|(source, i)| {
+                        (t..j).contains(&source) || source == t - 1 || !is_branch(i.name)
+                            || !branch_target(index, i).is_some_and(|target| (end..j).contains(&target))
+                    })
+                }) => {
+                    else_end = Some(j);
+                    true
+                }
+                Flow::Jumps(j) if self.can_propagate_loop_exit(j) => {
+                    self.jump_out(j, None, &code[k])?;
+                    false
+                }
+                Flow::Jumps(j) => {
+                    let target = code.get(j).map_or_else(|| code.last().map_or(0, |i| i.at + 4 * i.words.len()), |i| i.at);
+                    return err(format!("+{:#x}: a then arm jumps to +{target:#x} beyond its supported join", code[k].at));
+                }
             },
             Some(m) => {
                 self.maybe_skipped(code, index, Inner::Code(k + 1, then_end), m, else_end.map(|j| (t, j)), &code[k])?;
@@ -4197,13 +4281,21 @@ impl Tx {
         let after_then = self.path();
         self.set_path(&before);
         let mut here_live = true;
-        if let Some(j) = else_end {
+        if let Some(d) = execz_and {
+            self.line("} else {".into());
+            let m = self.new_mask(true);
+            self.mfacts[m as usize] = MaskFacts::none();
+            self.mdef[m as usize] = MDef::And(MRef::None, MRef::None);
+            self.line(format!("lm{m} = false;"));
+            self.line("scc = 0u;".into());
+            self.set_mask(d, m);
+        } else if let Some(j) = else_end {
             self.line("} else {".into());
             here_live = self.block(code, index, t, j)?.live(code[k].at)?;
         }
         let here = self.path();
         self.h44_else_end();
-        let next = else_end.unwrap_or(t);
+        let next = if execz_and.is_some() { t + 1 } else { else_end.unwrap_or(t) };
         match (then_live, here_live) {
             (true, true) => {
                 let (after_then, here) = self.h9_one_sided(code[k].at, after_then, here);
@@ -4219,7 +4311,7 @@ impl Tx {
                     self.body.insert_str(then_at, &text);
                 }
                 if !fix[1].is_empty() {
-                    if else_end.is_none() {
+                    if else_end.is_none() && execz_and.is_none() {
                         self.line("} else {".into());
                     }
                     for l in &fix[1] {
@@ -4502,6 +4594,12 @@ impl Tx {
         Ok(())
     }
 
+    fn can_propagate_loop_exit(&self, target: usize) -> bool {
+        self.discarding == 0 && self.allow.is_empty() && self.loops.last().is_some_and(|l| {
+            l.once.is_none() && target > l.latch && self.div_depth == l.div_at && self.guards.len() == l.guards_at
+        })
+    }
+
     fn jump_out(&mut self, t: usize, cond: Option<Cond>, i: &Instr) -> Result<(), Error> {
         self.h20_jump(t, &cond, i)?;
         let l = self.loops.last().unwrap();
@@ -4588,8 +4686,9 @@ impl Tx {
         if let Some(n) = out.normal.clone() {
             normal.push((format!("/*{}_latch*/", l.out), n));
         }
-        if exit > hi && !normal.is_empty() {
-            return err(format!("+{:#x}: a jump out of more than one loop is not written yet", b.at));
+        let outer_exit = exit > hi && !normal.is_empty() && !l.breaks.is_empty();
+        if outer_exit && (l.divergent || !self.can_propagate_loop_exit(exit)) {
+            return err(format!("+{:#x}: a jump past the loop region without a supported enclosing break", b.at));
         }
         if normal.is_empty() && l.breaks.is_empty() {
             return err(format!("+{:#x}: a loop with no way out", b.at));
@@ -4611,6 +4710,27 @@ impl Tx {
                 Some(j)
             }
         };
+        if outer_exit {
+            let paths: Vec<PathEnd> = l.breaks.iter().map(|(_, p)| p.clone()).collect();
+            let (_, fix, after) = self.join_n(&paths, None, None, u32::MAX)?;
+            for ((marker, _), f) in l.breaks.iter().zip(fix) {
+                let text: String = f.iter().map(|l| format!("    {l}\n")).collect();
+                self.body = self.body.replacen(&format!("    {marker}\n"), &text, 1);
+            }
+            self.line(format!("if ({} != 0u) {{", l.out));
+            self.depth += 1;
+            for a in after {
+                self.line(a);
+            }
+            self.jump_out(exit, None, b)?;
+            self.line("}".into());
+            self.depth -= 1;
+            self.set_path(&normal_state.unwrap());
+            for a in normal_after {
+                self.line(a);
+            }
+            return Ok(latch + 1);
+        }
         if l.breaks.is_empty() {
             self.set_path(&normal_state.unwrap());
             for a in normal_after {
@@ -5481,16 +5601,64 @@ impl Tx {
         Ok(())
     }
 
+    fn global_vector_root(&self, i: &Instr) -> Option<u8> {
+        if self.stage != Stage::Compute {
+            return None;
+        }
+        let (code, index, indirect) = self.h4.program()?;
+        if indirect {
+            return None;
+        }
+        let k = *index.get(&i.at)?;
+        let previous = |end: usize| (0..end).rev().take(8).find(|&n| !matches!(code[n].name, "S_NOP" | "S_WAITCNT"));
+        let hi = previous(k)?;
+        let lo = previous(hi)?;
+        if (lo + 1..=k).any(|n| self.branch_targets.contains(&n)) {
+            return None;
+        }
+        let (low, high) = (&code[lo], &code[hi]);
+        let v = i.bits(39, 32);
+        if v >= 255 {
+            return None;
+        }
+        let (a, off, _, dl) = self.vop_srcs(low);
+        let (b, zero, cin, dh) = self.vop_srcs(high);
+        if dl != v || dh != v + 1 {
+            return None;
+        }
+        match (low.name, low.format, high.name, high.format) {
+            ("V_MOV_B32", Format::Vop1, "V_MOV_B32", Format::Vop1) => {}
+            ("V_ADD_CO_U32", Format::Vop3b, "V_ADD_CO_CI_U32", Format::Vop3a | Format::Vop3b)
+                if low.bits(15, 15) == 0 && low.bits(14, 8) == 106
+                    && matches!(off, Operand::Vgpr(_))
+                    && matches!(zero, Operand::Int(0))
+                    && matches!(cin, Operand::VccLo)
+                    && high.bits(15, 15) == 0 => {}
+            _ => return None,
+        }
+        let (Operand::Sgpr(a), Operand::Sgpr(b)) = (a, b) else { return None };
+        if a >= 106 || b >= 106 {
+            return None;
+        }
+        match (&self.s[a as usize], &self.s[b as usize]) {
+            (S::User(lo), S::User(hi)) if lo.checked_add(1) == Some(*hi) => Some(*lo),
+            _ => None,
+        }
+    }
+
     fn global_mem(&mut self, i: &Instr) -> Result<(), Error> {
         if i.bits(12, 12) == 1 {
             return err(format!("{} with LDS is not written yet", i.name));
         }
         let saddr = i.bits(54, 48);
-        if saddr >= 106 {
-            return err(format!("{} with SADDR {saddr} (no SGPR base) is not written yet", i.name));
+        let vector_root = if saddr == 125 && i.name.contains("_DWORD") { self.global_vector_root(i) } else { None };
+        if saddr >= 106 && vector_root.is_none() {
+            return err(format!("{} with SADDR {saddr} (no proven buffer address) is not written yet", i.name));
         }
         let store = i.name.starts_with("GLOBAL_STORE_");
-        let (r, extra_off) = match self.s[saddr as usize].clone() {
+        let (r, extra_off) = if let Some(user) = vector_root {
+            (self.res(Resource::RootBuffer { user }), 0u32)
+        } else { match self.s[saddr as usize].clone() {
             S::User(k) if matches!(self.s[saddr as usize + 1], S::User(h) | S::UserOr { k: h, .. } if h == k + 1) => {
                 (self.res(Resource::RootBuffer { user: k }), 0u32)
             }
@@ -5510,7 +5678,7 @@ impl Tx {
                 }
             }
             other => return err(format!("{} with s{saddr} holding {other:?} is not written yet", i.name)),
-        };
+        } };
         if store {
             let rw = match self.resources[r].clone() {
                 Resource::TableBuffer { user, offset, index } | Resource::TableRwBuffer { user, offset, index } => Resource::TableRwBuffer { user, offset, index },
@@ -5519,18 +5687,34 @@ impl Tx {
             };
             self.resources[r] = rw;
         }
-        let vaddr = self.vgpr(i.bits(39, 32));
+        let v = i.bits(39, 32);
+        let vaddr = self.vgpr(v);
         let inst_off = ((i.bits(11, 0) << 20) as i32) >> 20;
-        let total_off = (extra_off as i64) + (inst_off as i64);
-        let addr_expr = if total_off == 0 {
-            vaddr
-        } else if total_off > 0 {
-            format!("({vaddr} + {}u)", total_off as u32)
-        } else {
-            format!("({vaddr} - {}u)", (-total_off) as u32)
-        };
         let a = format!("g{}", i.at);
-        self.line(format!("uint {a} = {};", at_view(r, addr_expr)));
+        let valid = vector_root.map(|user| {
+            let hi = user + 1;
+            let source_hi = self.vgpr(v + 1);
+            self.user_dwords = self.user_dwords.max(u32::from(user) + 2);
+            let imm = if inst_off < 0 { format!("- uint64_t({}u)", -inst_off) } else { format!("+ uint64_t({inst_off}u)") };
+            self.line(format!("uint64_t {a}va = ((uint64_t({source_hi}) << 32) | uint64_t({vaddr})) {imm};"));
+            self.line(format!("uint64_t {a}base = (uint64_t(bb_user({hi}) & 65535u) << 32) | uint64_t(bb_user({user}));"));
+            self.line(format!("uint64_t {a}delta = {a}va - {a}base;"));
+            self.line(format!("uint {a}bytes; r{r}.GetDimensions({a}bytes);"));
+            let count = match i.name.as_bytes().last() { Some(b'2') => 8, Some(b'3') => 12, Some(b'4') => 16, _ => 4 };
+            self.line(format!("uint {a} = {};", at_view(r, format!("uint({a}delta)"))));
+            format!("{a}delta <= uint64_t(0xFFFFFFE0u) && ({a} & 3u) == 0u && uint64_t({a}) + {count}u <= uint64_t({a}bytes)")
+        });
+        if valid.is_none() {
+            let total_off = i64::from(extra_off) + i64::from(inst_off);
+            let addr_expr = if total_off == 0 {
+                vaddr
+            } else if total_off > 0 {
+                format!("({vaddr} + {}u)", total_off as u32)
+            } else {
+                format!("({vaddr} - {}u)", (-total_off) as u32)
+            };
+            self.line(format!("uint {a} = {};", at_view(r, addr_expr)));
+        }
         if store {
             let n = match i.name {
                 "GLOBAL_STORE_DWORD" => 1,
@@ -5545,7 +5729,11 @@ impl Tx {
                 1 => format!("r{r}.Store({a}, {});", vals[0]),
                 k => format!("r{r}.Store{k}({a}, uint{k}({}));", vals.join(", ")),
             };
-            self.line(call);
+            if let Some(valid) = valid {
+                self.line(format!("if ({valid}) {{ {call} }}"));
+            } else {
+                self.line(call);
+            }
         } else {
             let vdst = i.bits(63, 56);
             match i.name {
@@ -5558,13 +5746,21 @@ impl Tx {
                     };
                     if n == 1 {
                         let v = self.vgpr(vdst);
-                        self.line(format!("{v} = r{r}.Load({a});"));
+                        if let Some(valid) = &valid {
+                            self.line(format!("{v} = 0u; if ({valid}) {{ {v} = r{r}.Load({a}); }}"));
+                        } else {
+                            self.line(format!("{v} = r{r}.Load({a});"));
+                        }
                         if let Some(u) = self.uniform.get_mut(vdst as usize) {
                             *u = false;
                         }
                     } else {
                         let t = format!("gl{}", i.at);
-                        self.line(format!("uint{n} {t} = r{r}.Load{n}({a});"));
+                        if let Some(valid) = &valid {
+                            self.line(format!("uint{n} {t} = 0u; if ({valid}) {{ {t} = r{r}.Load{n}({a}); }}"));
+                        } else {
+                            self.line(format!("uint{n} {t} = r{r}.Load{n}({a});"));
+                        }
                         for k in 0..n {
                             let v = self.vgpr(vdst + k);
                             self.line(format!("{v} = {t}.{};", ['x', 'y', 'z', 'w'][k as usize]));
@@ -5740,8 +5936,11 @@ impl Tx {
             None => (false, i.name.strip_prefix("IMAGE_SAMPLE").unwrap_or("?")),
         };
         let (suffix, g16) = suffix.strip_suffix("_G16").map(|s| (s, true)).unwrap_or((suffix, false));
-        if !matches!((gather, suffix), (false, "" | "_LZ" | "_L" | "_B" | "_C" | "_C_LZ" | "_D" | "_D_CL") | (true, "_LZ" | "_LZ_O")) {
+        if !matches!((gather, suffix), (false, "" | "_LZ" | "_L" | "_B" | "_C" | "_C_LZ" | "_D" | "_D_CL") | (true, "_L" | "_L_O" | "_LZ" | "_LZ_O")) {
             return err(format!("{} is not written yet", i.name));
+        }
+        if gather && matches!(suffix, "_L" | "_L_O") {
+            return self.image_gather_explicit_lod(i, g16, suffix.ends_with("_O"));
         }
         let offs = suffix.ends_with("_O");
         if offs && (i.bits(62, 62) == 1 || i.bits(5, 3) != 1) {
@@ -5875,6 +6074,71 @@ impl Tx {
         Ok(())
     }
 
+    fn image_gather_explicit_lod(&mut self, i: &Instr, g16: bool, offs: bool) -> Result<(), Error> {
+        if self.stage != Stage::Compute || i.bits(5, 3) != 1 || g16 || i.bits(12, 12) != 0 || i.bits(17, 16) != 0 || i.bits(63, 62) != 0 {
+            return err(format!("{} only supports normalized 2D compute gathers without A16, D16, TFE or LWE", i.name));
+        }
+        let dmask = i.bits(11, 8);
+        if dmask.count_ones() != 1 {
+            return err(format!("{} with DMASK {dmask:#x} (one component expected)", i.name));
+        }
+        let ssamp = (i.bits(57, 53) * 4) as usize;
+        let [S::Const(0x1b6), S::Const(bounds), S::Const(0x1850_0000), S::Const(0)] = self.s[ssamp..ssamp + 4] else {
+            return err(format!("{} requires a static unbiased normalized transparent-border sampler with linear mip filtering", i.name));
+        };
+        let (min_lod, max_lod) = (bounds & 0xfff, (bounds >> 12) & 0xfff);
+        if bounds >> 24 != 0 || min_lod > max_lod {
+            return err(format!("{} has unverified sampler LOD bounds or performance flags", i.name));
+        }
+        let srsrc = (i.bits(52, 48) * 4) as usize;
+        let S::Desc { table, offset, i: part, index } = self.s[srsrc].clone() else {
+            return err(format!("{} requires a tracked texture table descriptor", i.name));
+        };
+        let S::Table(user) = *table else {
+            return err(format!("{} requires a tracked texture table descriptor", i.name));
+        };
+        if is_run(&index) {
+            return err(format!("{} requires a CPU-resolvable texture table index", i.name));
+        }
+        let t = self.res(Resource::TableTextureGather { user, offset: offset + 4 * part as u32, index });
+        let at = i.at;
+        let vaddr = i.bits(39, 32);
+        let x = self.vgpr(addr_reg(i, vaddr, offs as u32));
+        let y = self.vgpr(addr_reg(i, vaddr, offs as u32 + 1));
+        let lod = self.vgpr(addr_reg(i, vaddr, offs as u32 + 2));
+        let offset = if offs {
+            let w = self.vgpr(addr_reg(i, vaddr, 0));
+            format!("int2(int({w} << 26u) >> 26u, int({w} << 18u) >> 26u)")
+        } else {
+            "int2(0, 0)".into()
+        };
+        let prefix = format!("g{at}");
+        let min = format!("bb_strides[{}][{}] & 4095u", t / 4, t % 4);
+        self.line(format!("float4 {prefix}out = 0.0f;"));
+        self.line(format!("uint2 {prefix}size; uint {prefix}mips; r{t}.GetDimensions(0u, {prefix}size.x, {prefix}size.y, {prefix}mips);"));
+        self.line(format!("float2 {prefix}uv = float2(asfloat({x}), asfloat({y}));"));
+        self.line(format!("if ({prefix}mips != 0u && all(isfinite({prefix}uv))) {{"));
+        self.line(format!("precise float {prefix}q8 = max(clamp(asfloat({lod}), {min_lod}.0f / 256.0f, {max_lod}.0f / 256.0f) * 256.0f, float({min}));"));
+        self.line(format!("uint {prefix}whole = uint({prefix}q8);"));
+        self.line(format!("uint {prefix}level = min(({prefix}whole + ({prefix}q8 - float({prefix}whole) >= 0.5f ? 1u : 0u) + 128u) >> 8u, {prefix}mips - 1u);"));
+        self.line(format!("r{t}.GetDimensions({prefix}level, {prefix}size.x, {prefix}size.y, {prefix}mips);"));
+        self.line(format!("precise float2 {prefix}coord = {prefix}uv * float2({prefix}size) - 0.5f;"));
+        self.line(format!("int2 {prefix}base = (int2(round(clamp({prefix}coord, -34.0f, float2({prefix}size) + 34.0f) * 256.0f)) >> 8) + {offset};"));
+        let ch = ['x', 'y', 'z', 'w'][dmask.trailing_zeros() as usize];
+        for (k, (dx, dy)) in [(0, 1), (1, 1), (1, 0), (0, 0)].into_iter().enumerate() {
+            let c = ['x', 'y', 'z', 'w'][k];
+            self.line(format!("int2 {prefix}tap{c} = {prefix}base + int2({dx}, {dy});"));
+            self.line(format!("if (all(uint2({prefix}tap{c}) < {prefix}size)) {prefix}out.{c} = r{t}.Load(int3({prefix}tap{c}, int({prefix}level))).{ch};"));
+        }
+        self.line("}".into());
+        let vdata = i.bits(47, 40);
+        for (k, c) in ['x', 'y', 'z', 'w'].into_iter().enumerate() {
+            let v = self.vgpr(vdata + k as u32);
+            self.line(format!("{v} = asuint({prefix}out.{c});"));
+        }
+        Ok(())
+    }
+
     fn table_texture(&mut self, base: u32, dim: u32, d16: bool) -> Result<usize, Error> {
         match self.s[base as usize].clone() {
             S::Desc { table, offset, i, index } => match *table {
@@ -5940,7 +6204,7 @@ const C_OPS: &[&str] = &[
     "V_MAD_F32", "V_MAC_F32", "V_MADAK_F32", "V_PACK_B32_F16", "S_BARRIER", "V_BFM_B32", "V_FFBL_B32", "V_FFBH_U32", "V_FFBH_I32", "V_CUBEID_F32", "V_CUBESC_F32", "V_CUBETC_F32", "V_CUBEMA_F32", "V_LDEXP_F32",
     "V_ADD_F16", "V_SUB_F16", "V_SUBREV_F16", "V_MUL_F16", "V_MAX_F16", "V_MIN_F16", "V_RCP_F16", "V_PK_MUL_F16", "V_PK_ADD_F16", "V_PK_MAX_F16", "V_PK_MIN_F16",
     "S_SETREG_IMM32_B32", "S_LSHL_B64", "S_LSHR_B64", "S_ASHR_I64", "S_BCNT1_I32_B64", "S_FF1_I32_B64", "S_FLBIT_I32_B64",
-    "V_BCNT_U32_B32", "S_BITSET0_B32", "IMAGE_LOAD_MIP", "V_XAD_U32", "V_ALIGNBIT_B32", "V_ALIGNBYTE_B32", "S_CMOVK_I32", "S_ABSDIFF_I32",
+    "V_BCNT_U32_B32", "S_BITSET0_B32", "IMAGE_LOAD_MIP", "V_XAD_U32", "V_ALIGNBIT_B32", "V_ALIGNBYTE_B32", "V_PERM_B32", "S_CMOVK_I32", "S_ABSDIFF_I32",
 ];
 
 impl Tx {
@@ -6073,6 +6337,22 @@ impl Tx {
             n if n.starts_with("BUFFER_ATOMIC_") => self.buffer_atomic(i)?,
             n if n.starts_with("IMAGE_ATOMIC_") => self.image_atomic(i)?,
             "IMAGE_LOAD_MIP" => self.image_load_store(i)?,
+            "V_PERM_B32" => {
+                if i.format != Format::Vop3a || i.bits(15, 8) != 0 || i.bits(63, 59) != 0 {
+                    return err("V_PERM_B32 with nonzero modifiers is not written yet".into());
+                }
+                let (a, b, c, d) = self.vop_srcs(i);
+                let (x, y, z) = (self.u(a)?, self.u(b)?, self.u(c)?);
+                let v = self.vgpr(d);
+                let at = i.at;
+                self.line(format!("uint bp{at} = 0u;"));
+                self.line(format!("[unroll] for (uint bi{at} = 0u; bi{at} < 32u; bi{at} += 8u) {{"));
+                self.line(format!("uint bs{at} = ({z} >> bi{at}) & 255u;"));
+                self.line(format!("uint bb{at} = bs{at} < 8u ? ((bs{at} < 4u ? {y} : {x}) >> ((bs{at} & 3u) * 8u)) & 255u : (bs{at} < 12u ? (((bs{at} < 10u ? {y} : {x}) >> (15u + (bs{at} & 1u) * 16u)) & 1u) * 255u : (bs{at} == 12u ? 0u : 255u));"));
+                self.line(format!("bp{at} |= bb{at} << bi{at};"));
+                self.line("}".into());
+                self.line(format!("{v} = bp{at};"));
+            }
             "V_XAD_U32" | "V_ALIGNBIT_B32" | "V_ALIGNBYTE_B32" => {
                 let (a, b, c, d) = self.vop_srcs(i);
                 if i.bits(14, 11) != 0 {
@@ -6943,6 +7223,75 @@ fn buffer_format(f: u32) -> Option<(u32, u32, Num)> {
     })
 }
 
+#[cfg(test)]
+mod explicit_gather_tests {
+    use super::{Resource, translate_compute_wave};
+
+    const INPUT: [u32; 13] = [
+        0xbe8a0304, 0xbe8b0380, 0xf40c0805, 0xfa000040,
+        0xb01c01b6, 0x921d9682, 0xbe9e04ff, 0x18500000,
+        0xf1100108, 0x00e80413, 0xf150010a, 0x00e80801, 0x00151413,
+    ];
+
+    fn run(input: &[u32]) -> Result<super::Translation, String> {
+        let bytes = input.iter().copied().chain([0xbf810000]).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let ins = crate::decode::decode(&bytes).unwrap();
+        translate_compute_wave(&ins, 0x90, [64, 1, 1], false, false).map_err(|e| e.0)
+    }
+
+    #[test]
+    fn exact_encoded_gather_reads_the_explicit_mip_and_signed_offsets() {
+        let t = run(&INPUT).unwrap();
+        assert_eq!(t.resources, [Resource::TableTextureGather { user: 0, offset: 64, index: None }]);
+        let h = t.hlsl(0);
+        assert!(h.contains("g32uv = float2(asfloat(v19), asfloat(v20))"), "{h}");
+        assert!(h.contains("clamp(asfloat(v21), 0.0f / 256.0f, 3072.0f / 256.0f) * 256.0f, float(bb_strides[0][0] & 4095u))"), "{h}");
+        assert!(h.contains("g32q8 - float(g32whole) >= 0.5f ? 1u : 0u) + 128u) >> 8u"), "{h}");
+        assert!(h.contains("r0.GetDimensions(g32level") && h.contains("g40base = (int2(round(clamp(g40coord, -34.0f, float2(g40size) + 34.0f) * 256.0f)) >> 8) + int2(int(v1 << 26u) >> 26u, int(v1 << 18u) >> 26u);"), "{h}");
+        for (c, x, y) in [('x', 0, 1), ('y', 1, 1), ('z', 1, 0), ('w', 0, 0)] {
+            assert!(h.contains(&format!("g40tap{c} = g40base + int2({x}, {y})")), "{h}");
+            assert!(h.contains(&format!("g40out.{c} = r0.Load(int3(g40tap{c}, int(g40level))).x;")), "{h}");
+        }
+        assert!(!h.contains(".Gather") && !h.contains(".SampleLevel"), "{h}");
+    }
+
+    #[test]
+    fn nearest_even_subtexel_and_round_up_mip_boundaries_are_distinct() {
+        let footprint_base = |x: f32| ((x * 256.0).round_ties_even() as i32) >> 8;
+        let lo = -1.0f32 / 512.0;
+        assert_eq!(footprint_base(f32::from_bits(lo.to_bits() + 1)), -1);
+        assert_eq!(footprint_base(lo), 0);
+        assert_eq!(footprint_base(-0.00000006), 0);
+        assert_eq!(footprint_base(1.0 - 1.0 / 512.0), 1);
+
+        let nearest_lod = |x: f32, texture_min_q8: u32, mip_count: u32| {
+            let q8 = (x.clamp(0.0, 12.0) * 256.0).max(texture_min_q8 as f32);
+            let whole = q8 as u32;
+            ((whole + u32::from(q8 - whole as f32 >= 0.5) + 128) >> 8).min(mip_count - 1)
+        };
+        let tie = 127.5f32 / 256.0;
+        assert_eq!(nearest_lod(f32::from_bits(tie.to_bits() - 1), 0, 8), 0);
+        assert_eq!(nearest_lod(tie, 0, 8), 1);
+        assert_eq!(nearest_lod(0.499, 0, 8), 1);
+        assert_eq!(nearest_lod(2.5, 0, 8), 3);
+        assert_eq!(nearest_lod(0.0, 3 * 256 + 128, 8), 4);
+        assert_eq!(nearest_lod(99.0, 0, 6), 5);
+    }
+
+    #[test]
+    fn unknown_sampler_non_normalized_and_ambiguous_component_are_refused() {
+        let mut words = INPUT;
+        words[4] = 0xbe9c0304;
+        assert!(run(&words).err().unwrap().contains("requires a static unbiased normalized transparent-border sampler"));
+        words = INPUT;
+        words[8] |= 1 << 12;
+        assert!(run(&words).err().unwrap().contains("only supports normalized 2D compute gathers"));
+        words = INPUT;
+        words[8] |= 2 << 8;
+        assert!(run(&words).err().unwrap().contains("one component expected"));
+    }
+}
+
 fn addr_reg(i: &Instr, vaddr: u32, k: u32) -> u32 {
     if i.bits(2, 1) == 0 || k == 0 {
         return vaddr + k;
@@ -7360,6 +7709,7 @@ fn new_tx(stage: Stage, s: Vec<S>, uniform: Vec<bool>, user_base: u8) -> Tx {
         wave_branches: false,
         h4: Default::default(),
         h46_stores: Vec::new(),
+        device_store_fence: false,
         wrap_at: 0,
         h6: h6::mode(),
         h9: h9::H9::new(),
@@ -7454,7 +7804,7 @@ fn scc_live_set(code: &[Instr], index: &At) -> std::collections::HashSet<usize> 
             || i.name.contains("_WREXEC_")
             || matches!(
                 i.name,
-                "S_AND_B32" | "S_OR_B32" | "S_XOR_B32" | "S_ANDN2_B32" | "S_ORN2_B32" | "S_NAND_B32" | "S_NOR_B32" | "S_XNOR_B32" | "S_LSHL_B32" | "S_LSHR_B32" | "S_ASHR_I32" | "S_BFE_U32" | "S_BFE_I32" | "S_ADD_U32" | "S_SUB_U32" | "S_ADD_I32" | "S_SUB_I32" | "S_MIN_U32" | "S_MAX_U32" | "S_MIN_I32" | "S_MAX_I32" | "S_LSHL1_ADD_U32" | "S_LSHL2_ADD_U32" | "S_LSHL3_ADD_U32" | "S_LSHL4_ADD_U32" | "S_NOT_B32" | "S_BCNT1_I32_B32" | "S_ABS_I32" | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64" | "S_NOR_B64" | "S_XNOR_B64" | "S_NOT_B64"
+                "S_AND_B32" | "S_OR_B32" | "S_XOR_B32" | "S_ANDN2_B32" | "S_ORN2_B32" | "S_NAND_B32" | "S_NOR_B32" | "S_XNOR_B32" | "S_LSHL_B32" | "S_LSHR_B32" | "S_ASHR_I32" | "S_BFE_U32" | "S_BFE_I32" | "S_ADD_U32" | "S_SUB_U32" | "S_ADDC_U32" | "S_SUBB_U32" | "S_ADD_I32" | "S_SUB_I32" | "S_MIN_U32" | "S_MAX_U32" | "S_MIN_I32" | "S_MAX_I32" | "S_LSHL1_ADD_U32" | "S_LSHL2_ADD_U32" | "S_LSHL3_ADD_U32" | "S_LSHL4_ADD_U32" | "S_NOT_B32" | "S_BCNT1_I32_B32" | "S_ABS_I32" | "S_AND_B64" | "S_OR_B64" | "S_XOR_B64" | "S_ANDN2_B64" | "S_ORN2_B64" | "S_NAND_B64" | "S_NOR_B64" | "S_XNOR_B64" | "S_NOT_B64"
             )
     };
     let keeps = |i: &Instr| -> bool {
@@ -7516,25 +7866,27 @@ fn emit(tx: Tx) -> Translation {
         if r.is_dynamic() {
             continue;
         }
+        let coherent = if tx.device_store_fence && r.is_uav() { "globallycoherent " } else { "" };
         let _ = match r {
             Resource::TableWords { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}]; // bb_words: a descriptor's console dwords"),
             Resource::RootAccelStruct { .. } | Resource::TableAccelStruct { .. } => writeln!(decl, "    RaytracingAccelerationStructure r{k} = ResourceDescriptorHeap[{idx}]; // bb_as: the PC structure for the console TLAS (h59.rs)"),
-            Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::RootRwBuffer { .. } => writeln!(decl, "    RWByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
+            Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::RootRwBuffer { .. } => writeln!(decl, "    {coherent}RWByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableTyped { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableBuffer { .. } | Resource::VertexBuffer { .. } | Resource::RootBuffer { .. } => writeln!(decl, "    ByteAddressBuffer r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::TableTexture { dim, .. } => {
                 let shape = match dim { 0 => "1D", 2 => "3D", 3 => "CubeArray", 4 => "1DArray", 5 => "2DArray", _ => "2D" };
                 writeln!(decl, "    Texture{shape}<float4> r{k} = ResourceDescriptorHeap[{idx}];")
             }
+            Resource::TableTextureGather { .. } => writeln!(decl, "    Texture2D<float4> r{k} = ResourceDescriptorHeap[{idx}];"),
             Resource::StaticSampler(_) | Resource::TableSampler { .. } => writeln!(decl, "    SamplerState r{k} = SamplerDescriptorHeap[{idx}];"),
             Resource::StaticSamplerCmp(_) | Resource::TableSamplerCmp { .. } => writeln!(decl, "    SamplerComparisonState r{k} = SamplerDescriptorHeap[{idx}];"),
             Resource::TableImage { dim, uav, .. } => {
                 let shape = match dim { 0 => "1D", 1 => "2D", 2 => "3D", 3 => "Cube", 4 => "1DArray", _ => "2DArray" };
-                writeln!(decl, "    {}Texture{shape}<float4> r{k} = ResourceDescriptorHeap[{idx}];", if *uav { "RW" } else { "" })
+                writeln!(decl, "    {coherent}{}Texture{shape}<float4> r{k} = ResourceDescriptorHeap[{idx}];", if *uav { "RW" } else { "" })
             }
             Resource::TableImageAtomic { dim, wide, .. } => {
                 let shape = match dim { 0 => "1D", 1 => "2D", 2 => "3D", 4 => "1DArray", _ => "2DArray" };
-                writeln!(decl, "    RWTexture{shape}<{}> r{k} = ResourceDescriptorHeap[{idx}];", if *wide { "uint64_t" } else { "uint" })
+                writeln!(decl, "    {coherent}RWTexture{shape}<{}> r{k} = ResourceDescriptorHeap[{idx}];", if *wide { "uint64_t" } else { "uint" })
             }
         };
     }
@@ -7600,6 +7952,7 @@ fn emit(tx: Tx) -> Translation {
         word_reads: tx.word_reads,
         runs: tx.runs.len() as u32,
         wave_lanes: tx.wave_lanes,
+        device_store_fence: tx.device_store_fence,
     }
 }
 
@@ -7609,6 +7962,7 @@ fn hlsl_type(r: &Resource) -> String {
         Resource::TableRwBuffer { .. } | Resource::TableRwTyped { .. } | Resource::RootRwBuffer { .. } => "RWByteAddressBuffer".into(),
         Resource::TableTyped { .. } | Resource::TableBuffer { .. } | Resource::VertexBuffer { .. } | Resource::RootBuffer { .. } | Resource::TableWords { .. } => "ByteAddressBuffer".into(),
         Resource::TableTexture { dim, .. } => format!("Texture{}<float4>", if *dim == 3 { "CubeArray" } else { tex(*dim) }),
+        Resource::TableTextureGather { .. } => "Texture2D<float4>".into(),
         Resource::StaticSampler(_) | Resource::TableSampler { .. } => "SamplerState".into(),
         Resource::StaticSamplerCmp(_) | Resource::TableSamplerCmp { .. } => "SamplerComparisonState".into(),
         Resource::TableImage { dim, uav, .. } => format!("{}Texture{}<float4>", if *uav { "RW" } else { "" }, tex(*dim)),
@@ -7672,7 +8026,12 @@ impl Translation {
             let (heap, t) = if r.is_sampler() { ("SamplerDescriptorHeap", 1) } else { ("ResourceDescriptorHeap", 0) };
             let none = format!("bb_index[{}][{}]", k / 4, k % 4);
             let _ = writeln!(h, "uint bb_rs{k}() {{ uint a = bb_dyn{n} + {off}u; return bb_slot(a, bb_dynh{n} + (a < bb_dyn{n} ? 1u : 0u), {t}u, {none}); }}");
-            let _ = writeln!(h, "{} bb_rf{k}() {{ return {heap}[NonUniformResourceIndex(bb_rs{k}())]; }}", hlsl_type(r));
+            let resource_type = hlsl_type(r);
+            if self.device_store_fence && r.is_uav() {
+                let _ = writeln!(h, "{resource_type} bb_rf{k}() {{ globallycoherent {resource_type} resource = {heap}[NonUniformResourceIndex(bb_rs{k}())]; return resource; }}");
+            } else {
+                let _ = writeln!(h, "{resource_type} bb_rf{k}() {{ return {heap}[NonUniformResourceIndex(bb_rs{k}())]; }}");
+            }
             let _ = writeln!(h, "#define r{k} bb_rf{k}()");
             if matches!(r, Resource::TableBuffer { .. } | Resource::TableRwBuffer { .. } | Resource::TableTyped { .. } | Resource::TableRwTyped { .. }) {
                 let _ = writeln!(buf_cases, "    case {k}u: return bb_meta(bb_rs{k}());");
@@ -8127,6 +8486,42 @@ mod cf_tests {
     }
 
     #[test]
+    fn scalar_addc_consumes_and_replaces_scc_before_destination_write() {
+        let w = [
+            0x80048104,
+            0x82050605,
+            0x82058005,
+            0x85078081,
+            0x7e000205,
+            0x7e020207,
+            0xbf810000,
+        ];
+        let h = run(&w, true).unwrap();
+        let body = h.split("void main(").nth(1).unwrap();
+        let lines = [
+            "scc = (t0 < bb_user(0)) ? 1u : 0u;",
+            "uint sc4a = bb_user(1);",
+            "uint sc4b = bb_user(2);",
+            "uint sc4sum = sc4a + sc4b;",
+            "uint sc4 = sc4sum + scc;",
+            "scc = (sc4sum < sc4a || sc4 < sc4sum) ? 1u : 0u;",
+            "s5 = sc4;",
+            "uint sc8a = s5;",
+            "uint sc8b = 0u;",
+            "uint sc8sum = sc8a + sc8b;",
+            "uint sc8 = sc8sum + scc;",
+            "scc = (sc8sum < sc8a || sc8 < sc8sum) ? 1u : 0u;",
+            "s5 = sc8;",
+            "scc != 0u ? 1u : 0u",
+        ];
+        let mut tail = body;
+        for line in lines {
+            tail = tail.split_once(line).unwrap_or_else(|| panic!("missing {line}: {body}")).1;
+        }
+        compiles("scalar_addc", &h);
+    }
+
+    #[test]
     fn divergent_loop_with_exec_carried_in_a_register() {
         let w = [
             0xbe9a047e,
@@ -8234,6 +8629,76 @@ mod cf_tests {
         ];
         let h = run(&w, false).unwrap();
         compiles("uniform_test_else", &h);
+    }
+
+    #[test]
+    fn byte_permute_keeps_operand_order_and_all_selector_classes() {
+        let w = [
+            0x7e0202ff, 0x06f48281, 0x7e0402ff, 0x8e7c6503,
+            0xd7440003, 0x04020501, 0xbf810000,
+        ];
+        let h = run(&w, true).unwrap();
+        assert!(h.contains("bs16 < 4u ? v2 : v1"), "{h}");
+        assert!(h.contains("bs16 < 10u ? v2 : v1") && h.contains("15u + (bs16 & 1u) * 16u"), "{h}");
+        assert!(h.contains("bs16 == 12u ? 0u : 255u") && h.contains("v3 = bp16;"), "{h}");
+        let mut bad = w;
+        bad[4] |= 1 << 15;
+        assert!(run(&bad, true).unwrap_err().contains("nonzero modifiers"));
+        compiles("byte_permute", &h);
+    }
+
+    #[test]
+    fn wave64_scc_copy_changes_vcc_lo_without_clobbering_hi() {
+        let w = [
+            0xbeeb0385, 0xbf000504, 0xbeea03fd, 0xbf01806a,
+            0x7e0002fd, 0x7e02026b, 0xbf810000,
+        ];
+        let h = run(&w, false).unwrap();
+        assert!(h.contains("s106 = scc;") && h.contains("int(s106)") && h.contains("v1 = 5u;"), "{h}");
+        compiles("wave64_vcc_lo_scc", &h);
+    }
+
+    #[test]
+    fn wave64_scc_copy_changes_vcc_hi_without_clobbering_lo() {
+        let w = [
+            0xbeea0385, 0xbf000504, 0xbeeb03fd, 0xbf01806b,
+            0x7e00026a, 0x7e02026b, 0xbf810000,
+        ];
+        let h = run(&w, false).unwrap();
+        assert!(h.contains("s107 = scc;") && h.contains("int(s107)") && h.contains("v0 = 5u;"), "{h}");
+        compiles("wave64_vcc_hi_scc", &h);
+    }
+
+    #[test]
+    fn inner_loop_exit_breaks_outer_without_executing_either_tail() {
+        let w = [
+            0xbe880380, 0x80088108, 0xbe890380, 0x80098109,
+            0xbf000408, 0xbf850006, 0xbf000509, 0xbf84fffb,
+            0x7e000209, 0xbf000608, 0xbf84fff6, 0x7e020208,
+            0x7e040209, 0xbf810000,
+        ];
+        let h = run(&w, true).unwrap();
+        let outward = h.find("if (bb_out7_").expect(&h);
+        let rest = &h[outward..];
+        assert!(rest.starts_with("if (bb_out7_") && rest.contains(" != 0u) {"), "{h}");
+        let propagated_break = rest.find("break;").unwrap();
+        let inner_tail = rest.find("v0 = ").unwrap();
+        let outer_normal = rest.find("v1 = ").unwrap();
+        let common = rest.find("v2 = ").unwrap();
+        assert!(propagated_break < inner_tail && inner_tail < outer_normal && outer_normal < common, "{h}");
+        compiles("nested_outward_break", &h);
+    }
+
+    #[test]
+    fn uniform_then_jump_can_rejoin_after_the_inferred_else_tail() {
+        let w = [
+            0xbf000504, 0xbf850003, 0x7e000281, 0xbf820004,
+            0xbf820002, 0x7e000282, 0x7e020283, 0x7e040284,
+            0x7e060285, 0xbf810000,
+        ];
+        let h = run(&w, true).unwrap();
+        assert!(h.contains("if (scc == 0u) {\n    v0 = 1u;\n    } else {\n    v0 = 2u;\n    v1 = 3u;\n    v2 = 4u;\n    }\n    v3 = 5u;"), "{h}");
+        compiles("else_tail_then_join", &h);
     }
 
     #[test]
@@ -8568,6 +9033,74 @@ mod h1_tests {
         std::fs::write(&file, hlsl).unwrap();
         let out = std::process::Command::new(dxc).args(["-nologo", "-T", "cs_6_6", "-E", "main", "-HV", "2021"]).arg(&file).arg("-Fo").arg(file.with_extension("dxil")).output().unwrap();
         assert!(out.status.success(), "{name}: {}\n{hlsl}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn execz_join_masks_only_the_taken_zero_wave_edge() {
+        let words = [0x7daa_0080u32, 0xbf88_0002, 0xd4c5_0046, 0x0202_0080, 0x8796_467e, 0x87fe_167e, 0xbf81_0000];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        let t = super::compute_tx(&code, 0, [64, 1, 1], false, false, true).unwrap();
+        let hlsl = t.hlsl(0);
+        let (live, empty) = hlsl.split_once("} else {").unwrap();
+        assert!(live.contains("&&") && live.contains("!= 0u"), "{hlsl}");
+        assert!(empty.contains(" = false;") && empty.contains("scc = 0u;"), "{hlsl}");
+        let mut edge = vec![0xbf84_0004u32];
+        edge.extend(words);
+        let bytes: Vec<_> = edge.into_iter().flat_map(u32::to_le_bytes).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        assert!(super::compute_tx(&code, 0, [64, 1, 1], false, false, true).is_err());
+    }
+
+    #[test]
+    fn execz_join_refuses_a_second_entry_into_the_live_body() {
+        let words = [0xbf84_0002u32, 0x7daa_0080, 0xbf88_0002, 0xd4c5_0046, 0x0202_0080, 0x8796_467e, 0x87fe_167e, 0xbf81_0000];
+        let mut tx = super::new_tx(super::Stage::Compute, vec![super::S::Unknown; 128], vec![true; 256], 4);
+        tx.wave_branches = true;
+        tx.ex_id = Some(tx.new_mask(false));
+        for (incoming, expected) in [(words[0], None), (0xbf84_0000, Some(22))] {
+            let code = code(&[&[incoming], &words[1..]].concat());
+            let index = code.iter().enumerate().map(|(n, i)| (i.at, n)).collect();
+            tx.h4.prepare(&code, &index);
+            assert_eq!(tx.execz_and_join(&code, &index, 2, 4, code.len()), expected);
+        }
+    }
+
+    #[test]
+    fn global_vector_root_load_keeps_the_native_address_and_view_bounds() {
+        let words = [0x7e04_0204u32, 0x7e06_0205, 0xdc30_8010, 0x047d_0002, 0xbf81_0000];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        let t = super::translate_compute_wave(&code, 6 << 1, [32, 1, 1], true, false).unwrap();
+        assert_eq!(t.resources, [super::Resource::RootBuffer { user: 0 }]);
+        let hlsl = t.hlsl(0);
+        assert!(hlsl.contains("uint64_t(v3) << 32") && hlsl.contains("+ uint64_t(16u)"), "{hlsl}");
+        assert!(hlsl.contains("g8delta = g8va - g8base") && hlsl.contains("GetDimensions(g8bytes)") && hlsl.contains("uint64_t(g8) + 4u <= uint64_t(g8bytes)"), "{hlsl}");
+    }
+
+    #[test]
+    fn global_vector_root_store_keeps_the_carry_and_negative_offset() {
+        let words = [0x7e08_0291u32, 0x7e0a_0297, 0x7e0c_029f, 0x7e0e_02aa, 0xd70f_6a02, 0x0202_0004, 0xd528_6a03, 0x01a9_0005, 0xdc78_8ff0, 0x007d_0402, 0xbf81_0000];
+        let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        let t = super::translate_compute_wave(&code, 6 << 1, [32, 1, 1], true, false).unwrap();
+        assert_eq!(t.resources, [super::Resource::RootRwBuffer { user: 0 }]);
+        let hlsl = t.hlsl(0);
+        assert!(hlsl.contains("uint64_t(v3) << 32") && hlsl.contains("- uint64_t(16u)"), "{hlsl}");
+        assert!(hlsl.contains("uint64_t(g32) + 16u <= uint64_t(g32bytes)") && hlsl.contains(".Store4(g32, uint4("), "{hlsl}");
+    }
+
+    #[test]
+    fn global_vector_root_refuses_a_mixed_or_branch_bypassed_address_pair() {
+        for words in [
+            vec![0x7e04_0204u32, 0x7e06_0206, 0xdc30_8010, 0x047d_0002, 0xbf81_0000],
+            vec![0xbf82_0001, 0x7e04_0204, 0x7e06_0205, 0xdc30_8010, 0x047d_0002, 0xbf81_0000],
+        ] {
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let code = crate::decode::decode(&bytes).unwrap();
+            let err = super::translate_compute_wave(&code, 8 << 1, [32, 1, 1], true, false).err().unwrap().0;
+            assert!(err.contains("SADDR 125 (no proven buffer address)"), "{err}");
+        }
     }
 
     #[test]

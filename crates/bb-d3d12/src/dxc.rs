@@ -31,7 +31,11 @@ fn cache_dir() -> Option<&'static std::path::PathBuf> {
         if std::env::var_os("BLACKBEBE_DXIL_CACHE").is_some_and(|v| v == "0") {
             return None;
         }
-        let d = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Blackbebe").join("dxil-cache");
+        let d = match std::env::var_os("BLACKBEBE_DXIL_CACHE_DIR") {
+            Some(path) if !path.is_empty() => std::path::PathBuf::from(path),
+            Some(_) => return None,
+            None => std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Blackbebe").join("dxil-cache"),
+        };
         std::fs::create_dir_all(&d).ok()?;
         Some(d)
     })
@@ -81,14 +85,9 @@ pub fn compile(source: &str, profile: &str) -> Result<Vec<u8>, String> {
     let id = compiler_id();
     let parts: [&[u8]; 3] = [id.as_bytes(), profile.as_bytes(), source.as_bytes()];
     let file = cache_dir().map(|d| d.join(format!("{:016x}{:016x}-{profile}.bin", hash(0xcbf2_9ce4_8422_2325, &parts), hash(0x6c62_272e_07bb_0142, &parts))));
-    if let Some(f) = &file {
-        if let Ok(bytes) = std::fs::read(f) {
-            let n = source.len();
-            if bytes.len() > 16 + n && &bytes[..8] == MAGIC && u64::from_le_bytes(bytes[8..16].try_into().unwrap()) == n as u64 && &bytes[16..16 + n] == source.as_bytes() {
-                HITS.fetch_add(1, Relaxed);
-                return Ok(bytes[16 + n..].to_vec());
-            }
-        }
+    if let Some(hit) = file.as_deref().and_then(|path| cache::read(path, source)) {
+        HITS.fetch_add(1, Relaxed);
+        return Ok(hit);
     }
     MISSES.fetch_add(1, Relaxed);
     let _t = crate::timing::timed(crate::timing::DXC);
@@ -147,7 +146,9 @@ fn pool() -> &'static Pool {
 
 fn run_job(job: Job) {
     let t = std::time::Instant::now();
-    let r = compile_now(&job.source, &job.profile);
+    let cached = job.file.as_deref().and_then(|path| cache::read(path, &job.source));
+    let reused = cached.is_some();
+    let r = cached.map_or_else(|| compile_now(&job.source, &job.profile), Ok);
     let took = t.elapsed();
     if took.as_secs_f64() > 1.0 {
         crate::warn(format_args!(
@@ -159,7 +160,7 @@ fn run_job(job: Job) {
             if r.is_ok() { "" } else { ", and failed" }
         ));
     }
-    let wrote_disk = match (&r, &job.file) {
+    let wrote_disk = reused || match (&r, &job.file) {
         (Ok(d), Some(f)) => cache::write(f, &job.source, d),
         _ => false,
     };
@@ -199,6 +200,10 @@ fn enqueue(job: Job) -> Result<(), String> {
 
 pub const PENDING: &str = "compiling (still running";
 
+fn joined_wait(wait: std::time::Duration, background: bool) -> std::time::Duration {
+    if background { wait } else { std::time::Duration::ZERO }
+}
+
 fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>) -> Result<Vec<u8>, String> {
     use std::collections::HashMap;
     use std::sync::{Arc, Condvar, Mutex};
@@ -223,7 +228,7 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
         let m = running.get_or_insert_with(HashMap::new);
         match m.get(&key) {
             Some(s) => {
-                wait = std::time::Duration::ZERO;
+                wait = joined_wait(wait, background);
                 s.clone()
             }
             None => {
@@ -329,6 +334,29 @@ mod tests {
         assert!(super::RUNNING.lock().unwrap().as_ref().unwrap().get(&key).is_some_and(|s| std::sync::Arc::ptr_eq(s, &current)));
         super::retire(key, &current);
         assert!(!super::RUNNING.lock().unwrap().as_ref().unwrap().contains_key(&key));
+    }
+
+    #[test]
+    fn only_background_callers_wait_for_in_flight_compiles() {
+        let wait = std::time::Duration::from_secs(300);
+        assert_eq!(super::joined_wait(wait, true), wait);
+        assert_eq!(super::joined_wait(wait, false), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn queued_job_reuses_an_exact_result_published_before_it_starts() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let file = std::env::temp_dir().join(format!("bb_dxc_queued_{stamp}.bin"));
+        let source = "this shader must not run through the compiler";
+        let result = b"DXBC fixture result";
+        let out: super::Slot = Default::default();
+        assert!(super::cache::write(&file, source, result));
+        super::run_job(super::Job { key: 0, source: source.into(), profile: "cs_6_6".into(), file: Some(file.clone()), out: out.clone() });
+        let value = out.0.lock().unwrap();
+        assert_eq!(value.as_ref().unwrap().as_ref().unwrap(), result);
+        assert!(super::cache::read(&file, "another source").is_none());
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

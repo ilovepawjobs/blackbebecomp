@@ -36,15 +36,24 @@ pub fn draw(pso: usize, dispatch: bool) {
 fn dump_used(pso: usize, kind: usize) {
     static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
     let Some(dir) = std::env::var_os("BLACKBEBE_DUMP_USED") else { return };
+    static HASHES: std::sync::OnceLock<Option<BTreeSet<u64>>> = std::sync::OnceLock::new();
+    let hashes = HASHES.get_or_init(|| std::env::var("BLACKBEBE_DUMP_USED_HASHES").ok().map(|value| {
+        value.split(',').filter_map(|s| u64::from_str_radix(s.trim(), 16).ok()).collect()
+    }));
+    let s = unsafe { crate::pso::state(pso as *const crate::object::Header) };
     let mut seen = SEEN.lock().unwrap();
     if seen.contains(&pso) {
         return;
+    }
+    if let Some(hashes) = hashes {
+        if seen.len() >= 32 || !s.shaders.iter().any(|(_, bytes)| hashes.contains(&crate::draw::code_hash(bytes))) {
+            return;
+        }
     }
     seen.push(pso);
     let n = seen.len() - 1;
     let dir = std::path::PathBuf::from(dir);
     let _ = std::fs::create_dir_all(&dir);
-    let s = unsafe { crate::pso::state(pso as *const crate::object::Header) };
     let mut names = Vec::new();
     for (stage, b) in &s.shaders {
         let f = format!("p{n:03}_{stage}.{}", if kind == 1 { "dxbc" } else { "isa" });

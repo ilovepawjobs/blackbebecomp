@@ -154,6 +154,43 @@ fn split(s: &State) {
     r.current = new_piece(s.desc.list_type, &a);
 }
 
+pub(crate) fn insert_selector_probe(s: &State, capture: std::sync::Arc<crate::draw::selector_probe::Probe>) {
+    let mut r = s.rec.lock().unwrap();
+    if r.console_allocator == 0 || !r.open_queries.is_empty() || r.barriers.has_open_transition() || r.barriers.error.is_some() {
+        crate::warn(format_args!("gather selector capture dropped on an indirect recording or open query/barrier"));
+        return;
+    }
+    if let Err(why) = insert_between_pieces(s.desc.list_type, &mut r, Op::SelectorProbe(capture)) {
+        crate::warn(format_args!("gather selector capture not inserted: {why}"));
+    }
+}
+
+pub(crate) fn insert_guest_readback(s: &State, work: std::sync::Arc<crate::query::GuestReadback>) -> Result<(), String> {
+    let mut r = s.rec.lock().unwrap();
+    if s.desc.list_type != 0 || !r.open_queries.is_empty() || r.barriers.has_open_transition() || r.barriers.error.is_some() {
+        return Err("guest readback requires a direct list with no open queries or split barriers".into());
+    }
+    insert_between_pieces(s.desc.list_type, &mut r, Op::GuestReadback(work))
+}
+
+fn insert_between_pieces(list_type: u32, r: &mut Recording, op: Op) -> Result<(), String> {
+    let prior = r.current.take().ok_or("no native list is recording")?;
+    if let Err(e) = close_piece(&prior) {
+        let why = format!("closing the current native piece: {e}");
+        r.barriers.error = Some(why.clone());
+        return Err(why);
+    }
+    let Some(next) = new_piece(list_type, &r.allocator) else {
+        let why = "cannot open the next native list after closing the current piece".to_owned();
+        r.barriers.error = Some(why.clone());
+        return Err(why);
+    };
+    r.push_piece(prior);
+    r.ops.push(op);
+    r.current = Some(next);
+    Ok(())
+}
+
 pub fn with_current<T>(s: &State, f: impl FnOnce(&ID3D12GraphicsCommandList) -> T) -> Option<T> {
     let r = s.rec.lock().unwrap();
     r.current.as_ref().map(f)
@@ -188,7 +225,11 @@ unsafe extern "system" fn close(this: *mut Header) -> HRESULT {
     S_OK
 }
 
-unsafe extern "system" fn reset(this: *mut Header, allocator: *mut Header, _initial: *mut Header) -> HRESULT {
+unsafe extern "system" fn reset(this: *mut Header, allocator: *mut Header, initial: *mut Header) -> HRESULT {
+    unsafe { reset_recording(this, allocator, initial, false) }
+}
+
+unsafe fn reset_recording(this: *mut Header, allocator: *mut Header, initial: *mut Header, minimal: bool) -> HRESULT {
     if allocator.is_null() {
         crate::warn(format_args!("command list Reset without an allocator: E_INVALIDARG"));
         return crate::E_INVALIDARG;
@@ -200,16 +241,30 @@ unsafe extern "system" fn reset(this: *mut Header, allocator: *mut Header, _init
         let _ = close_piece_with(&c, &mut open);
     }
     r.ops.clear();
+    r.refresh.clear();
     r.open_queries.clear();
     r.barriers = Default::default();
+    if !minimal {
+        r.draw = Default::default();
+    }
+    if !minimal || !initial.is_null() {
+        r.pso = initial as usize;
+    }
     r.current = new_piece(s.desc.list_type, &a);
     r.allocator = a;
     r.console_allocator = allocator as usize;
     if r.current.is_some() { S_OK } else { crate::E_FAIL }
 }
 
-unsafe extern "system" fn reset_x(this: *mut Header, allocator: *mut Header, initial: *mut Header, _flags: u32) -> HRESULT {
-    unsafe { reset(this, allocator, initial) }
+unsafe extern "system" fn reset_x(this: *mut Header, allocator: *mut Header, initial: *mut Header, flags: u32) -> HRESULT {
+    if flags & !1 != 0 { return crate::E_INVALIDARG; }
+    if flags & 1 != 0 {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            crate::warn(format_args!("ResetX MINIMAL_STATE: state inheritance from the preceding submitted list is not modeled"));
+        }
+    }
+    unsafe { reset_recording(this, allocator, initial, flags & 1 != 0) }
 }
 
 unsafe extern "system" fn sync_top(this: *mut Header, flags: u32, control: u32, address: u64, bytes: usize) {
@@ -480,8 +535,18 @@ unsafe extern "system" fn copy_buffer_region(this: *mut Header, dst: *mut Header
     if dst.is_null() || src.is_null() || bytes == 0 {
         return;
     }
-    let (d, s) = unsafe { (crate::resource::state(dst).va, crate::resource::state(src).va) };
-    push(this, Op::Copy { dst: d + dst_offset, src: s + src_offset, bytes });
+    let (d, s) = unsafe { (crate::resource::state(dst), crate::resource::state(src)) };
+    if d.desc.dimension != crate::resource::DIMENSION_BUFFER || s.desc.dimension != crate::resource::DIMENSION_BUFFER ||
+        dst_offset.checked_add(bytes).is_none_or(|end| end > d.desc.width) ||
+        src_offset.checked_add(bytes).is_none_or(|end| end > s.desc.width) {
+        crate::warn(format_args!("CopyBufferRegion: byte range outside a buffer ({src_offset:#x} -> {dst_offset:#x}, {bytes} bytes)"));
+        return;
+    }
+    if crate::draw::gpu_written(dst) || crate::draw::gpu_written(src) {
+        crate::draw::copy_buffer_region_gpu(this, dst, dst_offset, src, src_offset, bytes);
+    } else if let (Some(dst), Some(src)) = (d.va.checked_add(dst_offset), s.va.checked_add(src_offset)) {
+        push(this, Op::Copy { dst, src, bytes });
+    }
 }
 unsafe extern "system" fn dispatch(this: *mut Header, x: u32, y: u32, z: u32) {
     census_draw(this, true);
@@ -506,6 +571,9 @@ unsafe extern "system" fn copy_texture_region_x(this: *mut Header, dst: *const c
 }
 unsafe extern "system" fn copy_texture_region(this: *mut Header, dst: *const crate::draw::CopyLocation, x: u32, y: u32, z: u32, src: *const crate::draw::CopyLocation, src_box: *const D3D12_BOX) {
     unsafe { copy_texture_region_x(this, dst, x, y, z, src, src_box, 0) };
+}
+unsafe extern "system" fn copy_resource(this: *mut Header, dst: *mut Header, src: *mut Header) {
+    unsafe { copy_resource_x(this, dst, src, 0) };
 }
 unsafe extern "system" fn copy_resource_x(this: *mut Header, dst: *mut Header, src: *mut Header, flags: u32) {
     if dst.is_null() || src.is_null() {
@@ -579,6 +647,8 @@ fn graphics_table() -> *const usize {
             ("ClearRenderTargetView", clear_render_target_view as *const () as usize),
             ("ClearDepthStencilView", clear_depth_stencil_view as *const () as usize),
             ("OMSetStencilRef", crate::draw::om_set_stencil_ref as *const () as usize),
+            ("OMSetDepthBounds", crate::draw::om_set_depth_bounds as *const () as usize),
+            ("OMSetDepthBoundsX", crate::draw::om_set_depth_bounds as *const () as usize),
             ("OMSetBlendFactor", crate::draw::om_set_blend_factor as *const () as usize),
             ("BeginQuery", crate::query::begin_query as *const () as usize),
             ("EndQuery", crate::query::end_query as *const () as usize),
@@ -591,7 +661,7 @@ fn graphics_table() -> *const usize {
             ("Barrier", barrier as *const () as usize),
             ("CopyTextureRegion", copy_texture_region as *const () as usize),
             ("CopyTextureRegionX", copy_texture_region_x as *const () as usize),
-            ("CopyResource", copy_resource_x as *const () as usize),
+            ("CopyResource", copy_resource as *const () as usize),
             ("CopyResourceX", copy_resource_x as *const () as usize),
             ("DispatchMesh", dispatch_mesh as *const () as usize),
             ("DispatchMeshX", dispatch_mesh_x as *const () as usize),
@@ -656,7 +726,7 @@ pub unsafe extern "system" fn create_command_list_x(
     _device: *mut Header,
     desc: *const ListDesc,
     allocator: *mut Header,
-    _initial: *mut Header,
+    initial: *mut Header,
     riid: *const Guid,
     out: *mut *mut c_void,
 ) -> HRESULT {
@@ -672,7 +742,7 @@ pub unsafe extern "system" fn create_command_list_x(
     }
     let table = if d.list_type == crate::queue::TYPE_DMA { dma_table() } else { graphics_table() };
     let object = object::new_object(table, SIZE);
-    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pso: 0, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
+    let s = State { desc: d, rec: Mutex::new(Recording { allocator: a, console_allocator: allocator as usize, current: Some(piece), ops: Vec::new(), pso: initial as usize, draw: Default::default(), refresh: Vec::new(), open_queries: Vec::new(), barriers: Default::default() }) };
     unsafe {
         let base = object as *mut u8;
         (base.add(TYPE_AT) as *mut u32).write(d.list_type);
@@ -741,6 +811,48 @@ pub(crate) fn record_indirect(desc: ListDesc, pso: usize, draw: crate::draw::Dra
 
 #[cfg(test)]
 mod barrier_tests {
+    #[test]
+    #[ignore]
+    fn regular_reset_discards_draw_state_and_abandoned_refreshes() {
+        use super::*;
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) }, S_OK);
+        let device = crate::device::device().unwrap();
+        let mut allocator = std::ptr::null_mut();
+        assert_eq!(unsafe { crate::allocator::create_command_allocator(device, 0, &slots::IID_D3D12_COMMAND_ALLOCATOR, &mut allocator) }, S_OK);
+        let allocator = allocator.cast::<Header>();
+        let mut list = std::ptr::null_mut();
+        let desc = ListDesc { list_type: 0, flags: 0, node_mask: 0, resource_barrier_batch_size: 0 };
+        assert_eq!(unsafe { create_command_list_x(device, &desc, allocator, std::ptr::null_mut(), &slots::IID_D3D12_GRAPHICS_COMMAND_LIST, &mut list) }, S_OK);
+        let list = list.cast::<Header>();
+        assert_eq!(unsafe { close(list) }, S_OK);
+        {
+            let mut r = unsafe { state(list) }.rec.lock().unwrap();
+            r.pso = 0x1234;
+            r.draw.view_heap = 0x2000;
+            r.draw.compute_root_signature = 0x1000;
+            r.draw.compute_root.push(crate::draw::RootArg::Constants(vec![42]));
+            r.refresh.push((0x3000, 4, 0x4000));
+        }
+        unsafe { crate::draw::om_set_depth_bounds(list, 0.25, 0.75) };
+        assert_eq!(unsafe { state(list) }.rec.lock().unwrap().draw.depth_bounds, Some([0.25, 0.75]));
+        assert_eq!(unsafe { reset_x(list, allocator, std::ptr::null_mut(), 2) }, crate::E_INVALIDARG);
+        assert_eq!(unsafe { reset_x(list, allocator, std::ptr::null_mut(), 0) }, S_OK);
+        {
+            let r = unsafe { state(list) }.rec.lock().unwrap();
+            assert_eq!(r.pso, 0);
+            assert_eq!(r.draw.view_heap, 0);
+            assert_eq!(r.draw.depth_bounds, None);
+            assert_eq!(r.draw.compute_root_signature, 0);
+            assert!(r.draw.compute_root.is_empty());
+            assert!(r.refresh.is_empty());
+        }
+        assert_eq!(unsafe { close(list) }, S_OK);
+        unsafe {
+            object::unkeep(list);
+            object::unkeep(allocator);
+        }
+    }
+
     #[test]
     #[ignore]
     fn failed_barrier_close_releases_allocator_for_reset() {

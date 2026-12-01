@@ -278,6 +278,12 @@ pub unsafe extern "system" fn XMemFreePhysicalPages(count: usize, pages: *const 
 fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Result<(), u32> {
     let _changing = crate::Changing::range(va, pages.len() * KB64);
     let end = va + pages.len() * KB64;
+    let profile = (pages.len() >= 16_384 && std::env::var_os("BLACKBEBE_XMEM_MAP_PROFILE").is_some()).then(std::time::Instant::now);
+    let mut split_elapsed = std::time::Duration::ZERO;
+    let mut view_elapsed = std::time::Duration::ZERO;
+    let mut splits = 0usize;
+    let mut views = 0usize;
+    let mut next_report = 4096usize;
     {
         let mut seen = std::collections::BTreeSet::new();
         if pages.iter().flatten().any(|p| !seen.insert(*p)) {
@@ -341,17 +347,22 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
     if end < b {
         r.pieces.insert(end, Piece { len: b - end, view: None });
     }
-    let map_view = |at: usize, len: usize, v: View| -> Result<(), u32> {
+    let map_view = |at: usize, len: usize, v: View, views: &mut usize, view_elapsed: &mut std::time::Duration| -> Result<(), u32> {
         let started = std::time::Instant::now();
         let p = unsafe { MapViewOfFile3(handles[&v.section], process(), at as *const c_void, v.offset, len, MEM_REPLACE_PLACEHOLDER, protect, std::ptr::null_mut(), 0) };
         let result = if p.Value.is_null() { Err(last_error()) } else { Ok(()) };
-        if started.elapsed().as_millis() >= 100 {
-            eprintln!("xmem: mapping {len:#x} bytes at {at:#x}, section {:#x} offset {:#x}, took {} ms", v.section, v.offset, started.elapsed().as_millis());
+        let elapsed = started.elapsed();
+        if profile.is_some() {
+            *view_elapsed += elapsed;
+            *views += 1;
+        }
+        if elapsed.as_millis() >= 100 {
+            eprintln!("xmem: mapping {len:#x} bytes at {at:#x}, section {:#x} offset {:#x}, took {} ms", v.section, v.offset, elapsed.as_millis());
         }
         result
     };
     for (at, len, v) in keep {
-        map_view(at, len, v)?;
+        map_view(at, len, v, &mut views, &mut view_elapsed)?;
         r.pieces.insert(at, Piece { len, view: Some(v) });
     }
     let mut i = 0;
@@ -369,15 +380,20 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
         let at = va + i * KB64;
         let len = (j - i) * KB64;
         if at + len < end {
+            let started = profile.map(|_| std::time::Instant::now());
             if unsafe { VirtualFree(at as *mut c_void, len, MEM_RELEASE | crate::MEM_PRESERVE_PLACEHOLDER) } == 0 {
                 return Err(last_error());
+            }
+            if let Some(started) = started {
+                split_elapsed += started.elapsed();
+                splits += 1;
             }
         }
         debug_assert_eq!(placeholder_start, at);
         match located[i] {
             Some((section, offset)) => {
                 let v = View { section, offset };
-                map_view(at, len, v)?;
+                map_view(at, len, v, &mut views, &mut view_elapsed)?;
                 r.pieces.insert(at, Piece { len, view: Some(v) });
             }
             None => {
@@ -386,6 +402,13 @@ fn map(st: &mut State, base: usize, va: usize, pages: &[Option<usize>]) -> Resul
         }
         placeholder_start = at + len;
         i = j;
+        if let Some(started) = profile
+            && (i >= next_report || i == located.len())
+        {
+            eprintln!("xmem: bulk map {va:#x}: {i}/{} pages in {} ms; {splits} splits {} ms; {views} view replacements {} ms",
+                located.len(), started.elapsed().as_millis(), split_elapsed.as_millis(), view_elapsed.as_millis());
+            next_report = (i / 4096 + 1) * 4096;
+        }
     }
     Ok(())
 }
@@ -489,11 +512,16 @@ mod tests {
             assert!(!rw.is_null() && !ro.is_null());
             assert_eq!(XMemMapPhysicalPages(rw, 64, pages.as_ptr()), rw);
             assert_eq!(XMemMapPhysicalPages(ro, 2, [pages[0], pages[32]].as_ptr()), ro);
+            assert_eq!(backing_key(rw as usize + 19), backing_key(ro as usize + 19));
+            assert_ne!(backing_key(rw as usize + 19), backing_key(ro as usize + 20));
+            assert!(backing_key(rw as usize + 19).is_some());
             std::ptr::write_bytes(rw as *mut u8, 0x17, 4 << 20);
             let a = std::slice::from_raw_parts(rw as *const u8, 4 << 20);
             let b = std::slice::from_raw_parts(ro as *const u8, 4 << 20);
             assert!(a == b);
             assert_eq!(XMemMapPhysicalPages(ro, 2, std::ptr::null()), ro);
+            assert_eq!(backing_key(ro as usize + 19), None);
+            assert!(backing_key(rw as usize + 19).is_some());
             assert_eq!(XMemMapPhysicalPages(rw, 64, std::ptr::null()), rw);
             assert_eq!(XMemFreePhysicalPages(64, pages.as_ptr()), 1);
             assert_eq!(VirtualFreeX(rw, 0, MEM_RELEASE), 1);
@@ -720,7 +748,10 @@ mod tests {
 }
 
 pub fn report_aliases() {
-    let st = STATE.lock().unwrap();
+    let Ok(st) = STATE.try_lock() else {
+        eprintln!("xmem: physical mapping state is busy; skipping alias report");
+        return;
+    };
     let mut at: BTreeMap<(usize, u64), Vec<usize>> = BTreeMap::new();
     for r in st.reservations.values() {
         for (&start, piece) in &r.pieces {
@@ -737,6 +768,14 @@ pub fn report_aliases() {
         let list: Vec<String> = vas.iter().map(|v| format!("{v:#x}")).collect();
         eprintln!("xmem:   page {} at {}", section + (*offset as usize / KB64), list.join(", "));
     }
+}
+
+pub fn backing_key(va: usize) -> Option<(usize, u64)> {
+    let st = STATE.lock().unwrap();
+    let base = reservation_of(&st, va)?;
+    let (&start, piece) = st.reservations.get(&base)?.pieces.range(..=va).next_back()?;
+    let view = piece.view.filter(|_| va - start < piece.len)?;
+    Some((view.section, view.offset.checked_add((va - start) as u64)?))
 }
 
 pub fn aliases_of(va: usize) -> Vec<usize> {

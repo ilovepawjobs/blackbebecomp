@@ -50,6 +50,28 @@ Point `BLACKBEBE_CORPUS` at the generated `corpus` directory. Set `BLACKBEBE_COR
 
 The corpus harness reports translation and compilation failures without making the test process fail. Inspect its summary and failure report; an exit code of zero does not establish coverage. `manifest.json` maps every corpus ID back to its native pipeline inputs. Add further shader classes only with corresponding native compiler evidence and tests.
 
+## Track geometry coverage
+
+Run the mesh-only shader test with a directory of captured graphics packets and a matching output report:
+
+```sh
+BLACKBEBE_CORPUS=/path/to/corpus \
+BLACKBEBE_MESH_EXPECT=366 \
+BLACKBEBE_MESH_REPORT=/path/to/mesh.tsv \
+cargo test -p bb-shader --lib tests::corpus_mesh -- --ignored --exact --nocapture
+```
+
+Set the expected count to the size of the corpus under test, not the number of scene objects. To compile every linked case, also set `BLACKBEBE_CORPUS_COMPILE=1` and point `BLACKBEBE_DXC_EXE` to the host DXC executable. The TSV distinguishes translation failures, shader-link failures, linked but uncompiled cases, DXC failures and compiled cases.
+
+```sh
+python3 tools/graphics-reference/geometry_coverage.py \
+  --log /path/to/title.log --notes /path/to/frame-notes \
+  --corpus /path/to/corpus --expect-mesh 366 --mesh-report /path/to/mesh.tsv \
+  --require-compiled > geometry-coverage.json
+```
+
+For runtime-only analysis, omit the corpus arguments and compile gate. Use the log and note files from the same run in a dedicated notes directory. The report checks which frames the log names and their line counts; it cannot detect every cross-run mixup. It lists host PSO skips and recorded draw calls, associates stage hashes with candidate corpus IDs, and reports texture probes separately. It does not infer a GPU submission or per-object correctness from a recorded draw or a nonzero probe.
+
 ## Reference contracts
 
 - [D3D12CreateVersionedRootSignatureDeserializer](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-d3d12createversionedrootsignaturedeserializer): accepts a compiled shader containing a root signature; the interface owns the returned description memory.
@@ -59,3 +81,22 @@ The corpus harness reports translation and compilation failures without making t
 - Microsoft's `Graphics/HlslCompile/MyAcoCompiler` sample: offline graphics serialization followed by runtime deserialization of separate packets, ISA and metadata.
 - `D3D12_RENDER_TARGET_BLEND_DESC`: the write mask controls writable color components. Its Markdown enum page displays `ALL=0`, while the SDK header defines the OR of RGBA bits (15); native output agrees with the header.
 - AMD PAL `CB_TARGET_MASK`: eight four-bit target enables. Native comparisons locate this field at packet dword 51 for VS/PS and dword 72 for the measured mesh layout.
+
+## Find original failing shaders without running the title
+
+Pass the exact game log and only the binaries or archives to search. The scanner
+matches full DXBC container hashes and Xbox FSSM stage hashes. It prints JSONL
+with the file offset and size; optional extraction verifies the hash again and
+will not overwrite a different existing file.
+
+```sh
+python3 tools/graphics-reference/embedded_shader_lookup.py \
+  --log /path/to/title.log --extract-dir /path/to/local/replay \
+  /path/to/game/*.dll /path/to/game/game_scarlett_master.exe \
+  /path/to/game/shaders.rpf
+```
+
+This searches for byte-visible DXBC records, including zlib-compressed FSSM
+inside those records. It does not decompress or interpret outer game archive
+entries. A miss does not establish that the shader is absent from the archives.
+Keep extracted shader containers local and out of Git.

@@ -2,6 +2,7 @@
 use crate::object::Header;
 use std::ffi::c_void;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering::Relaxed;
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_TYPE,
     D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_SRV_DIMENSION,
@@ -415,10 +416,26 @@ pub unsafe extern "system" fn create_unordered_access_view(_device: *mut Header,
     unsafe { write_record(dest, KIND_UAV, number) };
 }
 
-static CBVS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct CbvRecords {
+    records: Vec<(u64, u32)>,
+    by_desc: std::collections::HashMap<(u64, u32), u64>,
+}
+
+impl CbvRecords {
+    fn intern(&mut self, desc: (u64, u32)) -> u64 {
+        *self.by_desc.entry(desc).or_insert_with(|| {
+            let number = self.records.len() as u64;
+            self.records.push(desc);
+            number
+        })
+    }
+}
+
+static CBVS: Mutex<Option<CbvRecords>> = Mutex::new(None);
 
 pub fn cbv(number: u64) -> Option<(u64, u32)> {
-    CBVS.lock().unwrap().get(number as usize).copied()
+    CBVS.lock().unwrap().as_ref()?.records.get(number as usize).copied()
 }
 
 #[repr(C)]
@@ -432,21 +449,7 @@ pub unsafe extern "system" fn create_constant_buffer_view(device: *mut Header, d
         Some(d) => (d.buffer_location, d.size_in_bytes),
         None => (unsafe { ((device as *const u8).add(16) as *const u64).read() }, 256),
     };
-    let number = {
-        let reused = SPACES.lock().unwrap()[SPACE_CBV].free.pop();
-        let mut c = CBVS.lock().unwrap();
-        match reused {
-            Some(n) => {
-                c[n as usize] = (va, size);
-                n
-            }
-            None => {
-                c.push((va, size));
-                (c.len() - 1) as u64
-            }
-        }
-    };
-    born(Some(SPACE_CBV), number);
+    let number = CBVS.lock().unwrap().get_or_insert_with(Default::default).intern((va, size));
     unsafe { write_record(dest, KIND_CBV, number) };
 }
 
@@ -523,6 +526,27 @@ pub unsafe extern "system" fn create_render_target_view(_device: *mut Header, re
     unsafe { write_record(dest, KIND_RTV, number) };
 }
 
+fn default_depth_view(guest_format: u32, host: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    if !matches!(guest_format, 20 | 40 | 45 | 55) || crate::formats::depth_view(host.Format.0 as u32)?.0 != guest_format {
+        return None;
+    }
+    let slices = u32::from(host.DepthOrArraySize);
+    if slices == 0 { return None; }
+    let (dim, data) = match (host.Dimension, host.SampleDesc.Count > 1, slices == 1) {
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false, true) => (D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture1D: D3D12_TEX1D_DSV { MipSlice: 0 } }),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE1D, false, false) => (D3D12_DSV_DIMENSION_TEXTURE1DARRAY, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture1DArray: D3D12_TEX1D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices } }),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false, true) => (D3D12_DSV_DIMENSION_TEXTURE2D, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } }),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, false, false) => (D3D12_DSV_DIMENSION_TEXTURE2DARRAY, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DArray: D3D12_TEX2D_ARRAY_DSV { MipSlice: 0, FirstArraySlice: 0, ArraySize: slices } }),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true, true) => (D3D12_DSV_DIMENSION_TEXTURE2DMS, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DMS: D3D12_TEX2DMS_DSV::default() }),
+        (D3D12_RESOURCE_DIMENSION_TEXTURE2D, true, false) => (D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY, D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2DMSArray: D3D12_TEX2DMS_ARRAY_DSV { FirstArraySlice: 0, ArraySize: slices } }),
+        _ => return None,
+    };
+    Some(D3D12_DEPTH_STENCIL_VIEW_DESC { Format: DXGI_FORMAT(guest_format as i32), ViewDimension: dim, Flags: D3D12_DSV_FLAG_NONE, Anonymous: data })
+}
+
 pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, resource: *mut Header, desc: *const windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_STENCIL_VIEW_DESC, dest: u64) {
     let Some((number, handle)) = allocate(KIND_DSV) else { return };
     note_target_resource(KIND_DSV, number, resource as usize);
@@ -535,7 +559,14 @@ pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, re
             unsafe {
                 let pc = crate::resource::pc_resource(resource);
                 let mut d = desc.as_ref().copied();
-                let ok = allowed(pc.as_ref(), 0x2, "depth stencil", desc.is_null());
+                let mut ok = allowed(pc.as_ref(), 0x2, "depth stencil", desc.is_null());
+                if ok && d.is_none() {
+                    let guest_format = crate::resource::with_live(resource as usize, |s| s.desc.format).unwrap_or(0);
+                    d = pc.as_ref().and_then(|r| default_depth_view(guest_format, &r.GetDesc()));
+                    if d.is_none() {
+                        ok = view_refused("depth stencil", "cannot infer a typed default view", guest_format);
+                    }
+                }
                 if let (true, Some(v)) = (ok, d.as_mut()) {
                     let res = pc.as_ref().map(|r| r.GetDesc().Format.0 as u32).unwrap_or(0);
                     let f = match crate::formats::depth_view(res) {
@@ -543,13 +574,15 @@ pub unsafe extern "system" fn create_depth_stencil_view(_device: *mut Header, re
                         None => crate::formats::view_format(v.Format.0 as u32, res),
                     };
                     v.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32);
-                    DSV_FORMATS.lock().unwrap().insert(number, f);
                     if !matches!(f, 20 | 45) {
                         v.Flags = windows::Win32::Graphics::Direct3D12::D3D12_DSV_FLAGS(v.Flags.0 & !2);
                     }
                 }
                 if ok {
                     crate::device::state(device).pc.CreateDepthStencilView(pc.as_ref(), d.as_ref().map(|d| d as *const _), handle);
+                    if let Some(v) = d {
+                        DSV_FORMATS.lock().unwrap().insert(number, v.Format.0 as u32);
+                    }
                 }
                 keep_view_resource(KIND_DSV, number, if ok { pc } else { None });
             }
@@ -912,7 +945,7 @@ pub fn counts() -> ([u64; 4], usize, usize, usize) {
     let st = STAGING.lock().unwrap();
     let per = [0, 1, 2, 3].map(|t| st[t].as_ref().map(|s| s.next).unwrap_or(0));
     drop(st);
-    let cbvs = CBVS.lock().unwrap().len();
+    let cbvs = CBVS.lock().unwrap().as_ref().map_or(0, |c| c.records.len());
     let srv = PENDING_SRV.lock().unwrap().as_ref().map(|m| m.len()).unwrap_or(0);
     let views = PENDING_VIEWS.lock().unwrap().as_ref().map(|m| m.len()).unwrap_or(0);
     (per, cbvs, srv, views)
@@ -936,12 +969,11 @@ fn space_of(kind: u32) -> Option<usize> {
 #[derive(Default)]
 struct Space {
     generation: Vec<u32>,
-    birth: Vec<u32>,
-    free: Vec<u64>,
+    retired: Vec<(u64, u32)>,
     made: u64,
 }
 
-static SPACES: Mutex<[Space; 4]> = Mutex::new([const { Space { generation: Vec::new(), birth: Vec::new(), free: Vec::new(), made: 0 } }; 4]);
+static SPACES: Mutex<[Space; 4]> = Mutex::new([const { Space { generation: Vec::new(), retired: Vec::new(), made: 0 } }; 4]);
 static EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
 static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -957,11 +989,9 @@ fn born(space: Option<usize>, number: u64) {
         let mut all = SPACES.lock().unwrap();
         let s = &mut all[sp];
         let n = number as usize;
-        if s.birth.len() <= n {
-            s.birth.resize(n + 1, 0);
+        if s.generation.len() <= n {
             s.generation.resize(n + 1, 0);
         }
-        s.birth[n] = EPOCH.load(std::sync::atomic::Ordering::Relaxed);
         s.made += 1;
         static EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let every = *EVERY.get_or_init(|| std::env::var("BLACKBEBE_SWEEP_EVERY").ok().and_then(|v| v.parse().ok()).filter(|v: &u64| *v > 0).unwrap_or(SWEEP_EVERY));
@@ -979,54 +1009,36 @@ fn note_stale(kind: u32) {
     }
 }
 
+fn retire_descriptors(records: impl IntoIterator<Item = (u32, u64)>) {
+    let epoch = EPOCH.load(Relaxed);
+    let mut all = SPACES.lock().unwrap();
+    for (kind, number) in records {
+        if let Some(sp) = space_of(kind).filter(|&sp| sp != SPACE_CBV) {
+            all[sp].retired.push((number, epoch));
+        }
+    }
+}
+
 pub fn sweep() {
-    use std::sync::atomic::Ordering::Relaxed;
     if SWEEPING.swap(true, Relaxed) {
         return;
     }
-    let epoch = EPOCH.fetch_add(1, Relaxed) + 1;
-    let mut live: [std::collections::HashSet<u64>; 4] = Default::default();
-    {
-        let heaps = crate::heap::HEAPS.lock().unwrap();
-        for &(base, bytes, heap_type) in heaps.iter() {
-            let stride = crate::device::descriptor_size(heap_type) as usize;
-            if stride < 32 {
-                continue;
-            }
-            for slot in (0..bytes / stride).map(|k| base + (k * stride) as u64) {
-                let p = slot as *const u8;
-                unsafe {
-                    if (p as *const u32).read_unaligned() == MAGIC {
-                        let kind = (p.add(4) as *const u32).read_unaligned();
-                        if let Some(sp) = space_of(kind) {
-                            live[sp].insert((p.add(8) as *const u64).read_unaligned());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut freed = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let epoch = EPOCH.fetch_add(1, Relaxed).wrapping_add(1);
+    let mut freed = [Vec::new(), Vec::new(), Vec::new()];
     {
         let mut all = SPACES.lock().unwrap();
-        for sp in 0..4 {
+        for (sp, free) in freed.iter_mut().enumerate() {
             let s = &mut all[sp];
-            let already: std::collections::HashSet<u64> = if sp == SPACE_CBV {
-                s.free.iter().copied().collect()
-            } else {
-                let st = STAGING.lock().unwrap();
-                st[[0usize, 2, 3, 0][sp]].as_ref().map(|x| x.free.iter().copied().collect()).unwrap_or_default()
-            };
-            for n in 0..s.birth.len() {
-                let (b, num) = (s.birth[n], n as u64);
-                if b + 2 <= epoch && !live[sp].contains(&num) && !already.contains(&num) {
-                    s.generation[n] = s.generation[n].wrapping_add(1);
-                    freed[sp].push(num);
+            let mut young = Vec::new();
+            for (number, retired) in std::mem::take(&mut s.retired) {
+                if epoch.wrapping_sub(retired) < 2 {
+                    young.push((number, retired));
+                } else if let Some(value) = s.generation.get_mut(number as usize) {
+                    *value = value.wrapping_add(1);
+                    free.push(number);
                 }
             }
-            if sp == SPACE_CBV {
-                s.free.extend(freed[sp].iter().copied());
-            }
+            s.retired = young;
         }
     }
     let gone = |sp: usize| freed[sp].iter().copied().collect::<std::collections::HashSet<u64>>();
@@ -1100,61 +1112,98 @@ pub fn sweep() {
     static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SAID.fetch_add(1, Relaxed) < 10 {
         crate::warn(format_args!(
-            "descriptor sweep {epoch}: live views {} RTV {} DSV {} CBV {}; freed views {} RTV {} DSV {} CBV {}",
-            live[0].len(), live[1].len(), live[2].len(), live[3].len(), freed[0].len(), freed[1].len(), freed[2].len(), freed[3].len()
+            "descriptor sweep {epoch}: freed retired views {} RTV {} DSV {}; CBV records remain valid",
+            freed[0].len(), freed[1].len(), freed[2].len()
         ));
     }
     SWEEPING.store(false, Relaxed);
 }
 
-pub fn release_resource(resource: usize, pc_raw: Option<usize>) {
-    use windows::core::Interface;
+pub fn release_resource(resource: usize) {
+    let mut retired = std::collections::HashSet::new();
     let mut dropped_pending = Vec::new();
     if let Some(m) = PENDING_VIEWS.lock().unwrap().as_mut() {
         let keys: Vec<_> = m.iter().filter(|(_, v)| v.resources.contains(&resource)).map(|(k, _)| *k).collect();
         for key in keys {
+            retired.insert(key);
             dropped_pending.push(m.remove(&key).unwrap());
         }
     }
     drop(dropped_pending);
     if let Some(m) = PENDING_SRV.lock().unwrap().as_mut() {
-        m.retain(|_, (r, _, _)| *r != resource);
+        m.retain(|number, (r, _, _)| {
+            if *r != resource { return true; }
+            retired.insert((KIND_SRV, *number));
+            false
+        });
     }
-    SRV_RESOURCES.lock().unwrap().retain(|_, r| *r != resource);
-    UAV_RESOURCES.lock().unwrap().retain(|_, r| *r != resource);
+    for (kind, map) in [(KIND_SRV, &SRV_RESOURCES), (KIND_UAV, &UAV_RESOURCES)] {
+        map.lock().unwrap().retain(|number, r| {
+            if *r != resource { return true; }
+            retired.insert((kind, *number));
+            false
+        });
+    }
     if let Some(m) = TARGET_RESOURCES.lock().unwrap().as_mut() {
-        m.retain(|_, r| *r != resource);
+        m.retain(|id, r| {
+            if *r != resource { return true; }
+            retired.insert(*id);
+            false
+        });
     }
     if let Some(m) = VIEW_DESCS.lock().unwrap().as_mut() {
-        m.retain(|_, (r, _)| *r != resource);
+        m.retain(|id, (r, _)| {
+            if *r != resource { return true; }
+            retired.insert(*id);
+            false
+        });
     }
-    if let Some(raw) = pc_raw {
-        let mut dropped_made = Vec::new();
-        if let Some(m) = MADE.lock().unwrap().as_mut() {
-            m.retain(|_, v| {
-                let matches = v.resource.as_ref().is_some_and(|r| r.as_raw() as usize == raw);
-                if matches {
-                    if let Some(r) = v.resource.take() {
-                        dropped_made.push(r);
-                    }
-                }
-                !matches
-            });
+    let mut dropped_made = Vec::new();
+    if let Some(m) = MADE.lock().unwrap().as_mut() {
+        for id in &retired {
+            dropped_made.extend(m.remove(id));
         }
-        drop(dropped_made);
-        let mut dropped_views = Vec::new();
-        if let Some(m) = VIEW_RESOURCES.lock().unwrap().as_mut() {
-            m.retain(|_, v| {
-                let matches = v.as_ref().is_some_and(|r| r.as_raw() as usize == raw);
-                if matches {
-                    if let Some(r) = v.take() {
-                        dropped_views.push(r);
-                    }
-                }
-                !matches
-            });
+    }
+    let mut dropped_views = Vec::new();
+    if let Some(m) = VIEW_RESOURCES.lock().unwrap().as_mut() {
+        for id in &retired {
+            dropped_views.extend(m.remove(id));
         }
-        drop(dropped_views);
+    }
+    drop(dropped_made);
+    drop(dropped_views);
+    retire_descriptors(retired);
+}
+
+#[cfg(test)]
+mod default_depth_view_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+    #[test]
+    fn typed_depth_defaults_preserve_host_dimension_and_slices() {
+        let mut host = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: DXGI_FORMAT(39),
+            DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let single = default_depth_view(40, &host).unwrap();
+        assert_eq!(single.Format, DXGI_FORMAT(40));
+        assert_eq!(single.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2D);
+        assert!(default_depth_view(39, &host).is_none());
+        assert!(default_depth_view(45, &host).is_none());
+        host.DepthOrArraySize = 3;
+        let array = default_depth_view(40, &host).unwrap();
+        assert_eq!(array.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DARRAY);
+        assert_eq!(unsafe { array.Anonymous.Texture2DArray.ArraySize }, 3);
+        assert_eq!(unsafe { array.Anonymous.Texture2DArray.MipSlice }, 0);
+        host.SampleDesc.Count = 4;
+        let ms = default_depth_view(40, &host).unwrap();
+        assert_eq!(ms.ViewDimension, D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY);
+        assert_eq!(unsafe { ms.Anonymous.Texture2DMSArray.ArraySize }, 3);
     }
 }
 
@@ -1171,12 +1220,46 @@ mod tests {
         UAV_RESOURCES.lock().unwrap().insert(num + 1, fake_res);
         TARGET_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((KIND_RTV, num + 2), fake_res);
         VIEW_DESCS.lock().unwrap().get_or_insert_with(Default::default).insert((KIND_SRV, num), (fake_res, None));
-        release_resource(fake_res, None);
+        release_resource(fake_res);
         assert!(!PENDING_SRV.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&num)));
         assert!(!SRV_RESOURCES.lock().unwrap().contains_key(&num));
         assert!(!UAV_RESOURCES.lock().unwrap().contains_key(&(num + 1)));
         assert!(!TARGET_RESOURCES.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&(KIND_RTV, num + 2))));
         assert!(!VIEW_DESCS.lock().unwrap().as_ref().is_some_and(|m| m.contains_key(&(KIND_SRV, num))));
+    }
+
+    #[test]
+    #[ignore]
+    fn released_guest_view_does_not_invalidate_other_views_of_same_pc_resource() {
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Direct3D12::*};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::core::Interface;
+        let mut dev: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.unwrap();
+        let dev = dev.unwrap();
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
+            DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut host: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut host) }.unwrap();
+        let host = host.unwrap();
+        let owner = 0xDEAD_BEEF_5520usize;
+        for (res, srv, target) in [(owner, 999_020, 999_022), (owner + 1, 999_021, 999_023)] {
+            keep_view_desc(KIND_SRV, srv, res as *mut Header, None);
+            note_made(KIND_SRV, srv, Made { dim: 1, null: false, srv: None, uav: None, resource: Some(host.clone()) });
+            note_target_resource(KIND_RTV, target, res);
+            keep_view_resource(KIND_RTV, target, Some(host.clone()));
+        }
+        release_resource(owner);
+        assert!(made(KIND_SRV, 999_020).is_none());
+        assert!(view_resource_if_made(KIND_RTV, 999_022).is_none());
+        assert_eq!(made(KIND_SRV, 999_021).unwrap().resource.unwrap().as_raw(), host.as_raw());
+        assert_eq!(view_resource_if_made(KIND_RTV, 999_023).unwrap().as_raw(), host.as_raw());
+        assert_eq!(target_resource(KIND_RTV, 999_023), Some(owner + 1));
+        release_resource(owner + 1);
     }
 
     #[test]
@@ -1194,15 +1277,25 @@ mod tests {
             let calls = calls.clone();
             defer(kind, number, resources, Box::new(move || { calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }));
         }
-        release_resource(resource, None);
+        release_resource(resource);
         for (kind, number) in [(KIND_UAV, 999_010), (KIND_RTV, 999_011), (KIND_DSV, 999_012)] {
             make_pending(kind, number);
         }
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(PENDING_VIEWS.lock().unwrap().as_ref().unwrap().contains_key(&(KIND_UAV, 999_013)));
-        release_resource(counter, None);
+        release_resource(counter);
         make_pending(KIND_UAV, 999_013);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn identical_cbv_records_keep_their_number_while_different_ranges_do_not_alias() {
+        let mut records = CbvRecords::default();
+        assert_eq!(records.intern((0x10000, 256)), 0);
+        assert_eq!(records.intern((0x10000, 512)), 1);
+        assert_eq!(records.intern((0x10000, 256)), 0);
+        assert_eq!(records.intern((0x10100, 256)), 2);
+        assert_eq!(records.records, [(0x10000, 256), (0x10000, 512), (0x10100, 256)]);
     }
 
     #[test]
@@ -1210,14 +1303,11 @@ mod tests {
         let num_view = 700_001_u64;
         let num_dsv = 700_002_u64;
         {
-            let future = EPOCH.load(std::sync::atomic::Ordering::Relaxed).saturating_add(100);
             let mut all = SPACES.lock().unwrap();
             for (sp, n) in [(SPACE_VIEW, num_view as usize), (SPACE_DSV, num_dsv as usize)] {
-                if all[sp].birth.len() <= n {
-                    all[sp].birth.resize(n + 1, future);
+                if all[sp].generation.len() <= n {
                     all[sp].generation.resize(n + 1, 0);
                 }
-                all[sp].birth[n] = 0;
             }
         }
         note_made(KIND_SRV, num_view, Made { dim: 4, null: true, srv: None, uav: None, resource: None });
@@ -1225,8 +1315,20 @@ mod tests {
         UAV_BUFFER_VIEWS.lock().unwrap().insert(num_view, (0x1000, 4096));
         TARGET_RESOURCES.lock().unwrap().get_or_insert_with(Default::default).insert((KIND_DSV, num_dsv), 0x1234);
         DSV_FORMATS.lock().unwrap().insert(num_dsv, 45);
-        EPOCH.fetch_add(4, std::sync::atomic::Ordering::Relaxed);
+        EPOCH.fetch_add(4, Relaxed);
         sweep();
+        assert!(made(KIND_SRV, num_view).is_some());
+        assert_eq!(dsv_format(num_dsv), Some(45));
+        let generation_before = generation(SPACE_VIEW, num_view);
+        let mut saved = [0u64; 4];
+        unsafe { write_record(saved.as_mut_ptr() as u64, KIND_SRV, num_view) };
+        sweep();
+        assert_eq!(unsafe { read_record(saved.as_ptr() as u64) }, Some((KIND_SRV, num_view)));
+        retire_descriptors([(KIND_SRV, num_view), (KIND_DSV, num_dsv)]);
+        EPOCH.fetch_add(4, Relaxed);
+        sweep();
+        assert_eq!(generation(SPACE_VIEW, num_view), generation_before.wrapping_add(1));
+        assert_eq!(unsafe { read_record(saved.as_ptr() as u64) }, None);
         assert!(made(KIND_SRV, num_view).is_none());
         assert!(!BUFFER_FORMATS.lock().unwrap().contains_key(&(KIND_SRV, num_view)));
         assert!(!UAV_BUFFER_VIEWS.lock().unwrap().contains_key(&num_view));

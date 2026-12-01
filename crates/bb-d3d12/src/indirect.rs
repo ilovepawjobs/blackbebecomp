@@ -39,10 +39,14 @@ impl Buffer {
             let resource = unsafe { crate::resource::pc_resource(object) }.ok_or("GPU indirect buffer has no host resource")?;
             return read_gpu(queue, &resource, self.offset, bytes);
         }
+        let va = s.va.checked_add(self.offset).ok_or("indirect address overflow")?;
+        if let Some((resource, offset)) = crate::resource::indirect_gpu_alias(va, bytes)? {
+            return read_gpu(queue, &resource, offset, bytes);
+        }
         let mut data = vec![0u8; bytes as usize];
         let mut done = 0;
         while done < bytes {
-            let address = s.va.checked_add(self.offset).and_then(|a| a.checked_add(done)).ok_or("indirect address overflow")?;
+            let address = va.checked_add(done).ok_or("indirect address overflow")?;
             let n = (bytes - done).min(crate::gpupages::PAGE - address % crate::gpupages::PAGE);
             let cpu = crate::gpupages::translate(address).ok_or_else(|| format!("unmapped indirect data at {address:#x}"))?;
             unsafe { std::ptr::copy_nonoverlapping(cpu as *const u8, data.as_mut_ptr().add(done as usize), n as usize) };
@@ -257,6 +261,7 @@ impl Call {
             match op {
                 Op::Pc(list) => submit(queue, &list)?,
                 Op::Refresh(items) => crate::draw::refresh(&items),
+                Op::Retain(_) => {},
                 _ => return Err("unexpected operation while expanding indirect commands".into()),
             }
         }
@@ -346,6 +351,64 @@ mod tests {
 
     #[test]
     #[ignore]
+    fn reads_gpu_written_alias_for_indirect_arguments_and_count() {
+        use std::ffi::c_void;
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, crate::S_OK);
+        let device = crate::device::device().unwrap();
+        let dev = unsafe { &crate::device::state(device).pc };
+        let queue: ID3D12CommandQueue = unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()) }.unwrap();
+        let alloc = || {
+            let addr = unsafe { VirtualAlloc(std::ptr::null_mut(), 65_536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            assert!(!addr.is_null());
+            addr
+        };
+        let (src_va, dst_va) = (alloc(), alloc());
+        let make = |va, flags| {
+            let d = crate::resource::ResourceDesc { dimension: 1, width: 256, height: 1, depth_or_array_size: 1, mip_levels: 1, sample_count: 1, layout: 1, flags, ..Default::default() };
+            let mut out = std::ptr::null_mut::<c_void>();
+            assert_eq!(unsafe { crate::resource::create_placed_resource_x(device, va, &d, 0, std::ptr::null(), &crate::slots::IID_D3D12_RESOURCE, &mut out) }, crate::S_OK);
+            out.cast::<Header>()
+        };
+        let source = make(src_va as u64, 0);
+        let writer = make(dst_va as u64, 4);
+        let logical = make(dst_va as u64 + 16, 0);
+        let input = [3u32, 1, 1, 2];
+        unsafe { std::ptr::copy_nonoverlapping(input.as_ptr(), src_va.cast::<u32>().add(2), input.len()) };
+        let args = unsafe { Buffer::capture(logical, 16, 12) }.unwrap();
+        let count = unsafe { Buffer::capture(logical, 28, 4) }.unwrap();
+        let direct = unsafe { Buffer::capture(writer, 32, 12) }.unwrap();
+        assert_eq!(args.read(&queue, 12).unwrap(), [0; 12]);
+        assert_eq!(count.read(&queue, 4).unwrap(), [0; 4]);
+        let desc = crate::list::ListDesc { list_type: 0, flags: 0, node_mask: 0, resource_barrier_batch_size: 0 };
+        let (ops, _allocator) = crate::list::record_indirect(desc, 0, DrawState::default(), |list| {
+            crate::draw::copy_buffer_region_gpu(list, writer, 32, source, 8, 16);
+        }).unwrap();
+        for op in ops {
+            match op {
+                Op::Pc(list) => submit(&queue, &list).unwrap(),
+                Op::Refresh(items) => crate::draw::refresh(&items),
+                Op::Retain(_) => {},
+                _ => panic!("unexpected indirect alias producer operation"),
+            }
+        }
+        assert!(crate::draw::gpu_written(writer));
+        assert!(!crate::draw::gpu_written(logical));
+        assert_eq!(unsafe { std::slice::from_raw_parts(dst_va.cast::<u8>().add(32), 16) }, &[0; 16]);
+        let expected: Vec<_> = input[..3].iter().flat_map(|x| x.to_le_bytes()).collect();
+        assert_eq!(args.read(&queue, 12).unwrap(), expected);
+        assert_eq!(direct.read(&queue, 12).unwrap(), expected);
+        assert_eq!(count.read(&queue, 4).unwrap(), 2u32.to_le_bytes());
+        drop((args, count, direct));
+        unsafe {
+            for object in [logical, writer, source] { crate::object::unkeep(object); }
+            VirtualFree(src_va, 0, MEM_RELEASE);
+            VirtualFree(dst_va, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn executes_translated_compute_with_indirect_roots_and_count() {
         use std::ffi::c_void;
         assert_eq!(unsafe { crate::device::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null_mut()) }, crate::S_OK);
@@ -414,6 +477,7 @@ mod tests {
             match op {
                 Op::Pc(list) => submit(&queue, &list).unwrap(),
                 Op::Refresh(items) => crate::draw::refresh(&items),
+                Op::Retain(_) => {},
                 _ => panic!("unexpected compute producer operation"),
             }
         }

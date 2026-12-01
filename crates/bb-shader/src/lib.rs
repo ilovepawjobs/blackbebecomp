@@ -530,15 +530,33 @@ mod tests {
     #[ignore]
     fn corpus_mesh() {
         use super::translate::{MeshInfo, Stage, translate_mesh, user_layout};
-        use std::collections::BTreeMap;
+        use std::{collections::BTreeMap, io::Write};
         let Some(dir) = std::env::var_os("BLACKBEBE_CORPUS") else { return };
         let dir = std::path::PathBuf::from(dir);
-        let mut ids: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().filter_map(|e| e.file_name().to_string_lossy().strip_suffix("_gs_isa.bin").map(str::to_string)).collect();
+        let mut ids: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap()).filter_map(|e| {
+            let file = e.file_name();
+            let id = file.to_str()?.strip_suffix("_gs_isa.bin")?;
+            (!dir.join(format!("{id}_vs_isa.bin")).exists() && dir.join(format!("{id}_sg_packet.bin")).is_file()).then(|| id.to_string())
+        }).collect();
+        ids.sort();
+        if let Ok(expected) = std::env::var("BLACKBEBE_MESH_EXPECT") {
+            assert_eq!(ids.len(), expected.parse::<usize>().expect("positive mesh corpus count"));
+        }
         if let Ok(only) = std::env::var("BLACKBEBE_MESH_ONLY") {
             ids.retain(|n| *n == only);
         }
         let every = std::env::var("BLACKBEBE_CORPUS_COMPILE").ok().and_then(|v| v.parse::<usize>().ok());
-        let (mut ok, mut compiled, mut failed) = (0usize, 0usize, 0usize);
+        let dxc = std::env::var_os("BLACKBEBE_DXC_EXE").unwrap_or_else(|| "C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/dxc.exe".into());
+        if every.is_some() {
+            assert!(std::path::Path::new(&dxc).is_file(), "DXC not found; set BLACKBEBE_DXC_EXE to its path");
+        }
+        let mut report = std::env::var_os("BLACKBEBE_MESH_REPORT").map(|p| std::io::BufWriter::new(std::fs::File::create(p).unwrap()));
+        let mut case = |id: &str, status: &str, detail: &str| {
+            if let Some(report) = &mut report {
+                writeln!(report, "{id}\t{status}\t{}", detail.replace(['\t', '\r', '\n'], " ")).unwrap();
+            }
+        };
+        let (mut ok, mut linked, mut compiled, mut failed) = (0usize, 0usize, 0usize, 0usize);
         let mut why: BTreeMap<String, (u32, String)> = BTreeMap::new();
         for n in &ids {
             let read = |k: &str| std::fs::read(dir.join(format!("{n}_{k}.bin"))).unwrap_or_default();
@@ -559,38 +577,54 @@ mod tests {
             match r {
                 Ok((ms, ps)) => {
                     ok += 1;
-                    if every.is_some_and(|e| ok % e.max(1) == 0) {
-                        compiled += 1;
-                        let pair = match &ps {
-                            Some(ps) => ms.hlsl_mesh(ps),
-                            None => ms.hlsl_mesh_depth().map(|m| (m, String::new())),
-                        };
-                        let Ok((m, p)) = pair else {
+                    let pair = match &ps {
+                        Some(ps) => ms.hlsl_mesh(ps),
+                        None => ms.hlsl_mesh_depth().map(|m| (m, String::new())),
+                    };
+                    let (m, p) = match pair {
+                        Ok(pair) => pair,
+                        Err(e) => {
                             failed += 1;
-                            println!("COMPILE FAIL {n}: {}", pair.err().unwrap());
+                            case(n, "link_failed", &e);
+                            println!("LINK FAIL {n}: {e}");
                             continue;
-                        };
-                        for (text, profile, name) in [(m, "ms_6_6", "ms"), (p, "ps_6_6", "ps")] {
-                            if text.is_empty() {
-                                continue;
-                            }
-                            let file = std::env::temp_dir().join(format!("bb_mesh_{n}.{name}.hlsl"));
-                            std::fs::write(&file, text).unwrap();
-                            let out = std::process::Command::new("C:/Program Files (x86)/Windows Kits/10/bin/10.0.26100.0/x64/dxc.exe").args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"]).arg(&file).arg("-Fo").arg(file.with_extension("dxil")).output().unwrap();
-                            if out.status.success() {
-                                if std::env::var_os("BLACKBEBE_MESH_KEEP").is_none() {
-                                    let _ = std::fs::remove_file(&file);
-                                }
-                            } else {
-                                failed += 1;
-                                let msg = String::from_utf8_lossy(&out.stderr).lines().find(|l| l.contains("error")).unwrap_or("").to_string();
-                                println!("COMPILE FAIL {n} {name}: {}  ({})", msg.chars().take(240).collect::<String>(), file.display());
-                            }
-                            let _ = std::fs::remove_file(file.with_extension("dxil"));
                         }
+                    };
+                    linked += 1;
+                    if !every.is_some_and(|e| ok % e.max(1) == 0) {
+                        case(n, "linked", "");
+                        continue;
+                    }
+                    let mut errors = Vec::new();
+                    for (text, profile, name) in [(m, "ms_6_6", "ms"), (p, "ps_6_6", "ps")] {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let file = std::env::temp_dir().join(format!("bb_mesh_{}_{n}.{name}.hlsl", std::process::id()));
+                        let output = file.with_extension("dxil");
+                        std::fs::write(&file, text).unwrap();
+                        let out = std::process::Command::new(&dxc).args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021"]).arg(&file).arg("-Fo").arg(&output).output().unwrap();
+                        if !out.status.success() || !output.is_file() {
+                            let s = String::from_utf8_lossy(&out.stderr);
+                            let msg = s.lines().find(|l| l.contains("error")).unwrap_or(s.trim());
+                            let detail = format!("{name}: {} ({})", msg.chars().take(240).collect::<String>(), out.status);
+                            println!("COMPILE FAIL {n} {detail} ({})", file.display());
+                            errors.push(detail);
+                        } else if std::env::var_os("BLACKBEBE_MESH_KEEP").is_none() {
+                            let _ = std::fs::remove_file(&file);
+                        }
+                        let _ = std::fs::remove_file(output);
+                    }
+                    if errors.is_empty() {
+                        compiled += 1;
+                        case(n, "compiled", "");
+                    } else {
+                        failed += 1;
+                        case(n, "compile_failed", &errors.join("; "));
                     }
                 }
                 Err(e) => {
+                    case(n, "translation_failed", &e);
                     let key = e.split_once(": +").map(|(a, b)| format!("{a}: {}", b.split_once(": ").map(|x| x.1).unwrap_or(b))).unwrap_or(e.clone());
                     let key: String = key.split('(').next().unwrap_or("").trim().chars().map(|c| if c.is_ascii_digit() { '#' } else { c }).collect();
                     let entry = why.entry(key).or_insert((0, String::new()));
@@ -601,7 +635,10 @@ mod tests {
                 }
             }
         }
-        println!("mesh pipelines: {} ({ok} translate; compiled {compiled}, {failed} stages failed)", ids.len());
+        if let Some(report) = &mut report {
+            report.flush().unwrap();
+        }
+        println!("mesh pipelines: {} ({ok} translated; {linked} linked; {compiled} compiled; {failed} link or compile failures)", ids.len());
         let mut v: Vec<_> = why.into_iter().collect();
         v.sort_by(|a, b| b.1.0.cmp(&a.1.0));
         for (k, (c, first)) in v.iter().take(30) {

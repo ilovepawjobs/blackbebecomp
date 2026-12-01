@@ -4,7 +4,90 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const ORIGIN: u32 = 0;
+const DISPLAY_VBLANK: u32 = 1;
+const DISPLAY_FLIP: u32 = 2;
 const S_FALSE: HRESULT = 1;
+
+#[derive(Default)]
+struct FlipEvent {
+    host_owned: bool,
+    scheduled: bool,
+    enabled: bool,
+    signals: u64,
+    consumed: u64,
+    ancillary: Vec<usize>,
+}
+
+impl FlipEvent {
+    fn enable_host(&mut self) -> bool {
+        if self.scheduled {
+            return false;
+        }
+        self.host_owned = true;
+        true
+    }
+
+    fn schedule(&mut self, ancillary: Vec<usize>, enabled: bool) {
+        self.scheduled = true;
+        self.enabled = enabled;
+        self.ancillary = ancillary;
+        if !enabled {
+            self.consumed = self.signals;
+        }
+    }
+
+    fn signal_host_flip(&mut self) -> bool {
+        if !self.host_owned || !self.enabled {
+            return false;
+        }
+        self.signals = self.signals.saturating_add(1);
+        true
+    }
+
+    fn pending(&self) -> bool {
+        self.host_owned && self.enabled && self.signals > self.consumed
+    }
+}
+
+#[derive(Default)]
+struct EarlyOrigins {
+    reserved_through: u64,
+    pending: std::collections::BTreeMap<u64, u64>,
+    retired_through: u64,
+    out_of_order: std::collections::BTreeSet<u64>,
+}
+
+impl EarlyOrigins {
+    fn reserve(&mut self, token: u64, ticks: u64, seen: u64) {
+        let target = ticks.max(seen.saturating_add(1)).max(self.reserved_through.saturating_add(1));
+        self.pending.insert(token, target);
+        self.reserved_through = target;
+    }
+
+    fn retire(&mut self, token: u64) {
+        if token > self.retired_through {
+            self.out_of_order.insert(token);
+            while self.out_of_order.remove(&self.retired_through.saturating_add(1)) {
+                self.retired_through += 1;
+            }
+        }
+    }
+
+    fn ready(&self, token: u64, ticks: u64, period: u32) -> bool {
+        self.pending.get(&token).is_none_or(|&target| {
+            ticks >= target && token.saturating_sub(self.retired_through).saturating_sub(1) < u64::from(period)
+        })
+    }
+
+    fn admit(&mut self, token: u64) -> Option<u64> {
+        self.pending.remove(&token)
+    }
+}
+
+fn exact_early_origin() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("BLACKBEBE_EXACT_EARLY_ORIGIN").is_some_and(|v| v == "1"))
+}
 
 #[derive(Default)]
 struct Pace {
@@ -15,6 +98,8 @@ struct Pace {
     ticks: u64,
     ancillary: Vec<usize>,
     vblank_ancillary: Vec<usize>,
+    flip: FlipEvent,
+    early: EarlyOrigins,
     consumed: u64,
     late: u64,
     waits: u64,
@@ -41,11 +126,11 @@ pub fn qpc() -> i64 {
     t
 }
 
-fn record_origin(p: &mut Pace, token: u64) {
+fn record_origin(p: &mut Pace, token: u64, signaled: bool) {
     if p.history.len() == HISTORY {
         p.history.pop_front();
     }
-    p.history.push_back(Record { token, origin: qpc(), ..Default::default() });
+    p.history.push_back(Record { token, origin: if signaled { qpc() } else { 0 }, ..Default::default() });
 }
 
 fn with_record(token: u64, f: impl FnOnce(&mut Record)) {
@@ -60,6 +145,37 @@ pub fn present_called(token: u64, call: i64, ret: i64) {
         r.present_call = call;
         r.present_return = ret;
     });
+}
+
+pub fn wait_early_present_origin(token: u64) -> HRESULT {
+    if token == 0 || !exact_early_origin() { return 0; }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let clock = clock();
+    let mut pace = clock.pace.lock().unwrap();
+    loop {
+        if pace.early.ready(token, pace.ticks, pace.period) {
+            if let Some(target) = pace.early.admit(token) {
+                pace.consumed = pace.consumed.max(target);
+                if let Some(record) = pace.history.iter_mut().find(|r| r.token == token) {
+                    record.origin = qpc();
+                }
+            }
+            return 0;
+        }
+        let now = Instant::now();
+        if now >= deadline { return crate::E_FAIL; }
+        let left = deadline.saturating_duration_since(now).min(Duration::from_millis(100));
+        pace = clock.tick.wait_timeout(pace, left).unwrap().0;
+        drop(pace);
+        if let Some(device) = crate::device::device() {
+            if let Err(error) = unsafe { crate::device::state(device).pc.GetDeviceRemovedReason() } {
+                return error.code().0;
+            }
+        } else {
+            return crate::E_FAIL;
+        }
+        pace = clock.pace.lock().unwrap();
+    }
 }
 
 struct Clock {
@@ -90,7 +206,11 @@ fn run() {
         };
         std::thread::sleep(wait);
         let mut p = clock().pace.lock().unwrap();
-        if p.start.is_some() && p.interval_us > 0 {
+        if let Some(start) = p.start.filter(|_| p.interval_us > 0) {
+            if exact_early_origin() {
+                let elapsed = Duration::from_micros(p.interval_us as u64 * (p.ticks + 1) + p.offset_us as u64);
+                if Instant::now().saturating_duration_since(start) < elapsed { continue; }
+            }
             p.ticks += 1;
             for &e in p.ancillary.iter().chain(&p.vblank_ancillary) {
                 unsafe { windows_sys::Win32::System::Threading::SetEvent(e as *mut core::ffi::c_void) };
@@ -100,14 +220,49 @@ fn run() {
     }
 }
 
-pub fn presented(token: u64, gpu_done: i64, flip: i64) {
-    with_record(token, |r| {
-        r.gpu_done = gpu_done;
-        r.flip = flip;
-    });
-    let mut p = clock().pace.lock().unwrap();
+pub fn presented(token: u64, gpu_done: i64, flip: i64, host_ok: bool) {
+    let c = clock();
+    let mut p = c.pace.lock().unwrap();
+    let synthetic_flip = !p.flip.host_owned;
+    if let Some(record) = p.history.iter_mut().find(|r| r.token == token) {
+        record.gpu_done = gpu_done;
+        if synthetic_flip {
+            record.flip = flip;
+        }
+    }
     p.presented += 1;
-    clock().tick.notify_all();
+    if exact_early_origin() && host_ok && !p.flip.host_owned && token <= p.tokens {
+        p.early.retire(token);
+    }
+    c.tick.notify_all();
+}
+
+pub fn enable_host_display_flip_events() -> bool {
+    clock().pace.lock().unwrap().flip.enable_host()
+}
+
+pub fn display_flipped(token: u64, flip_qpc: i64) {
+    if flip_qpc <= 0 {
+        return;
+    }
+    let c = clock();
+    let mut p = c.pace.lock().unwrap();
+    if !p.flip.host_owned {
+        return;
+    }
+    if let Some(record) = p.history.iter_mut().find(|r| r.token == token) {
+        record.flip = flip_qpc;
+    }
+    if exact_early_origin() && token <= p.tokens {
+        p.early.retire(token);
+        c.tick.notify_all();
+    }
+    if p.flip.signal_host_flip() {
+        for &e in &p.flip.ancillary {
+            unsafe { windows_sys::Win32::System::Threading::SetEvent(e as *mut core::ffi::c_void) };
+        }
+        c.tick.notify_all();
+    }
 }
 
 pub fn report(frames: u64) {
@@ -164,7 +319,13 @@ pub unsafe extern "system" fn schedule_frame_event_x(_device: *mut crate::object
                 p.consumed = 0;
             }
         }
-        _ => p.vblank_ancillary = objects,
+        DISPLAY_VBLANK => p.vblank_ancillary = objects,
+        DISPLAY_FLIP if p.flip.host_owned => p.flip.schedule(objects, flags & 1 == 0),
+        DISPLAY_FLIP => {
+            p.flip.scheduled = true;
+            p.vblank_ancillary = objects;
+        }
+        _ => return crate::E_INVALIDARG,
     }
     0
 }
@@ -181,11 +342,12 @@ pub unsafe extern "system" fn wait_frame_event_x(_device: *mut crate::object::He
     let deadline = (timeout_ms != 0xFFFF_FFFF).then(|| Instant::now() + Duration::from_millis(timeout_ms as u64));
     let c = clock();
     let mut p = c.pace.lock().unwrap();
-    if p.start.is_none() {
+    if p.start.is_none() || event > DISPLAY_FLIP || (event == DISPLAY_FLIP && p.flip.host_owned && !p.flip.scheduled) {
         return crate::E_INVALIDARG;
     }
     let late_rule = std::env::var_os("BLACKBEBE_PACE_LATE").is_none_or(|v| v != "0");
     let seen = if event == ORIGIN && late_rule { p.consumed } else { p.ticks };
+    let exact = event == ORIGIN && exact_early_origin();
     if event == ORIGIN {
         p.waits += 1;
         if p.ticks > seen {
@@ -194,7 +356,12 @@ pub unsafe extern "system" fn wait_frame_event_x(_device: *mut crate::object::He
     }
     loop {
         let in_flight = p.tokens.saturating_sub(p.presented);
-        let ready = p.ticks > seen && (event != ORIGIN || in_flight < p.period as u64);
+        let ready = if event == DISPLAY_FLIP && p.flip.host_owned {
+            p.flip.pending()
+        } else {
+            let after = if exact { seen.max(p.early.reserved_through) } else { seen };
+            p.ticks > after && (event != ORIGIN || in_flight < p.period as u64)
+        };
         if ready {
             break;
         }
@@ -205,7 +372,11 @@ pub unsafe extern "system" fn wait_frame_event_x(_device: *mut crate::object::He
                     if event == ORIGIN && flags & 0x2 != 0 && !token.is_null() {
                         p.tokens += 1;
                         let t = p.tokens;
-                        record_origin(&mut p, t);
+                        if exact {
+                            let ticks = p.ticks;
+                            p.early.reserve(t, ticks, seen);
+                        }
+                        record_origin(&mut p, t, !exact);
                         unsafe { token.write(p.tokens) };
                     }
                     if let Some(l) = unsafe { list.as_ref() } {
@@ -220,11 +391,14 @@ pub unsafe extern "system" fn wait_frame_event_x(_device: *mut crate::object::He
         };
         p = c.tick.wait_timeout(p, left).unwrap().0;
     }
+    if event == DISPLAY_FLIP && p.flip.host_owned {
+        p.flip.consumed = p.flip.signals;
+    }
     if event == ORIGIN {
         p.consumed = p.ticks;
         p.tokens += 1;
         let t = p.tokens;
-        record_origin(&mut p, t);
+        record_origin(&mut p, t, true);
         if !token.is_null() {
             unsafe { token.write(p.tokens) };
         }
@@ -275,7 +449,7 @@ pub unsafe extern "system" fn get_frame_statistics_x(_device: *mut crate::object
         put(e, 8, &interval_us.to_le_bytes());
         put(e, 12, &period.to_le_bytes());
     }
-    if types & TYPE_FRAME_EVENT != 0 {
+    if types & TYPE_FRAME_EVENT != 0 && r.origin != 0 {
         let e = entry(&mut entries, TYPE_FRAME_EVENT);
         put(e, 16, &r.origin.to_le_bytes());
         put(e, 24, &r.origin.to_le_bytes());
@@ -315,4 +489,89 @@ pub unsafe extern "system" fn get_frame_statistics_x(_device: *mut crate::object
         }
     }
     if entries.is_empty() { S_FALSE } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EarlyOrigins, FlipEvent, Pace};
+
+    #[test]
+    fn early_tokens_have_distinct_origins_and_do_not_spend_their_own_slot() {
+        let mut origin = EarlyOrigins::default();
+        origin.reserve(1, 100, 100);
+        origin.reserve(2, 100, 100);
+        assert!(origin.ready(3, 100, 1));
+        assert_eq!(origin.reserved_through, 102);
+        assert!(!origin.ready(1, 100, 1));
+        assert!(origin.ready(1, 101, 1));
+        assert_eq!(origin.admit(1), Some(101));
+        assert!(!origin.ready(2, 102, 1));
+        origin.retire(1);
+        assert!(origin.ready(2, 102, 1));
+        assert_eq!(origin.admit(2), Some(102));
+    }
+
+    #[test]
+    fn queued_retirements_cannot_hide_an_older_missing_frame() {
+        let mut origin = EarlyOrigins::default();
+        origin.reserve(4, 101, 100);
+        origin.retire(3);
+        origin.retire(2);
+        origin.retire(3);
+        assert_eq!(origin.retired_through, 0);
+        assert!(!origin.ready(4, 101, 3));
+        origin.retire(1);
+        assert_eq!(origin.retired_through, 3);
+        assert!(origin.ready(4, 101, 3));
+    }
+
+    #[test]
+    fn host_flip_cannot_be_signaled_by_a_frame_tick_or_queue_ack() {
+        let mut pace = Pace::default();
+        assert!(pace.flip.enable_host());
+        pace.flip.schedule(vec![42], true);
+        pace.ticks = 3;
+        pace.presented = 1;
+        assert!(!pace.flip.pending());
+        assert!(pace.flip.signal_host_flip());
+        assert!(pace.flip.pending());
+        pace.flip.consumed = pace.flip.signals;
+        assert!(!pace.flip.pending());
+    }
+
+    #[test]
+    fn only_observed_display_completion_releases_a_flip_wait() {
+        use super::{DISPLAY_FLIP, ORIGIN, S_FALSE, display_flipped, enable_host_display_flip_events, presented, schedule_frame_event_x, set_frame_interval_x, wait_frame_event_x};
+        use std::ptr::{null, null_mut};
+        assert!(enable_host_display_flip_events());
+        unsafe {
+            assert_eq!(set_frame_interval_x(null_mut(), null_mut(), 33_333, 3, 0), S_FALSE);
+            assert_eq!(schedule_frame_event_x(null_mut(), ORIGIN, 0, null(), 0), 0);
+            assert_eq!(schedule_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), 0), 0);
+            let poll = || wait_frame_event_x(null_mut(), DISPLAY_FLIP, 0, null(), 0, null_mut());
+            assert_eq!(poll(), S_FALSE);
+            presented(1, 100, 120, true);
+            assert_eq!(poll(), S_FALSE);
+            display_flipped(1, 0);
+            assert_eq!(poll(), S_FALSE);
+            display_flipped(1, 130);
+            assert_eq!(poll(), 0);
+            assert_eq!(poll(), S_FALSE);
+        }
+    }
+
+    #[test]
+    fn host_flip_requires_enabled_schedule_and_cannot_switch_after_schedule() {
+        let mut flip = FlipEvent::default();
+        assert!(flip.enable_host());
+        assert!(!flip.signal_host_flip());
+        flip.schedule(vec![], false);
+        assert!(!flip.signal_host_flip());
+        flip.schedule(vec![], true);
+        assert!(flip.signal_host_flip());
+        let mut legacy = FlipEvent::default();
+        legacy.schedule(vec![], true);
+        assert!(!legacy.enable_host());
+        assert!(!legacy.signal_host_flip());
+    }
 }

@@ -155,6 +155,7 @@ impl Resolver {
             let index = self.load_image(&local).ok()?;
             return match self.images[index].export(name)?.clone() {
                 Exported::Address(a) if key == "xboxbvhbuilder.dll" => Some(by_name.map_or(a, |n| crate::rtbuild::hook(n, a))),
+                Exported::Address(a) if key == "bink2scarlett.dll" => Some(by_name.map_or(a, |n| crate::binktrace::hook(n, a))),
                 Exported::Address(a) => Some(a),
                 Exported::Forwarder(f) => {
                     let (to, func) = f.split_once('.')?;
@@ -235,6 +236,10 @@ impl Resolver {
 
     pub fn export_of(&mut self, index: usize, name: &ImportName) -> Option<usize> {
         match self.images[index].export(name)?.clone() {
+            Exported::Address(a) if self.images[index].name == "bink2scarlett.dll" => Some(match name {
+                ImportName::Name { name, .. } => crate::binktrace::hook(name, a),
+                ImportName::Ordinal(_) => a,
+            }),
             Exported::Address(a) => Some(a),
             Exported::Forwarder(f) => {
                 let (to, func) = f.split_once('.')?;

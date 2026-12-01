@@ -87,6 +87,7 @@ pub struct State {
     pub initial: u32,
     pub pc: Mutex<Option<ID3D12Resource>>,
     pub committed: Option<(u64, u32)>,
+    pub(crate) committed_heap_type: Option<u32>,
 }
 
 pub unsafe fn state(resource: *const Header) -> &'static State {
@@ -107,7 +108,33 @@ fn now_live(object: *mut Header) {
     LIVE.lock().unwrap().get_or_insert_with(Default::default).insert(object as usize);
 }
 
+mod buffer_ranges;
+
 static BY_ADDRESS: Mutex<BTreeMap<(u64, usize), ()>> = Mutex::new(BTreeMap::new());
+static WRITABLE_BUFFER_RANGES: Mutex<buffer_ranges::BufferRanges> = Mutex::new(buffer_ranges::BufferRanges::new());
+
+pub(crate) struct RootBufferOwner {
+    pub object: *mut Header,
+    pub start: u64,
+    pub width: u64,
+}
+
+impl Drop for RootBufferOwner {
+    fn drop(&mut self) {
+        unsafe { object::unkeep(self.object) };
+    }
+}
+
+pub(crate) fn root_buffer_owner(va: u64) -> Result<Option<RootBufferOwner>, &'static str> {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel};
+    let ranges = WRITABLE_BUFFER_RANGES.lock().unwrap();
+    let Some((ptr, start, width)) = ranges.unique(va)? else { return Ok(None) };
+    let object = ptr as *mut Header;
+    let refs = unsafe { &(*object).refs };
+    refs.try_update(AcqRel, Acquire, |n| (n != 0).then(|| n.checked_add(1)).flatten())
+        .map_err(|_| "containing buffer is being released")?;
+    Ok(Some(RootBufferOwner { object, start, width }))
+}
 
 pub fn at_address(va: u64) -> Vec<*mut Header> {
     BY_ADDRESS.lock().unwrap().range((va, 0)..=(va, usize::MAX)).map(|((_, p), _)| *p as *mut Header).collect()
@@ -147,6 +174,44 @@ pub fn buffer_objects_containing(va: u64) -> Vec<(*mut Header, u64, u64)> {
     out
 }
 
+pub(crate) fn indirect_gpu_alias(va: u64, bytes: u64) -> Result<Option<(ID3D12Resource, u64)>, &'static str> {
+    let ranges = WRITABLE_BUFFER_RANGES.lock().unwrap();
+    let Some((ptr, offset)) = ranges.unique_covering(va, bytes, |ptr| crate::draw::gpu_written(ptr as *mut Header))? else {
+        return Ok(None);
+    };
+    let object = ptr as *const Header;
+    if unsafe { (*object).refs.load(std::sync::atomic::Ordering::Acquire) } == 0 {
+        return Err("GPU-written indirect alias is being released");
+    }
+    let s = unsafe { state(object) };
+    let res = s.pc.try_lock().map_err(|_| "indirect alias host buffer is busy")?.clone().ok_or("GPU-written indirect alias has no host buffer")?;
+    drop(ranges);
+    if offset.checked_add(bytes).is_none_or(|end| end > unsafe { res.GetDesc() }.Width) {
+        return Err("GPU-written indirect alias exceeds its host buffer");
+    }
+    Ok(Some((res, offset)))
+}
+
+pub(crate) fn selector_gpu_source(va: u64, bytes: u64) -> Result<Option<(usize, u64, u64, ID3D12Resource)>, &'static str> {
+    let end = va.checked_add(bytes).ok_or("selector source range overflow")?;
+    let map = BY_ADDRESS.lock().unwrap();
+    let mut found = None;
+    for (n, ((start, ptr), _)) in map.range(..(end, 0)).rev().enumerate() {
+        if n == 65_536 { return Err("selector source ownership search exceeds its bound"); }
+        let obj = *ptr as *mut Header;
+        let s = unsafe { state(obj) };
+        if s.desc.dimension != DIMENSION_BUFFER || start.saturating_add(s.desc.width) <= va || !crate::draw::gpu_written(obj) {
+            continue;
+        }
+        if *start > va || start.saturating_add(s.desc.width) < end || found.is_some() {
+            return Err("ambiguous selector source GPU ownership");
+        }
+        let res = s.pc.try_lock().map_err(|_| "selector host resource is busy")?.clone().ok_or("GPU-authored selector has no retained host buffer")?;
+        found = Some((*ptr, *start, s.desc.width, res));
+    }
+    Ok(found)
+}
+
 pub fn describe_address(va: u64) -> String {
     let mapped = crate::gpupages::translate(va).is_some();
     let m = BY_ADDRESS.lock().unwrap();
@@ -167,10 +232,12 @@ unsafe fn destroy(this: *mut Header) {
         if let Some(l) = LIVE.lock().unwrap().as_mut() {
             l.remove(&(this as usize));
         }
-        let mut s = Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read());
-        let pc_raw = s.pc.get_mut().unwrap().as_ref().map(|r| windows::core::Interface::as_raw(r) as usize);
-        crate::descriptors::release_resource(this as usize, pc_raw);
-        BY_ADDRESS.lock().unwrap().remove(&(s.va, this as usize));
+        let va = state(this).va;
+        BY_ADDRESS.lock().unwrap().remove(&(va, this as usize));
+        WRITABLE_BUFFER_RANGES.lock().unwrap().remove(va, this as usize);
+        let s = Box::from_raw(((this as *const u8).add(STATE_AT) as *const *mut State).read());
+        crate::descriptors::release_resource(this as usize);
+        crate::draw::release_resource_tracking(this as usize);
         if let Some((attributes, _)) = s.committed {
             bb_xmem::XMemFree(s.va as *mut c_void, attributes);
         }
@@ -243,12 +310,19 @@ fn make(va: u64, desc: ResourceDesc1, initial: u32, riid: *const Guid, out: *mut
     make_with(va, desc, initial, None, riid, out)
 }
 
-fn make_with(va: u64, desc: ResourceDesc1, initial: u32, committed: Option<(u64, u32)>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+fn make_with(va: u64, desc: ResourceDesc1, initial: u32, committed: Option<(u64, u32, u32)>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     let object = object::new_object(table(), SIZE);
-    let s = State { va, desc, initial, pc: Mutex::new(None), committed };
+    let s = State {
+        va, desc, initial, pc: Mutex::new(None),
+        committed: committed.map(|(attrs, flags, _)| (attrs, flags)),
+        committed_heap_type: committed.map(|(_, _, ty)| ty),
+    };
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     BY_ADDRESS.lock().unwrap().insert((va, object as usize), ());
     now_live(object);
+    if desc.dimension == DIMENSION_BUFFER {
+        WRITABLE_BUFFER_RANGES.lock().unwrap().insert(va, object as usize, desc.width);
+    }
     static SHOWN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         let d = desc;
@@ -559,7 +633,7 @@ pub fn internal(va: u64, desc: ResourceDesc) -> *mut Header {
         return p as *mut Header;
     }
     let object = object::new_object(table(), SIZE);
-    let s = State { va, desc: ResourceDesc1::from_desc(desc), initial: 0, pc: Mutex::new(None), committed: None };
+    let s = State { va, desc: ResourceDesc1::from_desc(desc), initial: 0, pc: Mutex::new(None), committed: None, committed_heap_type: None };
     unsafe { ((object as *mut u8).add(STATE_AT) as *mut *mut State).write(Box::into_raw(Box::new(s))) };
     BY_ADDRESS.lock().unwrap().insert((va, object as usize), ());
     now_live(object);
@@ -591,7 +665,7 @@ unsafe fn committed(heap: *const crate::device::HeapProperties, heap_flags: u32,
     if SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
         crate::trace(format_args!("committed resource: heap type {}, flags {heap_flags:#x}, {} bytes at {va:#x}", h.heap_type, l.size));
     }
-    make_with(va, desc, initial, Some((attributes, heap_flags)), riid, out)
+    make_with(va, desc, initial, Some((attributes, heap_flags, h.heap_type)), riid, out)
 }
 
 pub unsafe extern "system" fn create_committed_resource(_d: *mut Header, heap: *const crate::device::HeapProperties, flags: u32, desc: *const ResourceDesc, initial: u32, _clear: *const c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {

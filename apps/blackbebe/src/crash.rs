@@ -146,11 +146,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             .collect();
         eprintln!("Blackbebe: {} ({code:#x}) at {}{extra}; bytes {bytes}", describe(code), place(at));
         let context = unsafe { &*(*info).ContextRecord };
-        if code == 0xC000_0005 {
-            eprintln!("Blackbebe:   {}", bb_xmem::physical::history_of(record.ExceptionInformation[1]));
-        }
-        crate::apitrace::dump();
-        bb_xmem::physical::report_aliases();
         eprintln!(
             "Blackbebe:   AMD instructions carried out so far: CLZERO {}, SSE4a {}, MONITORX {}, MWAITX {}, CLWB {}",
             crate::amd::CLZERO.load(Relaxed),
@@ -165,6 +160,11 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         );
         let frames: Vec<String> = stack(context).into_iter().map(place).collect();
         eprintln!("Blackbebe:   called from {}", frames.join(" <- "));
+        if code == 0xC000_0005 {
+            eprintln!("Blackbebe:   {}", bb_xmem::physical::history_of(record.ExceptionInformation[1]));
+        }
+        crate::apitrace::dump();
+        bb_xmem::physical::report_aliases();
     }
     CONTINUE_SEARCH
 }

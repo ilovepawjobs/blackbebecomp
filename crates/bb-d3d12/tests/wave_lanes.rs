@@ -708,6 +708,87 @@ fn translated_float_to_integer_conversions_saturate() {
     }
 }
 
+#[test]
+fn scalar_carry_and_borrow_preserve_aliases_and_chained_scc() {
+    let Some((dev, queue)) = (unsafe { device() }) else { return };
+    let cases = [
+        (0u32, 0u32, false),
+        (0, 0, true),
+        (u32::MAX, 0, true),
+        (u32::MAX, u32::MAX, true),
+        (0, u32::MAX, true),
+        (0x7fff_ffff, 1, false),
+        (0x8000_0000, u32::MAX, false),
+        (1, 1, true),
+    ];
+    for wave32 in [false, true] {
+        for subtract in [false, true] {
+            let opcode = if subtract { 5 } else { 4 };
+            for destination in [4u32, 5, 8] {
+                for (a, b, carry) in cases {
+                    let words = [
+                        0xbe84_03ff, a,
+                        0xbe85_03ff, b,
+                        if carry { 0xbf06_8080 } else { 0xbf06_8180 },
+                        0x8000_0000 | opcode << 23 | destination << 16 | 5 << 8 | 4,
+                        0x8509_8081,
+                        0x8000_0000 | opcode << 23 | 10 << 16 | 128 << 8 | destination,
+                        0xbf81_0000,
+                    ];
+                    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                    let code = bb_shader::decode::decode(&bytes).unwrap();
+                    let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], wave32, false).unwrap();
+                    let h = t.hlsl(0);
+                    let end = h.rfind('}').unwrap();
+                    let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4(bb_gidx * 16u, uint4(s{destination}, s9, s10, scc));\n}}\n", &h[..end]);
+                    let (first, flag1) = if subtract { a.overflowing_sub(b) } else { a.overflowing_add(b) };
+                    let (first, flag2) = if subtract { first.overflowing_sub(u32::from(carry)) } else { first.overflowing_add(u32::from(carry)) };
+                    let flag = u32::from(flag1 || flag2);
+                    let (second, next) = if subtract { first.overflowing_sub(flag) } else { first.overflowing_add(flag) };
+                    let expected = [first, flag, second, u32::from(next)];
+                    let output = unsafe { run(&dev, &queue, &h, 64, 1) }.expect("translated scalar carry shader executes");
+                    for (lane, value) in output.iter().enumerate() {
+                        assert_eq!(*value, expected, "wave32 {wave32}, subtract {subtract}, destination {destination}, inputs {a:#x}/{b:#x}/{carry}, lane {lane}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn byte_permute_matches_all_256_selectors_on_the_gpu() {
+    let (dev, queue) = (unsafe { device() }).expect("D3D12 device");
+    let words = [
+        0x7e02_02ffu32, 0x06f4_8281, 0x7e04_02ff, 0x8e7c_6503,
+        0xd746_0000, 0x0401_0c08, 0xd569_0000, 0x0201_ff00, 0x0101_0101,
+        0xd744_0003, 0x0402_0501, 0xd744_0004, 0x03fe_0501, 0x0704_0200,
+        0xbf81_0000,
+    ];
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let code = bb_shader::decode::decode(&bytes).unwrap();
+    let t = bb_shader::translate::translate_compute_wave(&code, 8 << 1 | 1 << 7, [64, 1, 1], true, false).unwrap();
+    let h = t.hlsl(0);
+    let at = h.rfind('}').unwrap();
+    let h = format!("RWByteAddressBuffer o : register(u0);\n{}    o.Store4((bb_gid.x * 64u + bb_gidx) * 16u, uint4(v3, v4, v0, 0u));\n}}\n", &h[..at]);
+    let output = unsafe { run(&dev, &queue, &h, 64, 4) }.expect("translated byte permute shader executes");
+    assert_eq!(output.len(), 256);
+    let input = [0x03u8, 0x65, 0x7c, 0x8e, 0x81, 0x82, 0xf4, 0x06];
+    for (selector, actual) in output.iter().enumerate() {
+        let v = match selector {
+            0..=7 => input[selector],
+            8..=11 => if input[(selector - 8) * 2 + 1] & 0x80 != 0 { 0xff } else { 0 },
+            12 => 0,
+            _ => 0xff,
+        };
+        let perm = u32::from_le_bytes([v; 4]);
+        let ordered = u32::from_le_bytes([input[0], input[2], input[4], input[7]]);
+        let mask = u32::from_le_bytes([selector as u8; 4]);
+        assert_eq!(*actual, [perm, ordered, mask, 0], "selector {selector}");
+    }
+}
+
 fn mesh_readback(mut h: String, capture: &str) -> String {
     let a = h.find("[outputtopology(").unwrap();
     let b = a + h[a..].find('\n').unwrap() + 1;

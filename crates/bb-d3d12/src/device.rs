@@ -251,6 +251,7 @@ pub unsafe extern "system" fn D3D12XboxCreateDevice(_adapter: *mut c_void, param
     if made.0.is_null() {
         return crate::E_FAIL;
     }
+    crate::draw::selector_probe::start_if_enabled();
     if device_out.is_null() {
         return S_OK;
     }

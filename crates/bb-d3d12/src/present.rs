@@ -73,9 +73,29 @@ pub struct PlaneParameters {
     pub flags: u32,
 }
 
-unsafe fn log_planes(plane_count: u32, planes: *const PlaneParameters) {
+#[repr(C)]
+pub struct PresentParameters {
+    pub immediate_threshold_percent: f32,
+    pub view_count: u32,
+    pub extended_desc_count: u32,
+    pub extended_descs: *const u8,
+    pub flags: u32,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<PlaneParameters>() == 0x48);
+    assert!(std::mem::offset_of!(PlaneParameters, flags) == 0x40);
+    assert!(std::mem::size_of::<PresentParameters>() == 0x20);
+    assert!(std::mem::offset_of!(PresentParameters, extended_descs) == 0x10);
+    assert!(std::mem::offset_of!(PresentParameters, flags) == 0x18);
+};
+
+unsafe fn log_planes(plane_count: u32, planes: *const PlaneParameters, params: *const PresentParameters) {
     static LAST: Mutex<(String, u32)> = Mutex::new((String::new(), 0));
-    let mut text = format!("{plane_count} planes");
+    let mut text = match unsafe { params.as_ref() } {
+        Some(p) => format!("{plane_count} planes, present flags {:#x}, {} views, {} extended present descriptors", p.flags, p.view_count, p.extended_desc_count),
+        None => format!("{plane_count} planes, default present parameters"),
+    };
     if !planes.is_null() {
         for i in 0..plane_count.min(4) as usize {
             let p = unsafe { &*planes.add(i) };
@@ -159,7 +179,14 @@ fn make_chain(queue: &ID3D12CommandQueue, width: u64, height: u32, format: u32) 
     }
 }
 
-fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, height: u32, format: u32, token: u64) {
+struct PresentRoute {
+    token: u64,
+    plane_count: u32,
+    resource_count: u32,
+    guest: usize,
+}
+
+fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, height: u32, format: u32, route: PresentRoute) {
     let _t = crate::timing::timed(crate::timing::SHOW);
     let gpu_done = crate::frames::qpc();
     let mut c = CHAIN.lock().unwrap();
@@ -167,23 +194,25 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
         *c = make_chain(queue, width, height, format);
     }
     let Some(chain) = c.as_mut() else { return };
+    let host_ok;
     unsafe {
         let index = chain.swap.GetCurrentBackBufferIndex();
         let Ok(back) = chain.swap.GetBuffer::<ID3D12Resource>(index) else { return };
         let _ = chain.allocator.Reset();
         let _ = chain.list.Reset(&chain.allocator, None);
+        let copied = source.is_some() && width == chain.width && height == chain.height;
         if let Some(src) = source.as_ref() {
             if std::env::var_os("BLACKBEBE_CAPTURE_SCREEN").is_none() {
                 capture(queue, src, width, height);
             }
             chain.list.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)]);
-            let same = width == chain.width && height == chain.height;
-            if same {
+            if copied {
                 chain.list.CopyResource(&back, src);
             }
             chain.list.ResourceBarrier(&[transition(src, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
         }
-        if crate::list::close_piece(&chain.list).is_ok() {
+        let submitted = crate::list::close_piece(&chain.list).is_ok();
+        if submitted {
             queue.ExecuteCommandLists(&[Some(chain.list.cast::<ID3D12CommandList>().unwrap())]);
             crate::diagnose::removed_after("ExecuteCommandLists of the copy to the window");
         }
@@ -210,7 +239,21 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
         if std::env::var_os("BLACKBEBE_CAPTURE_SCREEN").is_some() && source.is_some() {
             capture(queue, &back, chain.width, chain.height);
         }
+        let frame = PRESENTS.load(Relaxed) + 1;
+        if crate::framenotes::video_frame(frame) {
+            let path = crate::draw::crash_dir().join(format!("video-window-{frame}.bmp"));
+            save_frame_scaled(queue, &back, chain.width, chain.height, path.into_os_string(), false, frame, 4);
+        }
         let r = chain.swap.Present(1, DXGI_PRESENT(0));
+        host_ok = submitted && copied && r.0 == 0;
+        if crate::framenotes::video_frame(frame) {
+            let host = source.as_ref().map_or(0, |p| p.as_raw() as usize);
+            crate::warn(format_args!(
+                "present-route frame {frame} token {:#x} planes {} plane0_resources {} guest {:#x} host {host:#x} input {width}x{height} format {format} backbuffer {} {}x{} copy_submitted {} dxgi {:#010x}",
+                route.token, route.plane_count, route.resource_count, route.guest,
+                index, chain.width, chain.height, submitted && copied, r.0 as u32
+            ));
+        }
         crate::diagnose::removed_after("Present to the window");
         if r.is_err() && PRESENTS.load(Relaxed) < 3 {
             crate::trace(format_args!("PresentX: Present failed: {r:?}"));
@@ -313,7 +356,7 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
             f(300);
         }
     }
-    crate::frames::presented(token, gpu_done, crate::frames::qpc());
+    crate::frames::presented(route.token, gpu_done, crate::frames::qpc(), host_ok);
 }
 
 pub static SHOWN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
@@ -322,7 +365,7 @@ pub fn is_shown(r: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> boo
     SHOWN.lock().unwrap().contains(&(windows::core::Interface::as_raw(r) as usize))
 }
 
-pub unsafe extern "system" fn present_x(queue: *mut Header, plane_count: u32, planes: *const PlaneParameters, _params: *const u8) -> HRESULT {
+pub unsafe extern "system" fn present_x(queue: *mut Header, plane_count: u32, planes: *const PlaneParameters, params: *const PresentParameters) -> HRESULT {
     let _t = crate::timing::timed(crate::timing::PRESENT_X);
     PRESENT_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Relaxed);
     let call = crate::frames::qpc();
@@ -334,10 +377,19 @@ pub unsafe extern "system" fn present_x(queue: *mut Header, plane_count: u32, pl
             crate::warn(format_args!("present {} on queue {queue:p}: plane 0 resource {r:#x} PC {:?} ({plane_count} planes)", N.load(Relaxed), pc.map(|p| windows::core::Interface::as_raw(&p))));
         }
     }
-    unsafe { log_planes(plane_count, planes) };
-    let token = unsafe { planes.as_ref().filter(|_| plane_count > 0).map(|p| p.token).unwrap_or(0) };
-    let resource = unsafe {
-        planes.as_ref().filter(|p| plane_count > 0 && p.resource_count > 0 && !p.resources.is_null()).map(|p| *p.resources)
+    unsafe { log_planes(plane_count, planes, params) };
+    let first = if plane_count > 0 { unsafe { planes.as_ref() } } else { None };
+    let token = first.map_or(0, |p| p.token);
+    if plane_count == 1 {
+        let result = crate::frames::wait_early_present_origin(token);
+        if result < 0 { return result; }
+    }
+    let resource = first.filter(|p| p.resource_count > 0 && !p.resources.is_null()).map(|p| unsafe { *p.resources });
+    let route = PresentRoute {
+        token,
+        plane_count,
+        resource_count: first.map_or(0, |p| p.resource_count),
+        guest: resource.map_or(0, |p| p as usize),
     };
     let (pc_res, width, height, format) = match resource {
         Some(r) if !r.is_null() => {
@@ -356,7 +408,7 @@ pub unsafe extern "system" fn present_x(queue: *mut Header, plane_count: u32, pl
     }
     let q = unsafe { crate::queue::state(queue) };
     let pcq = q.pc.clone();
-    q.worker.send(crate::sched::Work::Then(Box::new(move || show(&pcq, pc_res, width, height, format, token))));
+    q.worker.send(crate::sched::Work::Then(Box::new(move || show(&pcq, pc_res, width, height, format, route))));
     crate::frames::present_called(token, call, crate::frames::qpc());
     S_OK
 }
@@ -387,6 +439,10 @@ fn capture(queue: &ID3D12CommandQueue, source: &ID3D12Resource, width: u64, heig
 }
 
 fn save_frame(queue: &ID3D12CommandQueue, source: &ID3D12Resource, width: u64, height: u32, path: std::ffi::OsString, stats: bool, frame: u64) {
+    save_frame_scaled(queue, source, width, height, path, stats, frame, 1);
+}
+
+fn save_frame_scaled(queue: &ID3D12CommandQueue, source: &ID3D12Resource, width: u64, height: u32, path: std::ffi::OsString, stats: bool, frame: u64, scale: usize) {
     let Some(device) = crate::device::device() else { return };
     unsafe {
         let pc = &crate::device::state(device).pc;
@@ -456,7 +512,7 @@ fn save_frame(queue: &ID3D12CommandQueue, source: &ID3D12Resource, width: u64, h
             readback.Unmap(0, None);
             return;
         }
-        let (w, h) = (width as usize, height as usize);
+        let (w, h) = ((width as usize).div_ceil(scale), (height as usize).div_ceil(scale));
         let pitch = footprint.Footprint.RowPitch as usize;
         let row = (w * 3).next_multiple_of(4);
         let mut bmp = Vec::with_capacity(54 + row * h);
@@ -473,15 +529,16 @@ fn save_frame(queue: &ID3D12CommandQueue, source: &ID3D12Resource, width: u64, h
         bmp.extend_from_slice(&[0u8; 24]);
         let bytes = std::slice::from_raw_parts(p as *const u8, total as usize);
         for y in (0..h).rev() {
-            let line = &bytes[y * pitch..y * pitch + w * 4];
+            let line = &bytes[y * scale * pitch..y * scale * pitch + width as usize * 4];
             for x in 0..w {
-                bmp.extend_from_slice(&[line[x * 4 + 2], line[x * 4 + 1], line[x * 4]]);
+                let x = x * scale * 4;
+                bmp.extend_from_slice(&[line[x + 2], line[x + 1], line[x]]);
             }
             bmp.resize(bmp.len() + (row - w * 3), 0);
         }
+        let first: [u8; 4] = bytes[..4].try_into().unwrap();
         readback.Unmap(0, None);
-        let first = &bytes[0..4];
-        crate::trace(format_args!("capture: frame saved to {} (first pixel RGBA {:?})", std::path::Path::new(&path).display(), first));
+        crate::trace(format_args!("capture: frame saved to {} (first pixel RGBA {first:?})", std::path::Path::new(&path).display()));
         let _ = std::fs::write(&path, bmp);
     }
 }

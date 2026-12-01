@@ -83,7 +83,7 @@ pub fn dump() {
         return;
     }
     let Ok(r) = RING.try_lock() else { return };
-    let names = NAMES.lock().unwrap();
+    let Ok(names) = NAMES.try_lock() else { return };
     let (next, entries) = &*r;
     eprintln!("api: the last {} of {} traced calls:", entries.len(), LOGGED.load(Relaxed));
     let order: Vec<usize> = if entries.len() < RING_SIZE { (0..entries.len()).collect() } else { (0..RING_SIZE).map(|i| (next + i) % RING_SIZE).collect() };

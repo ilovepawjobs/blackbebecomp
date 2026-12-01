@@ -18,6 +18,7 @@ pub mod frames;
 pub mod gpupages;
 pub mod heap;
 mod indirect;
+mod mesh_warm;
 pub mod bigalloc;
 pub mod list;
 pub mod rt;

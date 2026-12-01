@@ -464,8 +464,8 @@ impl Tx {
     }
 
     pub(super) fn permlane(&mut self, i: &Instr) -> Result<(), Error> {
-        if i.bits(10, 8) != 0 || i.bits(63, 59) != 0 || i.bits(15, 15) != 0 || i.bits(14, 13) != 0 {
-            return err(format!("{} with ABS/NEG/OMOD/clamp or reserved OP_SEL bits is not written yet", i.name));
+        if i.bits(10, 8) != 0 || i.bits(63, 59) != 0 || i.bits(15, 15) != 0 {
+            return err(format!("{} with ABS/NEG/OMOD/clamp is not written yet", i.name));
         }
         let fi = i.bits(11, 11) == 1;
         let bc = i.bits(12, 12) == 1;
@@ -577,7 +577,7 @@ impl Tx {
             if !r && !w {
                 continue;
             }
-            if r && self.lanes_differ(v) {
+            if r && self.lanes_differ(v) && !self.local_spill_overwrite(i, v) {
                 return err(format!("{} reads v{v} while lanes of it hold SGPR spills (V_WRITELANE) the PC keeps apart: not written yet", i.name));
             }
             if w {
@@ -591,6 +591,15 @@ impl Tx {
             }
         }
         Ok(())
+    }
+
+    fn local_spill_overwrite(&self, i: &Instr, register: u32) -> bool {
+        if self.stage != Stage::Pixel || !(local_arithmetic(i) || local_accumulate(i)) {
+            return false;
+        }
+        let Some((code, index, false)) = self.h4.program() else { return false };
+        let Some(&k) = index.get(&i.at) else { return false };
+        local_overwrite(&code, k, register, &self.branch_targets)
     }
 
     pub(super) fn writelane(&mut self, i: &Instr) -> Result<(), Error> {
@@ -1046,6 +1055,46 @@ fn mimg_addr_count(i: &Instr) -> u32 {
     c
 }
 
+fn local_arithmetic(i: &Instr) -> bool {
+    matches!(i.format, Format::Vop1 | Format::Vop2 | Format::Vop3a)
+        && whole_write(i)
+        && matches!(i.name,
+            "V_ADD_F32" | "V_SUB_F32" | "V_SUBREV_F32" | "V_MUL_F32" |
+            "V_FLOOR_F32" | "V_FRACT_F32" | "V_SIN_F32" | "V_COS_F32" |
+            "V_FMA_F32" | "V_MIN_F32" | "V_MAX_F32" | "V_SQRT_F32" |
+            "V_CNDMASK_B32" | "V_MOV_B32"
+        )
+}
+
+fn local_accumulate(i: &Instr) -> bool {
+    i.format == Format::Vop2 && i.name == "V_FMAC_F32" && !matches!(i.bits(8, 0), 233 | 234 | 249 | 250)
+}
+
+fn local_exec_unchanged(i: &Instr) -> bool {
+    local_arithmetic(i) || matches!(i.name,
+        "S_WAITCNT" | "S_CLAUSE" | "V_FMAC_F32" | "V_LSHRREV_B64" | "IMAGE_SAMPLE_D"
+    )
+}
+
+fn local_overwrite(code: &[Instr], k: usize, register: u32, targets: &std::collections::HashSet<usize>) -> bool {
+    if targets.contains(&k) {
+        return false;
+    }
+    for j in (k.saturating_sub(64)..k).rev() {
+        let i = &code[j];
+        if !local_exec_unchanged(i) || i.at + 4 * i.words.len() != code[j + 1].at {
+            return false;
+        }
+        if local_arithmetic(i) && match i.format { Format::Vop3a => i.bits(7, 0), _ => i.bits(24, 17) } == register {
+            return true;
+        }
+        if targets.contains(&j) {
+            return false;
+        }
+    }
+    false
+}
+
 fn whole_write(i: &Instr) -> bool {
     let n = i.name;
     let sixteen = ["_F16", "_I16", "_U16", "_B16"].iter().any(|t| n.ends_with(t)) || n.starts_with("V_PK_") || n.contains("_F16_") || n.contains("MIX");
@@ -1164,6 +1213,68 @@ mod tests {
     }
 
     #[test]
+    fn permlane_reserved_opsel_bits_preserve_the_defined_controls() {
+        for opcode in [0xd7770000, 0xd7780000] {
+            for controls in 0..4 {
+                let make = |reserved: u32| [
+                    0x7e020300,
+                    0x7d840281,
+                    0xbe823c6a,
+                    opcode | controls << 11 | reserved << 13, 0x02010101,
+                    0xbefe0302,
+                    0xbf810000,
+                ];
+                let expected = run(&make(0), [32, 1, 1], true).unwrap();
+                for reserved in 1..4 {
+                    assert_eq!(run(&make(reserved), [32, 1, 1], true).unwrap(), expected);
+                }
+                let pixel32 = |reserved: u32| {
+                    let words = [
+                        0x7e020285, 0x7e000289,
+                        opcode | controls << 11 | reserved << 13, 0x02010101,
+                        0xf800080f, 0x00000000, 0xbf810000,
+                    ];
+                    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+                    let code = crate::decode::decode(&bytes).unwrap();
+                    crate::translate::translate_exports_wave(Stage::Pixel, &code, &[], None, Some(true)).unwrap().hlsl(0)
+                };
+                let expected = pixel32(0);
+                for reserved in 1..4 {
+                    assert_eq!(pixel32(reserved), expected);
+                }
+                for wave32 in [false, true] {
+                    let make = |reserved: u32| [
+                        0x7e040300,
+                        opcode | 3 | controls << 11 | reserved << 13, 0x03058302,
+                        0xbf810000,
+                    ];
+                    let expected = run(&make(0), [64, 1, 1], wave32).unwrap();
+                    for reserved in 1..4 {
+                        assert_eq!(run(&make(reserved), [64, 1, 1], wave32).unwrap(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permlane_keeps_data_modifiers_refused() {
+        for opcode in [0xd7770000, 0xd7780000] {
+            for bit in [8, 9, 10, 15, 59, 60, 61, 62, 63] {
+                let modifier = 1u64 << bit;
+                let words = [
+                    0x7e020300,
+                    opcode | 0x7800 | modifier as u32,
+                    0x02010101 | (modifier >> 32) as u32,
+                    0xbf810000,
+                ];
+                let error = run(&words, [32, 1, 1], true).unwrap_err();
+                assert!(error.contains("with ABS/NEG/OMOD/clamp"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn permlane_pixel_wave32() {
         let make = |op: u32, flags: u32, masked: bool| {
             let mut w = vec![0x7e020285, 0x7e000289];
@@ -1196,8 +1307,8 @@ mod tests {
         assert!(h_fi0_bc1.contains("if (bb_ex) v0 = pe16 != 0u ? pl16 : 0u;"), "{h_fi0_bc1}");
         let h_fi1_bc0 = tr(&make(0xd7780000, 1 << 11, true), Some(true)).unwrap();
         assert!(h_fi1_bc0.contains("if (bb_ex) v0 = pl16;") && !h_fi1_bc0.contains("pe16"), "{h_fi1_bc0}");
-        let h_reserved = tr(&make(0xd7780000, 1 << 13, false), Some(true));
-        assert!(h_reserved.is_err());
+        let h_reserved = tr(&make(0xd7780000, 1 << 13, false), Some(true)).unwrap();
+        assert_eq!(h_reserved, tr(&make(0xd7780000, 0, false), Some(true)).unwrap());
         let rl = [0x7e020285, 0xd7780000, 0x02010101, 0xd7600008, 0x00013f00, 0x7e000208, 0xf800080f, 0x00000000, 0xbf810000];
         assert!(tr(&rl, Some(false)).is_err());
         assert!(tr(&rl, None).is_err());
@@ -1386,6 +1497,25 @@ mod tests {
         compiles("spill_reuse", &h, "ps_6_6");
         let early = [0xd761007f, 0x00010085, 0x0602ff7f, 0xbf810000];
         assert!(pixel(&early).unwrap_err().contains("hold SGPR spills"));
+    }
+
+    #[test]
+    fn spill_overwrite_proof_stays_in_one_lane_local_block() {
+        let words = [
+            0x107e7cffu32, 0x3ef47644,
+            0x067c7cf2,
+            0x7e7e6b3f,
+            0xbf810000,
+        ];
+        let bytes: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        assert!(super::local_overwrite(&code, 2, 63, &Default::default()));
+        assert!(!super::local_overwrite(&code, 2, 63, &[1].into_iter().collect()));
+        assert!(!super::local_overwrite(&code, 2, 63, &[2].into_iter().collect()));
+        assert!(!super::local_overwrite(&code, 2, 61, &Default::default()));
+        let mut code = code;
+        code[1].at += 4;
+        assert!(!super::local_overwrite(&code, 2, 63, &Default::default()));
     }
 
     #[test]
